@@ -1,11 +1,13 @@
 //! Rust module tree, cross-crate name/import/re-export/glob/prelude resolver,
-//! single-file cursor analyzer with Tier 1 local type propagation, and Tier 2 type inference.
+//! single-file cursor analyzer with Tier 1 local type propagation, and `NavEngine` query facade.
 
 mod completion;
 pub mod cursor;
+pub mod engine;
 pub mod locals;
 pub mod module_tree;
 pub mod overlay;
+mod refs;
 pub mod resolver;
 mod sig;
 pub(crate) mod std_tables;
@@ -15,6 +17,10 @@ mod tier2;
 pub mod types;
 
 pub use cursor::{CursorAnalysis, CursorTarget, analyze_cursor, token_byte_span_at};
+pub use engine::{
+    EphemeralLineCache, NavEngine, outline_source, outline_source_arc,
+    outline_source_arc_cold_active, outline_source_arc_with_cfg,
+};
 pub use locals::{
     HighlightKind, LocalOccurrence, LocalRenameEdit, LocalRenameOutcome, LocalRenamePrepare,
     LocalVarResolution, is_valid_rust_local_ident, local_rename_checked_in_source,
@@ -23,6 +29,11 @@ pub use locals::{
 pub use module_tree::{CrateModTree, MOD_ROOT, ParsedImport};
 pub use overlay::{
     DirtyOverlay, OVERLAY_DEF_TAG, OverlayDef, OverlayFile, OverlayImpl, is_overlay_def,
+};
+pub use refs::{
+    ResumableIncomingCallsJob, ResumableRefsJob, collect_impl_self_ty_refs_at_cursor,
+    collect_impl_self_ty_tokens_for_header_hit, find_def_name_byte_span,
+    find_fn_param_name_byte_span, find_impl_self_ty_byte_span, is_path_invoked_as_call,
 };
 pub use resolver::{FstKindHint, Resolver};
 pub use rsym_parser::{Edition, release_thread_scratch as release_parser_scratch};
