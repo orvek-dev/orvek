@@ -7,6 +7,7 @@ members = [
     "crates/rsym-ty",
     "crates/rsym-index",
     "crates/rsym-resolve",
+    "crates/rsym-lsp",
 ]
 resolver = "3"
 
@@ -43,3 +44,7 @@ cargo_metadata = "0.23.1"
 rayon = "1.12.0"
 rsym-index = { path = "crates/rsym-index" }
 rsym-ty = { path = "crates/rsym-ty" }
+rsym-resolve = { path = "crates/rsym-resolve" }
+crossbeam-channel = "0.5.17"
+lsp-server = "0.7.9"
+url = "2.5.9"

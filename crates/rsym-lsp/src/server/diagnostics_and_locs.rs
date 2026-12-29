@@ -1,0 +1,886 @@
+//! Syntax/Cargo diagnostic publishing, LSP location conversion, and call-hierarchy helpers.
+
+use super::*;
+
+pub(super) fn compute_syntax_diagnostics(src: &str, edition: Edition) -> Vec<Diagnostic> {
+    let raw = rsym_resolve::syntax_diagnostics_in_source(src, edition, MAX_SYNTAX_DIAGS_PER_FILE);
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let idx = LineIndex::new(src);
+    raw.into_iter()
+        .map(|d| Diagnostic {
+            range: byte_range_to_lsp(src, &idx, d.byte_start, d.byte_end),
+            severity: 1,
+            code: Some("syntax-error".to_owned()),
+            source: "rsym",
+            message: d.message,
+            related_information: Vec::new(),
+            data: None,
+        })
+        .collect()
+}
+
+pub(super) fn next_syntax_check_wait(
+    pending: &FxHashMap<PathBuf, PendingSyntaxCheck>,
+) -> Option<Duration> {
+    if pending.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    pending
+        .values()
+        .map(|entry| entry.due_at.saturating_duration_since(now))
+        .min()
+}
+
+pub(super) fn dispatch_due_syntax_checks(
+    state: &mut ServerState,
+    scheduler: &QueryScheduler,
+    has_active_requests: bool,
+) {
+    if !state.syntax_diagnostics_enabled || state.syntax_rt.pending.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let interactive_busy = has_active_requests
+        || state
+            .syntax_rt
+            .last_interactive_at
+            .is_some_and(|t| now.duration_since(t) < SYNTAX_DIAG_INTERACTIVE_DEFER);
+
+    let mut due_keys: Vec<PathBuf> = Vec::new();
+    for (k, entry) in &mut state.syntax_rt.pending {
+        if entry.due_at <= now {
+            if interactive_busy && now.duration_since(entry.scheduled_at) < SYNTAX_DIAG_MAX_DEFER {
+                entry.due_at = now + SYNTAX_DIAG_INTERACTIVE_DEFER;
+            } else {
+                due_keys.push(k.clone());
+            }
+        }
+    }
+    for key in due_keys {
+        let Some(entry) = state.syntax_rt.pending.remove(&key) else {
+            continue;
+        };
+        let Some(doc) = state.docs.get(&key) else {
+            continue;
+        };
+        let edition = state
+            .engine
+            .as_ref()
+            .map_or(Edition::Edition2021, |eng| eng.file_edition(&doc.path));
+        let content_sig = (doc.text.len(), hash64_str(&doc.text), edition);
+        if state.syntax_rt.last_checked_sig.get(&key) == Some(&content_sig) {
+            continue;
+        }
+        let doc_ver = state.doc_versions.get(&key).copied().unwrap_or(0);
+        let canceled = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = state
+            .syntax_rt
+            .active_cancels
+            .insert(key.clone(), Arc::clone(&canceled))
+        {
+            prev.store(true, Ordering::Relaxed);
+        }
+        scheduler.push_syntax_check(SyntaxCheckTask {
+            key,
+            uri: entry.uri,
+            doc_ver,
+            edition,
+            content_sig,
+            text: Arc::clone(&doc.text),
+            canceled,
+        });
+    }
+}
+
+pub(super) fn effective_diagnostics_for_uri<'a>(
+    state: &'a ServerState,
+    uri: &str,
+) -> &'a [Diagnostic] {
+    let is_open_dirty = uri_to_path(uri)
+        .and_then(|p| state.docs.get(&canonical_key(&p)))
+        .is_some_and(|d| d.is_dirty);
+    let syntax = state
+        .syntax_diags
+        .get(uri)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let cargo = state.cargo_diags.get(uri).map(Vec::as_slice).unwrap_or(&[]);
+    if is_open_dirty {
+        if !syntax.is_empty() { syntax } else { cargo }
+    } else if !cargo.is_empty() {
+        cargo
+    } else {
+        syntax
+    }
+}
+
+pub(super) fn publish_effective_for_uri(
+    connection: &Connection,
+    state: &mut ServerState,
+    uri: &str,
+) {
+    let eff = effective_diagnostics_for_uri(state, uri).to_vec();
+    if eff.is_empty() {
+        if state.diag_uris.remove(uri) {
+            let _ = connection
+                .sender
+                .send(Message::Notification(Notification::new(
+                    "textDocument/publishDiagnostics".to_owned(),
+                    PublishDiagnosticsParams {
+                        uri: uri.to_owned(),
+                        diagnostics: Vec::new(),
+                    },
+                )));
+        }
+    } else {
+        state.diag_uris.insert(uri.to_owned());
+        let _ = connection
+            .sender
+            .send(Message::Notification(Notification::new(
+                "textDocument/publishDiagnostics".to_owned(),
+                PublishDiagnosticsParams {
+                    uri: uri.to_owned(),
+                    diagnostics: eff,
+                },
+            )));
+    }
+}
+
+pub(super) fn handle_syntax_check_result(
+    connection: &Connection,
+    state: &mut ServerState,
+    res: SyntaxCheckResult,
+) {
+    let Some(doc) = state.docs.get(&res.key) else {
+        return;
+    };
+    let cur_ver = state.doc_versions.get(&res.key).copied().unwrap_or(0);
+    if cur_ver != res.doc_ver || doc.uri != res.uri {
+        return;
+    }
+    state
+        .syntax_rt
+        .last_checked_sig
+        .insert(res.key.clone(), res.content_sig);
+    state.syntax_rt.active_cancels.remove(&res.key);
+    let is_dirty = doc.is_dirty;
+    let had_syntax = state.syntax_diags.contains_key(&res.uri);
+    if res.diagnostics.is_empty() {
+        if !had_syntax {
+            return;
+        }
+        state.syntax_diags.remove(&res.uri);
+    } else {
+        state.syntax_diags.insert(res.uri.clone(), res.diagnostics);
+    }
+    if !is_dirty
+        && state
+            .cargo_diags
+            .get(&res.uri)
+            .is_some_and(|v| !v.is_empty())
+    {
+        return;
+    }
+    publish_effective_for_uri(connection, state, &res.uri);
+}
+
+pub(super) fn handle_cargo_diagnostics_batch(
+    connection: &Connection,
+    state: &mut ServerState,
+    batch: DiagnosticsBatch,
+) {
+    state.last_diag_gen = batch.generation;
+    state.cargo_diags = batch.per_uri;
+    state.compiler_quick_fixes = Arc::new(batch.quick_fixes);
+
+    let mut candidate_uris: FxHashSet<String> = state.diag_uris.clone();
+    for uri in state.cargo_diags.keys() {
+        candidate_uris.insert(uri.clone());
+    }
+    for uri in state.syntax_diags.keys() {
+        candidate_uris.insert(uri.clone());
+    }
+    for uri in candidate_uris {
+        publish_effective_for_uri(connection, state, &uri);
+    }
+}
+
+/// Cursor directly on `Self` inside an `impl` block (matches rust-analyzer
+/// `references::test_self_ty`): returns the `impl`'s self-type + all `Self` in that `impl`.
+pub(super) fn try_impl_self_ty_refs_response(path: &Path, src: &str, offset: u32) -> Option<Value> {
+    let self_spans = rsym_resolve::collect_impl_self_ty_refs_at_cursor(src, offset)?;
+    let uri = path_to_uri(path)?;
+    let idx = rsym_store::LineIndex::new(src);
+    let locs: Vec<LspLocation> = self_spans
+        .into_iter()
+        .map(|(bs, bl)| LspLocation {
+            uri: uri.clone(),
+            range: byte_range_to_lsp(src, &idx, bs, bs.saturating_add(bl)),
+        })
+        .collect();
+    Some(serde_json::to_value(locs).unwrap_or_else(|_| json!([])))
+}
+
+pub(super) fn format_refs_response(
+    snap: &QuerySnapshot,
+    report: &rsym_resolve::RefsReport,
+    include_decl: bool,
+    line_cache: &mut EphemeralLineCache,
+) -> Value {
+    let mut locs = Vec::with_capacity(report.hits.len() + 1);
+    let mut seen_locs: FxHashSet<(String, Position, Position)> = FxHashSet::default();
+    if include_decl
+        && let Some(t) = &report.target
+        && let Some(loc) = def_to_name_location(snap, t, line_cache)
+    {
+        seen_locs.insert((loc.uri.clone(), loc.range.start, loc.range.end));
+        locs.push(loc);
+    }
+    let ident_utf16_len = report
+        .target
+        .as_ref()
+        .map_or(1, |t| t.name.encode_utf16().count() as u32);
+    let include_impl_self_ty = report
+        .target
+        .as_ref()
+        .is_some_and(|t| matches!(t.kind.as_str(), "struct" | "enum" | "union"));
+    for h in &report.hits {
+        let hit_path = Path::new(&h.file);
+        if (!snap.stale_disk_files.is_empty() || !snap.stale_crate_dirs.is_empty())
+            && !snap
+                .open_texts
+                .contains_key(&canonical_key_tolerant(hit_path))
+            && is_stale_disk_path(snap, &h.file)
+        {
+            continue;
+        }
+        if let Some(uri) = path_to_uri(hit_path) {
+            let mut extra_self_locs: Vec<LspLocation> = Vec::new();
+            let (start, end) = if let Some((text, idx)) = line_cache.get_or_load(&h.file) {
+                let byte_off_opt = if h.byte_len > 0 {
+                    Some(h.byte_start)
+                } else {
+                    idx.offset(h.line, h.col)
+                };
+                if let Some(byte_off) = byte_off_opt {
+                    if include_impl_self_ty
+                        && matches!(h.context.as_str(), "type" | "path" | "impl")
+                    {
+                        for (ss, sl) in
+                            rsym_resolve::collect_impl_self_ty_tokens_for_header_hit(text, byte_off)
+                        {
+                            extra_self_locs.push(LspLocation {
+                                uri: uri.clone(),
+                                range: byte_range_to_lsp(text, idx, ss, ss.saturating_add(sl)),
+                            });
+                        }
+                    }
+                    let (sl, sc) = idx.utf16_line_col(text, byte_off);
+                    let (el, ec) = if h.byte_len > 0 {
+                        idx.utf16_line_col(text, byte_off.saturating_add(h.byte_len))
+                    } else {
+                        (sl, sc.saturating_add(ident_utf16_len))
+                    };
+                    (
+                        Position {
+                            line: sl,
+                            character: sc,
+                        },
+                        Position {
+                            line: el,
+                            character: ec,
+                        },
+                    )
+                } else {
+                    let line0 = h.line.saturating_sub(1);
+                    let col0 = h.col.saturating_sub(1);
+                    (
+                        Position {
+                            line: line0,
+                            character: col0,
+                        },
+                        Position {
+                            line: line0,
+                            character: col0.saturating_add(ident_utf16_len),
+                        },
+                    )
+                }
+            } else {
+                let line0 = h.line.saturating_sub(1);
+                let col0 = h.col.saturating_sub(1);
+                (
+                    Position {
+                        line: line0,
+                        character: col0,
+                    },
+                    Position {
+                        line: line0,
+                        character: col0.saturating_add(ident_utf16_len),
+                    },
+                )
+            };
+            if seen_locs.insert((uri.clone(), start, end)) {
+                locs.push(crate::proto::LspLocation {
+                    uri,
+                    range: Range { start, end },
+                });
+            }
+            for ex in extra_self_locs {
+                if seen_locs.insert((ex.uri.clone(), ex.range.start, ex.range.end)) {
+                    locs.push(ex);
+                }
+            }
+        }
+    }
+    serde_json::to_value(locs).unwrap_or_else(|_| json!([]))
+}
+
+pub(super) fn format_incoming_calls_response(
+    snap: &QuerySnapshot,
+    calls: &[rsym_resolve::IncomingCall],
+    line_cache: &mut EphemeralLineCache,
+) -> Value {
+    let out: Vec<CallHierarchyIncomingCall> = calls
+        .iter()
+        .filter_map(|c| {
+            let from = def_to_call_hierarchy_item(snap, &c.caller, line_cache)?;
+            let from_ranges: Vec<Range> = c
+                .call_sites
+                .iter()
+                .filter_map(|s| loc_to_lsp(snap, s, line_cache).map(|l| l.range))
+                .collect();
+            Some(CallHierarchyIncomingCall { from, from_ranges })
+        })
+        .collect();
+    serde_json::to_value(out).unwrap_or_else(|_| json!([]))
+}
+
+pub(super) fn loc_to_lsp(
+    snap: &QuerySnapshot,
+    loc: &rsym_resolve::Location,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<LspLocation> {
+    let uri = path_to_uri(Path::new(&loc.file))?;
+    if let Some((text, idx)) = line_cache.get_or_load(&loc.file) {
+        return Some(LspLocation {
+            uri,
+            range: byte_range_to_lsp(
+                text,
+                idx,
+                loc.byte_start,
+                loc.byte_start.saturating_add(loc.byte_len),
+            ),
+        });
+    }
+    let key = canonical_key(Path::new(&loc.file));
+    let overlay_src = snap.open_texts.get(&key).map(|s| s.as_ref());
+    nav_location_to_lsp_with_src(loc, overlay_src)
+}
+
+pub(super) fn origin_token_range(
+    path: &Path,
+    byte_offset: u32,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<Range> {
+    let key_str = canonical_key(path).to_string_lossy().into_owned();
+    let (text, idx) = line_cache.get_or_load(&key_str)?;
+    let (bs, be) = rsym_resolve::token_byte_span_at(text, byte_offset)?;
+    Some(byte_range_to_lsp(text, idx, bs, be))
+}
+
+pub(super) fn def_selection_range(
+    loc: &LspLocation,
+    nav_loc: &rsym_resolve::Location,
+    name: &str,
+    kind: &str,
+    local_def: u32,
+    line_cache: &mut EphemeralLineCache,
+) -> Range {
+    // Keep exact span for locals, generic type params, synthetic tuple fields, and whole-file crate/module targets.
+    if kind == "local"
+        || kind == "type_param"
+        || kind == "crate"
+        || local_def >= u32::MAX - 2
+        || name.is_empty()
+    {
+        return loc.range;
+    }
+    if let Some((text, idx)) = line_cache.get_or_load(&nav_loc.file) {
+        // Whole-file external module jump (`byte_start == 0` covering the file) stays full-file.
+        if kind == "mod"
+            && nav_loc.byte_start == 0
+            && (nav_loc.byte_len == 0
+                || nav_loc.byte_len as usize >= text.trim_end().len().saturating_sub(2))
+        {
+            return loc.range;
+        }
+        let span_opt = if kind == "impl" {
+            rsym_resolve::find_impl_self_ty_byte_span(
+                text,
+                nav_loc.byte_start,
+                nav_loc.byte_len,
+                name,
+            )
+        } else {
+            rsym_resolve::find_def_name_byte_span(text, nav_loc.byte_start, nav_loc.byte_len, name)
+        };
+        if let Some((ns, ne)) = span_opt {
+            return clamp_selection_range(loc.range, byte_range_to_lsp(text, idx, ns, ne)).1;
+        }
+    }
+    loc.range
+}
+
+pub(super) fn loc_narrowed_to_name(
+    snap: &QuerySnapshot,
+    nav_loc: &rsym_resolve::Location,
+    name: &str,
+    kind: &str,
+    local_def: u32,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<LspLocation> {
+    let loc = loc_to_lsp(snap, nav_loc, line_cache)?;
+    let sel = def_selection_range(&loc, nav_loc, name, kind, local_def, line_cache);
+    Some(LspLocation {
+        uri: loc.uri,
+        range: sel,
+    })
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn is_stale_disk_path_slow(snap: &QuerySnapshot, file: &str) -> bool {
+    let key = canonical_key_tolerant(Path::new(file));
+    if snap.stale_disk_files.contains(&key) {
+        return true;
+    }
+    snap.stale_crate_dirs.iter().any(|dir| key.starts_with(dir))
+}
+
+#[inline]
+pub(super) fn is_stale_disk_path(snap: &QuerySnapshot, file: &str) -> bool {
+    if snap.stale_disk_files.is_empty() && snap.stale_crate_dirs.is_empty() {
+        return false;
+    }
+    is_stale_disk_path_slow(snap, file)
+}
+
+#[inline]
+pub(super) fn is_stale_disk_def(snap: &QuerySnapshot, def: &ResolvedDef) -> bool {
+    if snap.stale_disk_files.is_empty() && snap.stale_crate_dirs.is_empty() {
+        return false;
+    }
+    if is_overlay_def(def.local_def)
+        || def.local_def == u32::MAX
+        || matches!(def.kind.as_str(), "local" | "primitive" | "type_param")
+    {
+        return false;
+    }
+    is_stale_disk_path_slow(snap, &def.location.file)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn is_stale_disk_completion_item(
+    snap: &QuerySnapshot,
+    engine: &NavEngine,
+    it: &rsym_resolve::CompletionCandidate,
+) -> bool {
+    let Some(gid) = it.def_id else {
+        return false;
+    };
+    if is_overlay_def(gid.local_def) || gid.local_def == u32::MAX {
+        return false;
+    }
+    if let Some(shard) = engine.cache().get_shard(gid.crate_id) {
+        let view = shard.view();
+        if let Some(rec) = view.defs().get(gid.local_def as usize) {
+            let fp = view.file_path(rec.file_id);
+            if !fp.is_empty() && is_stale_disk_path(snap, fp) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn def_to_name_location(
+    snap: &QuerySnapshot,
+    def: &ResolvedDef,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<LspLocation> {
+    if is_stale_disk_def(snap, def) {
+        return None;
+    }
+    loc_narrowed_to_name(
+        snap,
+        &def.location,
+        &def.name,
+        &def.kind,
+        def.local_def,
+        line_cache,
+    )
+}
+
+pub(super) fn def_to_location_link(
+    snap: &QuerySnapshot,
+    def: &ResolvedDef,
+    origin_selection_range: Option<Range>,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<LspLocationLink> {
+    if is_stale_disk_def(snap, def) {
+        return None;
+    }
+    let loc = loc_to_lsp(snap, &def.location, line_cache)?;
+    let sel = def_selection_range(
+        &loc,
+        &def.location,
+        &def.name,
+        &def.kind,
+        def.local_def,
+        line_cache,
+    );
+    let (target_range, target_selection_range) = clamp_selection_range(loc.range, sel);
+    Some(LspLocationLink {
+        origin_selection_range,
+        target_uri: loc.uri,
+        target_range,
+        target_selection_range,
+    })
+}
+
+pub(super) fn impl_selection_range(
+    loc: &LspLocation,
+    imp: &rsym_resolve::ImplInfo,
+    line_cache: &mut EphemeralLineCache,
+) -> Range {
+    // Derived trait impls already point directly at the exact `#[derive(...)]` trait token span.
+    if imp.signature.ends_with("/* derived */") {
+        return loc.range;
+    }
+    if let Some((text, idx)) = line_cache.get_or_load(&imp.location.file) {
+        let span_opt = if imp.signature.trim_start().starts_with("impl") {
+            rsym_resolve::find_impl_self_ty_byte_span(
+                text,
+                imp.location.byte_start,
+                imp.location.byte_len,
+                &imp.self_type,
+            )
+        } else {
+            // Method override or derived struct item: extract declared identifier name.
+            let name = imp
+                .signature
+                .split('(')
+                .next()
+                .and_then(|lhs| lhs.split_whitespace().last())
+                .map(|s| s.split('<').next().unwrap_or(s))
+                .unwrap_or(&imp.self_type);
+            rsym_resolve::find_def_name_byte_span(
+                text,
+                imp.location.byte_start,
+                imp.location.byte_len,
+                name,
+            )
+        };
+        if let Some((ns, ne)) = span_opt {
+            return clamp_selection_range(loc.range, byte_range_to_lsp(text, idx, ns, ne)).1;
+        }
+    }
+    loc.range
+}
+
+pub(super) fn impl_to_name_location(
+    snap: &QuerySnapshot,
+    imp: &rsym_resolve::ImplInfo,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<LspLocation> {
+    if (!snap.stale_disk_files.is_empty() || !snap.stale_crate_dirs.is_empty())
+        && !snap
+            .open_texts
+            .contains_key(&canonical_key_tolerant(Path::new(&imp.location.file)))
+        && is_stale_disk_path(snap, &imp.location.file)
+    {
+        return None;
+    }
+    let loc = loc_to_lsp(snap, &imp.location, line_cache)?;
+    let sel = impl_selection_range(&loc, imp, line_cache);
+    Some(LspLocation {
+        uri: loc.uri,
+        range: sel,
+    })
+}
+
+pub(super) fn impl_to_location_link(
+    snap: &QuerySnapshot,
+    imp: &rsym_resolve::ImplInfo,
+    origin_selection_range: Option<Range>,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<LspLocationLink> {
+    if (!snap.stale_disk_files.is_empty() || !snap.stale_crate_dirs.is_empty())
+        && !snap
+            .open_texts
+            .contains_key(&canonical_key_tolerant(Path::new(&imp.location.file)))
+        && is_stale_disk_path(snap, &imp.location.file)
+    {
+        return None;
+    }
+    let loc = loc_to_lsp(snap, &imp.location, line_cache)?;
+    let sel = impl_selection_range(&loc, imp, line_cache);
+    let (target_range, target_selection_range) = clamp_selection_range(loc.range, sel);
+    Some(LspLocationLink {
+        origin_selection_range,
+        target_uri: loc.uri,
+        target_range,
+        target_selection_range,
+    })
+}
+
+pub(super) fn parse_params<T: serde::de::DeserializeOwned>(
+    params: Value,
+) -> Result<T, (ErrorCode, String)> {
+    serde_json::from_value(params)
+        .map_err(|e| (ErrorCode::InvalidParams, format!("invalid params: {e}")))
+}
+
+pub(super) fn canonical_key(path: &Path) -> PathBuf {
+    canonicalize_clean(path)
+}
+
+pub(super) fn canonical_key_tolerant(path: &Path) -> PathBuf {
+    let c = canonicalize_clean(path);
+    if c.exists() {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        return canonicalize_clean(parent).join(name);
+    }
+    c
+}
+
+pub(super) fn resolve_doc_pos(
+    snap: &QuerySnapshot,
+    uri: &str,
+    pos: Position,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<(PathBuf, Arc<str>, u32)> {
+    let path = uri_to_path(uri)?;
+    let key = canonical_key(&path);
+    let key_str = key.to_string_lossy().into_owned();
+    let (src, byte_offset) = if let Some((text, idx)) = line_cache.get_or_load(&key_str) {
+        let off = idx.offset_from_utf16(text, pos.line, pos.character)?;
+        (Arc::clone(text), off)
+    } else {
+        let src: Arc<str> = if let Some(buf) = snap.open_texts.get(&key) {
+            Arc::clone(buf)
+        } else {
+            Arc::from(fs::read_to_string(&path).ok()?)
+        };
+        let line_idx = LineIndex::new(&src);
+        let byte_offset = line_idx.offset_from_utf16(&src, pos.line, pos.character)?;
+        line_cache.insert_loaded(key_str, Arc::clone(&src), line_idx);
+        (src, byte_offset)
+    };
+    Some((path, src, byte_offset))
+}
+
+pub(super) fn def_to_call_hierarchy_item(
+    snap: &QuerySnapshot,
+    def: &ResolvedDef,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<CallHierarchyItem> {
+    if is_stale_disk_def(snap, def) {
+        return None;
+    }
+    let loc = loc_to_lsp(snap, &def.location, line_cache)?;
+    let raw_selection = if let Some((text, idx)) = line_cache.get_or_load(&def.location.file)
+        && let Some((name_s, name_e)) = rsym_resolve::find_def_name_byte_span(
+            text,
+            def.location.byte_start,
+            def.location.byte_len,
+            &def.name,
+        ) {
+        byte_range_to_lsp(text, idx, name_s, name_e)
+    } else {
+        let mut raw_end = Position {
+            line: loc.range.start.line,
+            character: loc
+                .range
+                .start
+                .character
+                .saturating_add(def.name.encode_utf16().count() as u32),
+        };
+        if let Some((text, idx)) = line_cache.get_or_load(&def.location.file)
+            && let Some(line_end_off) = idx.offset_from_utf16(text, loc.range.start.line, u32::MAX)
+        {
+            let (el, ec) = idx.utf16_line_col(text, line_end_off);
+            raw_end = raw_end.min(Position {
+                line: el,
+                character: ec,
+            });
+        }
+        Range {
+            start: loc.range.start,
+            end: raw_end,
+        }
+    };
+    let (range, selection_range) = clamp_selection_range(loc.range, raw_selection);
+    let name = if def.name.is_empty() {
+        "<unnamed>".to_owned()
+    } else {
+        def.name.clone()
+    };
+    let doc_ver = snap
+        .doc_versions
+        .get(&canonical_key(Path::new(&def.location.file)))
+        .copied()
+        .unwrap_or(0);
+    let detail = if !def.signature.is_empty() {
+        def.signature.clone()
+    } else {
+        format!("{}::{}", def.crate_name, def.module_path)
+    };
+    Some(CallHierarchyItem {
+        name,
+        kind: def_kind_to_lsp_symbol_kind(&def.kind),
+        detail: Some(detail),
+        uri: loc.uri,
+        range,
+        selection_range,
+        data: Some(json!({
+            "worldGen": snap.world_gen,
+            "overlayGen": snap.overlay_gen,
+            "docVersion": doc_ver,
+            "crateId": def.crate_id,
+            "localDef": def.local_def,
+            "expectedName": def.name,
+            "expectedKind": def.kind,
+            "byteStart": def.location.byte_start
+        })),
+    })
+}
+
+pub(super) enum CallHierarchyTarget {
+    Def(GlobalDefId),
+    RawOffset(PathBuf, u32),
+    Stale,
+}
+
+pub(super) fn resolve_call_hierarchy_item(
+    snap: &QuerySnapshot,
+    engine: &NavEngine,
+    item: &CallHierarchyItem,
+    overlay: Option<&DirtyOverlay>,
+) -> CallHierarchyTarget {
+    if let Some(data) = item.data.as_ref() {
+        let Some(item_world_gen) = data.get("worldGen").and_then(Value::as_u64) else {
+            return CallHierarchyTarget::Stale;
+        };
+        if item_world_gen != snap.world_gen {
+            return CallHierarchyTarget::Stale;
+        }
+        let cur_doc_ver = uri_to_path(&item.uri)
+            .and_then(|p| snap.doc_versions.get(&canonical_key(&p)).copied())
+            .unwrap_or(0);
+        if data.get("docVersion").and_then(Value::as_u64) != Some(cur_doc_ver) {
+            return CallHierarchyTarget::Stale;
+        }
+        let Some(crate_id) = data.get("crateId").and_then(Value::as_u64) else {
+            return CallHierarchyTarget::Stale;
+        };
+        let Some(local_def) = data.get("localDef").and_then(Value::as_u64) else {
+            return CallHierarchyTarget::Stale;
+        };
+        let gid = GlobalDefId {
+            crate_id: crate_id as u16,
+            local_def: local_def as u32,
+        };
+        if gid.local_def == rsym_resolve::NESTED_FN_LOCAL_DEF {
+            return match call_item_to_target(item) {
+                Some((path, off)) => CallHierarchyTarget::RawOffset(path, off),
+                None => CallHierarchyTarget::Stale,
+            };
+        }
+        if is_overlay_def(gid.local_def)
+            && data.get("overlayGen").and_then(Value::as_u64) != Some(snap.overlay_gen)
+        {
+            return CallHierarchyTarget::Stale;
+        }
+        let expected_name = data
+            .get("expectedName")
+            .and_then(Value::as_str)
+            .unwrap_or(item.name.as_str());
+        if !engine.validate_def_identity(gid, expected_name, overlay) {
+            return CallHierarchyTarget::Stale;
+        }
+        return CallHierarchyTarget::Def(gid);
+    }
+    match call_item_to_target(item) {
+        Some((path, off)) => CallHierarchyTarget::RawOffset(path, off),
+        None => CallHierarchyTarget::Stale,
+    }
+}
+
+pub(super) fn find_param_location_in_fn_def(
+    def: &ResolvedDef,
+    param_name: &str,
+    line_cache: &mut EphemeralLineCache,
+) -> Option<LspLocation> {
+    let uri = path_to_uri(Path::new(&def.location.file))?;
+    let (text, idx) = line_cache.get_or_load(&def.location.file)?;
+    let (bs, be) = rsym_resolve::find_fn_param_name_byte_span(
+        text,
+        def.location.byte_start,
+        def.location.byte_len,
+        param_name,
+    )?;
+    Some(LspLocation {
+        uri,
+        range: byte_range_to_lsp(text, idx, bs, be),
+    })
+}
+
+pub(super) fn find_owning_cargo_toml(file: &Path) -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    let mut cur = file.parent();
+    for _ in 0..16 {
+        let dir = cur?;
+        let candidate = dir.join("Cargo.toml");
+        if candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate)
+                && text.contains("[package]")
+            {
+                return Some(candidate);
+            }
+            if fallback.is_none() {
+                fallback = Some(candidate);
+            }
+        }
+        cur = dir.parent();
+    }
+    fallback
+}
+
+pub(super) fn call_item_to_target(item: &CallHierarchyItem) -> Option<(PathBuf, u32)> {
+    let path = uri_to_path(&item.uri)?;
+    if let Some(bs) = item
+        .data
+        .as_ref()
+        .and_then(|d| d.get("byteStart"))
+        .and_then(Value::as_u64)
+    {
+        return Some((path, bs as u32));
+    }
+    let src = fs::read_to_string(&path).ok()?;
+    let idx = LineIndex::new(&src);
+    let off = idx.offset_from_utf16(
+        &src,
+        item.selection_range.start.line,
+        item.selection_range.start.character,
+    )?;
+    Some((path, off))
+}
