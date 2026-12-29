@@ -1,0 +1,155 @@
+name: Scorecard Pages
+
+on:
+  schedule:
+    # Weekly refresh every Monday at 04:00 UTC.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      commits:
+        description: "Number of sequential commits to replay in git_replay.py"
+        required: false
+        default: "20"
+        type: string
+      current_label:
+        description: "Optional label for the current snapshot in docs/scorecard/history.json"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build & Refresh Scorecard Dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pages: read
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 51
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rust-src
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p rsym
+
+      - name: Run rsym --json stats on workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/scorecard-inputs"
+          mkdir -p "${OUT}/conformance"
+          target/release/rsym index \
+            --world "${OUT}/world.ridx" \
+            --cache-dir "${OUT}/shards"
+          target/release/rsym --json \
+            --world "${OUT}/world.ridx" \
+            --cache-dir "${OUT}/shards" \
+            --fresh allow \
+            stats --top 20 > "${OUT}/stats_rsym.json"
+
+      - name: Run offline rust-analyzer $0 conformance ratchet
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/scorecard-inputs"
+          python3 bench/ra_conformance.py \
+            --from-catalog \
+            --ratchet \
+            --bin-dir target/release \
+            --ra-root /nonexistent_ra_checkout \
+            --catalog bench/conformance/catalog.json \
+            --xfail bench/conformance/xfail.json \
+            --results-out "${OUT}/conformance/results.json"
+
+      - name: Run incremental git replay stability check
+        shell: bash
+        env:
+          COMMITS: ${{ inputs.commits || '20' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${COMMITS}" =~ ^[0-9]+$ ]] || [ "${COMMITS}" -lt 1 ] || [ "${COMMITS}" -gt 50 ]; then
+            echo "ERROR: inputs.commits must be an integer between 1 and 50 (got: ${COMMITS})" >&2
+            exit 1
+          fi
+          OUT="${RUNNER_TEMP}/scorecard-inputs"
+          python3 bench/git_replay.py \
+            --bin-dir target/release \
+            --commits "${COMMITS}" \
+            --checkpoint-every 5 \
+            --include-idle \
+            --output "${OUT}/git_replay.json" < /dev/null
+
+      - name: Generate GitHub Pages scorecard bundle
+        shell: bash
+        env:
+          CURRENT_LABEL: ${{ inputs.current_label || '' }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/scorecard-inputs"
+          LABEL="${CURRENT_LABEL}"
+          if [ -z "${LABEL}" ]; then
+            LABEL="main (${GITHUB_SHA:0:7})"
+          fi
+          python3 bench/scorecard.py \
+            --allow-partial \
+            --bin-dir target/release \
+            --conformance "${OUT}/conformance/results.json" \
+            --stats-glob "${OUT}/stats_*.json" \
+            --git-replay "${OUT}/git_replay.json" \
+            --merge-existing-history docs/scorecard/history.json \
+            --json-out "${OUT}/scorecard.json" \
+            --md-out "${OUT}/SCORECARD.md" \
+            --pages-dir docs/scorecard \
+            --current-label "${LABEL}"
+          test -s docs/scorecard/index.html
+          test -s docs/scorecard/history.json
+          test -f docs/scorecard/.nojekyll
+          cat "${OUT}/SCORECARD.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: docs/scorecard
+
+  deploy:
+    name: Deploy Scorecard to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

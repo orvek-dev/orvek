@@ -1,0 +1,838 @@
+{
+  "label": "baseline_macos_arm64",
+  "timestamp": "2026-12-29T14:49:25.441275+00:00",
+  "platform": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "release": "27.3.0"
+  },
+  "git_rev": "bec6069",
+  "codebase": {
+    "total_loc": 254118,
+    "total_rs_files": 146,
+    "rsym_resolve_loc": 171180,
+    "rsym_index_loc": 22964,
+    "rsym_store_loc": 3535,
+    "rsym_lsp_loc": 21162,
+    "by_crate_loc": {
+      "rsym": 9484,
+      "rsym-cfg": 840,
+      "rsym-index": 22964,
+      "rsym-lsp": 21162,
+      "rsym-mbe": 6303,
+      "rsym-parser": 10225,
+      "rsym-resolve": 171180,
+      "rsym-store": 3535,
+      "rsym-ty": 8425
+    },
+    "largest_file": "rsym-resolve/tests/nav_engine.rs",
+    "largest_file_loc": 13574,
+    "rsym_bin_mb": 9.29,
+    "rsym_lsp_bin_mb": 0.31
+  },
+  "rsym": {
+    "index_cold": {
+      "wall_ms": 2036,
+      "crates_total": 132,
+      "ws_crates": 15,
+      "cas_hits": 0,
+      "cas_misses": 132,
+      "files": 3203,
+      "lines": 1460505,
+      "defs": 202630,
+      "impls": 50577,
+      "world_mb": 2.37,
+      "shards_mb": 16.08,
+      "peak_phys_mb": 106.89,
+      "ru_maxrss_mb": 131.25
+    },
+    "index_warm": {
+      "wall_ms": 2,
+      "crates_total": 132,
+      "ws_crates": 15,
+      "cas_hits": 132,
+      "cas_misses": 0,
+      "files": 3203,
+      "lines": 0,
+      "defs": 202630,
+      "impls": 50577,
+      "world_mb": 2.37,
+      "shards_mb": 0.0,
+      "peak_phys_mb": 2.16,
+      "ru_maxrss_mb": 3.81
+    },
+    "lsp_soak": {
+      "name": "rsym",
+      "warm_init_ms": 4.134,
+      "queries_total": 21,
+      "assertions_passed": 21,
+      "assertions_total": 21,
+      "accuracy": {
+        "correct_unique_rate": 1.0,
+        "wrong_unique_rate": 0.0,
+        "missing_target_rate": 0.0,
+        "time_to_correct_p50_ms": 2.521,
+        "time_to_correct_p95_ms": 19.599
+      },
+      "all_avg_ms": 4.422,
+      "all_p50_ms": 2.521,
+      "all_p95_ms": 19.599,
+      "all_max_ms": 21.562,
+      "by_method": {
+        "callHierarchy/incomingCalls": {
+          "count": 1,
+          "avg_ms": 21.562,
+          "p50_ms": 21.562,
+          "p95_ms": 21.562,
+          "max_ms": 21.562
+        },
+        "callHierarchy/outgoingCalls": {
+          "count": 1,
+          "avg_ms": 2.88,
+          "p50_ms": 2.88,
+          "p95_ms": 2.88,
+          "max_ms": 2.88
+        },
+        "textDocument/definition": {
+          "count": 8,
+          "avg_ms": 2.137,
+          "p50_ms": 1.061,
+          "p95_ms": 5.589,
+          "max_ms": 6.715
+        },
+        "textDocument/documentHighlight": {
+          "count": 1,
+          "avg_ms": 10.32,
+          "p50_ms": 10.32,
+          "p95_ms": 10.32,
+          "max_ms": 10.32
+        },
+        "textDocument/documentSymbol": {
+          "count": 2,
+          "avg_ms": 2.241,
+          "p50_ms": 2.241,
+          "p95_ms": 3.185,
+          "max_ms": 3.29
+        },
+        "textDocument/hover": {
+          "count": 1,
+          "avg_ms": 1.207,
+          "p50_ms": 1.207,
+          "p95_ms": 1.207,
+          "max_ms": 1.207
+        },
+        "textDocument/implementation": {
+          "count": 1,
+          "avg_ms": 0.553,
+          "p50_ms": 0.553,
+          "p95_ms": 0.553,
+          "max_ms": 0.553
+        },
+        "textDocument/inlayHint": {
+          "count": 2,
+          "avg_ms": 5.556,
+          "p50_ms": 5.556,
+          "p95_ms": 6.91,
+          "max_ms": 7.061
+        },
+        "textDocument/prepareCallHierarchy": {
+          "count": 1,
+          "avg_ms": 1.353,
+          "p50_ms": 1.353,
+          "p95_ms": 1.353,
+          "max_ms": 1.353
+        },
+        "textDocument/references": {
+          "count": 1,
+          "avg_ms": 19.599,
+          "p50_ms": 19.599,
+          "p95_ms": 19.599,
+          "max_ms": 19.599
+        },
+        "textDocument/typeDefinition": {
+          "count": 1,
+          "avg_ms": 2.521,
+          "p50_ms": 2.521,
+          "p95_ms": 2.521,
+          "max_ms": 2.521
+        },
+        "workspace/symbol": {
+          "count": 1,
+          "avg_ms": 0.181,
+          "p50_ms": 0.181,
+          "p95_ms": 0.181,
+          "max_ms": 0.181
+        }
+      },
+      "mem_post_init": {
+        "ps_rss_mb": 4.55,
+        "phys_footprint_mb": 2.53,
+        "phys_peak_mb": 2.55,
+        "mapped_file_rss_mb": 0.08
+      },
+      "mem_post_refresh": {
+        "ps_rss_mb": 5.02,
+        "phys_footprint_mb": 2.53,
+        "phys_peak_mb": 2.55,
+        "mapped_file_rss_mb": 0.08
+      },
+      "mem_post_soak": {
+        "ps_rss_mb": 27.86,
+        "phys_footprint_mb": 5.25,
+        "phys_peak_mb": 5.95,
+        "mapped_file_rss_mb": 8.73
+      },
+      "mem_post_idle": null,
+      "exit_code": 0,
+      "probes": [
+        {
+          "label": "def NavEngine::open (cross-crate pub use)",
+          "method": "textDocument/definition",
+          "ms": 2.597,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def std::path::PathBuf (sysroot)",
+          "method": "textDocument/definition",
+          "ms": 3.496,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "hover std::path::PathBuf (pread sysroot doc)",
+          "method": "textDocument/hover",
+          "ms": 1.207,
+          "ok": true,
+          "detail": "len=1861"
+        },
+        {
+          "label": "def memmap2 extern crate root",
+          "method": "textDocument/definition",
+          "ms": 0.824,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def memmap2::Mmap struct",
+          "method": "textDocument/definition",
+          "ms": 0.77,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def expression self -> &self param",
+          "method": "textDocument/definition",
+          "ms": 0.575,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def self.header field",
+          "method": "textDocument/definition",
+          "ms": 0.91,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def Arc<MmapWorld> deref self.world.shard_path_for()",
+          "method": "textDocument/definition",
+          "ms": 1.213,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def Result ? local engine.goto_def()",
+          "method": "textDocument/definition",
+          "ms": 6.715,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "typeDefinition on local engine",
+          "method": "textDocument/typeDefinition",
+          "ms": 2.521,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "implementation on MmapWorld",
+          "method": "textDocument/implementation",
+          "ms": 0.553,
+          "ok": true,
+          "detail": "impls=1"
+        },
+        {
+          "label": "references on NavEngine::open",
+          "method": "textDocument/references",
+          "ms": 19.599,
+          "ok": true,
+          "detail": "refs=131"
+        },
+        {
+          "label": "documentSymbol world.rs",
+          "method": "textDocument/documentSymbol",
+          "ms": 1.191,
+          "ok": true,
+          "detail": "nodes=7"
+        },
+        {
+          "label": "documentHighlight self.header",
+          "method": "textDocument/documentHighlight",
+          "ms": 10.32,
+          "ok": true,
+          "detail": "hl=37"
+        },
+        {
+          "label": "workspace/symbol MmapWorld",
+          "method": "workspace/symbol",
+          "ms": 0.181,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "inlayHint viewport cli/main.rs (120 lines)",
+          "method": "textDocument/inlayHint",
+          "ms": 4.051,
+          "ok": true,
+          "detail": "hints=35"
+        },
+        {
+          "label": "inlayHint viewport server/lifecycle.rs (120 lines)",
+          "method": "textDocument/inlayHint",
+          "ms": 7.061,
+          "ok": true,
+          "detail": "hints=35"
+        },
+        {
+          "label": "callHierarchy NavEngine::open (prepare)",
+          "method": "textDocument/prepareCallHierarchy",
+          "ms": 1.353,
+          "ok": true,
+          "detail": "items=1"
+        },
+        {
+          "label": "callHierarchy NavEngine::open (incoming)",
+          "method": "callHierarchy/incomingCalls",
+          "ms": 21.562,
+          "ok": true,
+          "detail": "in=100"
+        },
+        {
+          "label": "callHierarchy NavEngine::open (outgoing)",
+          "method": "callHierarchy/outgoingCalls",
+          "ms": 2.88,
+          "ok": true,
+          "detail": "out=6"
+        },
+        {
+          "label": "documentSymbol unsaved dirty main.rs",
+          "method": "textDocument/documentSymbol",
+          "ms": 3.29,
+          "ok": true,
+          "detail": "nodes=52"
+        }
+      ]
+    },
+    "agent_cli": {
+      "symbols": {
+        "code": 0,
+        "ms": 6.07,
+        "bytes": 279,
+        "hits": 1,
+        "ok": true
+      },
+      "def_handle_docs": {
+        "code": 0,
+        "ms": 5.14,
+        "bytes": 655,
+        "ok": true
+      },
+      "refs_handle": {
+        "code": 0,
+        "ms": 9.56,
+        "bytes": 913,
+        "files": 6,
+        "hits": 20,
+        "ok": true
+      },
+      "impls": {
+        "code": 0,
+        "ms": 9.66,
+        "bytes": 1875,
+        "hits": 20,
+        "ok": true
+      },
+      "outline": {
+        "code": 0,
+        "ms": 7.76,
+        "bytes": 4033,
+        "items": 12,
+        "ok": true
+      }
+    },
+    "didsave_and_concurrency": {
+      "body_didsave_ms": 7.7,
+      "body_ok": true,
+      "body_msg": "Refreshed 132 crates (202630 defs) in 7 ms",
+      "sig_didsave_ms": 9.07,
+      "sig_ok": true,
+      "sig_msg": "Refreshed 132 crates (202631 defs) in 8 ms",
+      "concurrent_5_agents_wall_ms": 32.88,
+      "concurrent_5_agents_ok": true,
+      "lsp_external_reload_ok": true
+    }
+  },
+  "rust_analyzer": {
+    "index_cold": {
+      "wall_ms": 3124,
+      "crates_total": 308,
+      "ws_crates": 61,
+      "cas_hits": 0,
+      "cas_misses": 308,
+      "files": 6424,
+      "lines": 2753018,
+      "defs": 333990,
+      "impls": 93009,
+      "world_mb": 5.27,
+      "shards_mb": 29.04,
+      "peak_phys_mb": 123.67,
+      "ru_maxrss_mb": 173.2
+    },
+    "index_warm": {
+      "wall_ms": 6,
+      "crates_total": 308,
+      "ws_crates": 61,
+      "cas_hits": 308,
+      "cas_misses": 0,
+      "files": 6424,
+      "lines": 0,
+      "defs": 333990,
+      "impls": 93009,
+      "world_mb": 5.27,
+      "shards_mb": 0.0,
+      "peak_phys_mb": 2.22,
+      "ru_maxrss_mb": 3.91
+    },
+    "lsp_soak": {
+      "name": "rust-analyzer",
+      "warm_init_ms": 4.179,
+      "queries_total": 36,
+      "assertions_passed": 36,
+      "assertions_total": 36,
+      "accuracy": {
+        "correct_unique_rate": 1.0,
+        "wrong_unique_rate": 0.0,
+        "missing_target_rate": 0.0,
+        "time_to_correct_p50_ms": 6.021,
+        "time_to_correct_p95_ms": 47.339
+      },
+      "all_avg_ms": 11.482,
+      "all_p50_ms": 6.02,
+      "all_p95_ms": 47.338,
+      "all_max_ms": 59.224,
+      "by_method": {
+        "callHierarchy/incomingCalls": {
+          "count": 1,
+          "avg_ms": 17.107,
+          "p50_ms": 17.107,
+          "p95_ms": 17.107,
+          "max_ms": 17.107
+        },
+        "callHierarchy/outgoingCalls": {
+          "count": 1,
+          "avg_ms": 4.404,
+          "p50_ms": 4.404,
+          "p95_ms": 4.404,
+          "max_ms": 4.404
+        },
+        "textDocument/declaration": {
+          "count": 2,
+          "avg_ms": 0.345,
+          "p50_ms": 0.345,
+          "p95_ms": 0.358,
+          "max_ms": 0.36
+        },
+        "textDocument/definition": {
+          "count": 6,
+          "avg_ms": 1.232,
+          "p50_ms": 0.437,
+          "p95_ms": 3.162,
+          "max_ms": 3.445
+        },
+        "textDocument/documentHighlight": {
+          "count": 2,
+          "avg_ms": 0.606,
+          "p50_ms": 0.606,
+          "p95_ms": 0.629,
+          "max_ms": 0.632
+        },
+        "textDocument/documentSymbol": {
+          "count": 2,
+          "avg_ms": 9.903,
+          "p50_ms": 9.903,
+          "p95_ms": 10.659,
+          "max_ms": 10.743
+        },
+        "textDocument/hover": {
+          "count": 5,
+          "avg_ms": 4.402,
+          "p50_ms": 5.881,
+          "p95_ms": 6.95,
+          "max_ms": 7.147
+        },
+        "textDocument/implementation": {
+          "count": 2,
+          "avg_ms": 47.672,
+          "p50_ms": 47.672,
+          "p95_ms": 48.272,
+          "max_ms": 48.339
+        },
+        "textDocument/inlayHint": {
+          "count": 4,
+          "avg_ms": 24.206,
+          "p50_ms": 17.149,
+          "p95_ms": 53.439,
+          "max_ms": 59.224
+        },
+        "textDocument/prepareCallHierarchy": {
+          "count": 1,
+          "avg_ms": 1.423,
+          "p50_ms": 1.423,
+          "p95_ms": 1.423,
+          "max_ms": 1.423
+        },
+        "textDocument/references": {
+          "count": 8,
+          "avg_ms": 18.35,
+          "p50_ms": 18.53,
+          "p95_ms": 26.876,
+          "max_ms": 26.964
+        },
+        "workspace/symbol": {
+          "count": 2,
+          "avg_ms": 0.169,
+          "p50_ms": 0.169,
+          "p95_ms": 0.184,
+          "max_ms": 0.186
+        }
+      },
+      "mem_post_init": {
+        "ps_rss_mb": 5.33,
+        "phys_footprint_mb": 3.02,
+        "phys_peak_mb": 3.22,
+        "mapped_file_rss_mb": 0.12
+      },
+      "mem_post_refresh": {
+        "ps_rss_mb": 6.34,
+        "phys_footprint_mb": 3.02,
+        "phys_peak_mb": 3.22,
+        "mapped_file_rss_mb": 0.12
+      },
+      "mem_post_soak": {
+        "ps_rss_mb": 39.97,
+        "phys_footprint_mb": 6.58,
+        "phys_peak_mb": 10.8,
+        "mapped_file_rss_mb": 16.1
+      },
+      "mem_post_idle": {
+        "ps_rss_mb": 27.81,
+        "phys_footprint_mb": 3.73,
+        "phys_peak_mb": 10.8,
+        "mapped_file_rss_mb": 3.95
+      },
+      "exit_code": 0,
+      "probes": [
+        {
+          "label": "def stdx::rustc_crates! SolverDelegate",
+          "method": "textDocument/definition",
+          "ms": 3.445,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def impl Trait method fn cx -> SolverDelegate::cx",
+          "method": "textDocument/definition",
+          "ms": 0.453,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "declaration impl Trait method fn cx",
+          "method": "textDocument/declaration",
+          "ms": 0.36,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def InferCtxt via nested super::infer",
+          "method": "textDocument/definition",
+          "ms": 0.403,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "hover local interner (Deref SolverContext->InferCtxt)",
+          "method": "textDocument/hover",
+          "ms": 5.881,
+          "ok": true,
+          "detail": "val=```rust\nlet interner: DbInterner\n```"
+        },
+        {
+          "label": "hover closure local replace_opaques_in",
+          "method": "textDocument/hover",
+          "ms": 7.147,
+          "ok": true,
+          "detail": "val=```rust\nlet replace_opaques_in: impl Fn(Clause) ->"
+        },
+        {
+          "label": "implementation DbInterner",
+          "method": "textDocument/implementation",
+          "ms": 48.339,
+          "ok": true,
+          "detail": "impls=31"
+        },
+        {
+          "label": "references SolverContext",
+          "method": "textDocument/references",
+          "ms": 9.516,
+          "ok": true,
+          "detail": "refs=38"
+        },
+        {
+          "label": "references RequestDispatcher::on_sync_mut (fn-ptr param)",
+          "method": "textDocument/references",
+          "ms": 19.336,
+          "ok": true,
+          "detail": "refs=5"
+        },
+        {
+          "label": "references resolve_offset_in_format_args (destructuring param)",
+          "method": "textDocument/references",
+          "ms": 17.991,
+          "ok": true,
+          "detail": "refs=1"
+        },
+        {
+          "label": "references Vfs::exists (common 0-arg method)",
+          "method": "textDocument/references",
+          "ms": 26.964,
+          "ok": true,
+          "detail": "refs=1"
+        },
+        {
+          "label": "workspace/symbol SolverContext",
+          "method": "workspace/symbol",
+          "ms": 0.186,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "documentSymbol interner.rs (2,711 LOC)",
+          "method": "textDocument/documentSymbol",
+          "ms": 10.743,
+          "ok": true,
+          "detail": "nodes=220"
+        },
+        {
+          "label": "documentHighlight local interner in solver.rs",
+          "method": "textDocument/documentHighlight",
+          "ms": 0.632,
+          "ok": true,
+          "detail": "hl=6"
+        },
+        {
+          "label": "inlayHint viewport solver.rs [130..200]",
+          "method": "textDocument/inlayHint",
+          "ms": 13.643,
+          "ok": true,
+          "detail": "hints=17"
+        },
+        {
+          "label": "inlayHint viewport 11k-LOC nodes.rs [5455..5555]",
+          "method": "textDocument/inlayHint",
+          "ms": 3.302,
+          "ok": true,
+          "detail": "hints=0"
+        },
+        {
+          "label": "inlayHint viewport global_state.rs [450..550]",
+          "method": "textDocument/inlayHint",
+          "ms": 20.654,
+          "ok": true,
+          "detail": "hints=19"
+        },
+        {
+          "label": "inlayHint viewport goto_definition.rs [100..220]",
+          "method": "textDocument/inlayHint",
+          "ms": 59.224,
+          "ok": true,
+          "detail": "hints=41"
+        },
+        {
+          "label": "hover in 11k-LOC nodes.rs (L7981)",
+          "method": "textDocument/hover",
+          "ms": 2.312,
+          "ok": true,
+          "detail": "has=True"
+        },
+        {
+          "label": "callHierarchy RequestDispatcher::on_sync_mut (prepare)",
+          "method": "textDocument/prepareCallHierarchy",
+          "ms": 1.423,
+          "ok": true,
+          "detail": "items=1"
+        },
+        {
+          "label": "callHierarchy RequestDispatcher::on_sync_mut (incoming)",
+          "method": "callHierarchy/incomingCalls",
+          "ms": 17.107,
+          "ok": true,
+          "detail": "in=1"
+        },
+        {
+          "label": "callHierarchy RequestDispatcher::on_sync_mut (outgoing)",
+          "method": "callHierarchy/outgoingCalls",
+          "ms": 4.404,
+          "ok": true,
+          "detail": "out=5"
+        },
+        {
+          "label": "def stdx::rustc_crates! SolverDelegate",
+          "method": "textDocument/definition",
+          "ms": 2.314,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def impl Trait method fn cx -> SolverDelegate::cx",
+          "method": "textDocument/definition",
+          "ms": 0.359,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "declaration impl Trait method fn cx",
+          "method": "textDocument/declaration",
+          "ms": 0.329,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "def InferCtxt via nested super::infer",
+          "method": "textDocument/definition",
+          "ms": 0.42,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "hover local interner (Deref SolverContext->InferCtxt)",
+          "method": "textDocument/hover",
+          "ms": 0.51,
+          "ok": true,
+          "detail": "val=```rust\nlet interner: DbInterner\n```"
+        },
+        {
+          "label": "hover closure local replace_opaques_in",
+          "method": "textDocument/hover",
+          "ms": 6.16,
+          "ok": true,
+          "detail": "val=```rust\nlet replace_opaques_in: impl Fn(Clause) ->"
+        },
+        {
+          "label": "implementation DbInterner",
+          "method": "textDocument/implementation",
+          "ms": 47.005,
+          "ok": true,
+          "detail": "impls=31"
+        },
+        {
+          "label": "references SolverContext",
+          "method": "textDocument/references",
+          "ms": 9.479,
+          "ok": true,
+          "detail": "refs=38"
+        },
+        {
+          "label": "references RequestDispatcher::on_sync_mut (fn-ptr param)",
+          "method": "textDocument/references",
+          "ms": 19.07,
+          "ok": true,
+          "detail": "refs=5"
+        },
+        {
+          "label": "references resolve_offset_in_format_args (destructuring param)",
+          "method": "textDocument/references",
+          "ms": 17.731,
+          "ok": true,
+          "detail": "refs=1"
+        },
+        {
+          "label": "references Vfs::exists (common 0-arg method)",
+          "method": "textDocument/references",
+          "ms": 26.713,
+          "ok": true,
+          "detail": "refs=1"
+        },
+        {
+          "label": "workspace/symbol SolverContext",
+          "method": "workspace/symbol",
+          "ms": 0.153,
+          "ok": true,
+          "detail": "hits=1"
+        },
+        {
+          "label": "documentSymbol interner.rs (2,711 LOC)",
+          "method": "textDocument/documentSymbol",
+          "ms": 9.062,
+          "ok": true,
+          "detail": "nodes=220"
+        },
+        {
+          "label": "documentHighlight local interner in solver.rs",
+          "method": "textDocument/documentHighlight",
+          "ms": 0.58,
+          "ok": true,
+          "detail": "hl=6"
+        }
+      ]
+    },
+    "agent_cli": {
+      "symbols": {
+        "code": 0,
+        "ms": 7.79,
+        "bytes": 321,
+        "hits": 1,
+        "ok": true
+      },
+      "def_handle_docs": {
+        "code": 0,
+        "ms": 8.01,
+        "bytes": 332,
+        "ok": true
+      },
+      "refs_handle": {
+        "code": 0,
+        "ms": 12.51,
+        "bytes": 1159,
+        "files": 6,
+        "hits": 18,
+        "ok": true
+      },
+      "impls": {
+        "code": 0,
+        "ms": 30.74,
+        "bytes": 2040,
+        "hits": 20,
+        "ok": true
+      },
+      "outline": {
+        "code": 0,
+        "ms": 10.02,
+        "bytes": 4060,
+        "items": 5,
+        "ok": true
+      }
+    }
+  }
+}

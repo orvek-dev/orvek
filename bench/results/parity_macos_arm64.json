@@ -1,0 +1,512 @@
+{
+  "label": "baseline_macos_arm64",
+  "timestamp": "2026-12-29T14:49:55.423102+00:00",
+  "platform": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "release": "27.3.0"
+  },
+  "ra_version": "rust-analyzer 1.100.1 (20ddd0171 2026-11-25)",
+  "glancer_version": null,
+  "synthetic": {
+    "corpus": "synthetic_rust2024",
+    "total_probes": 32,
+    "rsym": {
+      "cold_index_ms": 773.2,
+      "warm_init_ms": 4.75,
+      "ready_ms": 7.1,
+      "p50_ms": 0.375,
+      "p95_ms": 1.636,
+      "max_ms": 4.72,
+      "mem": {
+        "ps_rss_mb": 15.84,
+        "phys_footprint_mb": 3.98,
+        "phys_peak_mb": 4.33,
+        "mapped_file_rss_mb": 3.94
+      },
+      "summary_counts": {
+        "EXACT_MATCH": 30,
+        "MISMATCH": 1,
+        "PARTIAL": 1
+      },
+      "comparisons": [
+        {
+          "id": "def_cross_crate_fn",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.434,
+          "ra_ms": 45.808,
+          "note": "both -> ['crate_core/src/model.rs:13']"
+        },
+        {
+          "id": "def_cross_crate_type",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.187,
+          "ra_ms": 0.275,
+          "note": "both -> ['crate_core/src/model.rs:6']"
+        },
+        {
+          "id": "def_std_pathbuf",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 2.478,
+          "ra_ms": 262.025,
+          "note": "both -> ['sysroot:std/src/path.rs:1215']"
+        },
+        {
+          "id": "def_std_hashmap",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.31,
+          "ra_ms": 0.261,
+          "note": "both -> ['sysroot:std/src/collections/hash/map.rs:245']"
+        },
+        {
+          "id": "def_arc_deref_chain_method",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 4.718,
+          "ra_ms": 0.157,
+          "note": "both -> ['crate_core/src/model.rs:17']"
+        },
+        {
+          "id": "def_trait_gat_method",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.47,
+          "ra_ms": 0.176,
+          "note": "both -> ['crate_core/src/model.rs:65']"
+        },
+        {
+          "id": "def_blanket_impl_method",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.411,
+          "ra_ms": 0.143,
+          "note": "both -> ['crate_core/src/model.rs:85']"
+        },
+        {
+          "id": "def_derive_clone_method",
+          "category": "definition",
+          "status": "MISMATCH",
+          "cand_ms": 0.34,
+          "ra_ms": 0.153,
+          "note": "cand=['sysroot:core/src/clone.rs:753'] vs ra=['crate_core/src/model.rs:5']"
+        },
+        {
+          "id": "def_macro_rules_struct",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.222,
+          "ra_ms": 0.089,
+          "note": "both -> ['crate_core/src/lib.rs:26']"
+        },
+        {
+          "id": "def_macro_rules_method",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.45,
+          "ra_ms": 0.091,
+          "note": "both -> ['crate_core/src/lib.rs:19', 'crate_core/src/lib.rs:26']"
+        },
+        {
+          "id": "def_same_name_alpha_run",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.41,
+          "ra_ms": 0.072,
+          "note": "both -> ['crate_core/src/model.rs:28']"
+        },
+        {
+          "id": "def_same_name_beta_run",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.394,
+          "ra_ms": 0.09,
+          "note": "both -> ['crate_core/src/model.rs:38']"
+        },
+        {
+          "id": "def_closure_param_method",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.434,
+          "ra_ms": 0.103,
+          "note": "both -> ['crate_core/src/model.rs:17']"
+        },
+        {
+          "id": "def_shadowed_local_method",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.518,
+          "ra_ms": 0.073,
+          "note": "both -> ['crate_core/src/model.rs:17']"
+        },
+        {
+          "id": "def_destructured_local",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.15,
+          "ra_ms": 0.085,
+          "note": "both -> ['crate_app/src/main.rs:40']"
+        },
+        {
+          "id": "decl_impl_trait_method",
+          "category": "declaration",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.181,
+          "ra_ms": 0.105,
+          "note": "both -> ['crate_core/src/model.rs:47']"
+        },
+        {
+          "id": "typedef_try_local_w",
+          "category": "typeDefinition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.193,
+          "ra_ms": 0.985,
+          "note": "both -> ['crate_core/src/model.rs:6']"
+        },
+        {
+          "id": "typedef_gat_return_out_ref",
+          "category": "typeDefinition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.324,
+          "ra_ms": 0.072,
+          "note": "both -> ['crate_core/src/model.rs:6']"
+        },
+        {
+          "id": "impl_trait_pipeline",
+          "category": "implementation",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.151,
+          "ra_ms": 0.326,
+          "note": "exact set (1 hits)"
+        },
+        {
+          "id": "impl_struct_widget",
+          "category": "implementation",
+          "status": "PARTIAL",
+          "cand_ms": 1.183,
+          "ra_ms": 0.142,
+          "note": "cand=4 ra=3 common=3 (P=0.75 R=1.00) only_cand=['crate_core/src/model.rs:84'] only_ra=[]"
+        },
+        {
+          "id": "hover_widget_struct_doc",
+          "category": "hover",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.19,
+          "ra_ms": 1.206,
+          "note": "cand='`crate_core::model` ```rust pub struct Widget ``` --- Core domain record' | ra=' ```rust crate_core::model ``` ```rust pub struct Widget { pub id: u64, '"
+        },
+        {
+          "id": "hover_try_local_w",
+          "category": "hover",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.162,
+          "ra_ms": 8.74,
+          "note": "cand='```rust let w: Widget ```' | ra=' ```rust let w: Widget ``` --- size = 32 (0x20), align = 0x8, needs Drop'"
+        },
+        {
+          "id": "hover_gat_local_out_ref",
+          "category": "hover",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.323,
+          "ra_ms": 0.175,
+          "note": "cand='```rust let out_ref: &Widget ```' | ra=' ```rust let out_ref: &Widget ``` --- size = 8, align = 0x8, no Drop'"
+        },
+        {
+          "id": "hover_std_pathbuf_doc",
+          "category": "hover",
+          "status": "EXACT_MATCH",
+          "cand_ms": 1.031,
+          "ra_ms": 1.077,
+          "note": "cand='`std::path` ```rust pub struct PathBuf ``` --- An owned, mutable path (a' | ra=' ```rust std::path ``` ```rust pub struct PathBuf { /* \u2026 */ } ``` --- An'"
+        },
+        {
+          "id": "refs_alpha_run_disambig",
+          "category": "references",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.649,
+          "ra_ms": 1.424,
+          "note": "exact set (2 hits)"
+        },
+        {
+          "id": "refs_helper_mid",
+          "category": "references",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.357,
+          "ra_ms": 0.145,
+          "note": "exact set (2 hits)"
+        },
+        {
+          "id": "docsym_core_model",
+          "category": "documentSymbol",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.425,
+          "ra_ms": 0.735,
+          "note": "all 26 named symbols match 1:1 (total nodes cand=30 ra=34)"
+        },
+        {
+          "id": "highlight_local_out_ref",
+          "category": "documentHighlight",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.195,
+          "ra_ms": 0.209,
+          "note": "exact lines (4 lines)"
+        },
+        {
+          "id": "ws_sym_widget_pipeline",
+          "category": "workspace/symbol",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.118,
+          "ra_ms": 1.55,
+          "note": "both found `WidgetPipeline` (hits cand=1 ra=1)"
+        },
+        {
+          "id": "inlay_compute_pipeline",
+          "category": "inlayHint",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.877,
+          "ra_ms": 1.431,
+          "note": "type_hints lines cand=21 ra=21 exact_type_match=21/21 diffs=[]"
+        },
+        {
+          "id": "call_hierarchy_helper_mid",
+          "category": "callHierarchy",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.752,
+          "ra_ms": 0.42,
+          "note": "prep(C=['helper_mid'],RA=['helper_mid']) in(C=1,RA=1,diff_ra=[]) out(C=['helper_leaf'],RA=['helper_leaf'])"
+        },
+        {
+          "id": "unsaved_def_live_added_fn",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.48,
+          "ra_ms": 0.606,
+          "note": "both -> ['crate_app/src/main.rs:58']"
+        }
+      ]
+    },
+    "rust_analyzer": {
+      "init_ms": 31.87,
+      "ready_ms": 3328.4,
+      "p50_ms": 0.175,
+      "p95_ms": 21.714,
+      "max_ms": 262.02,
+      "mem": {
+        "ps_rss_mb": 536.44,
+        "phys_footprint_mb": 372.3,
+        "phys_peak_mb": 537.1,
+        "mapped_file_rss_mb": 0.08
+      }
+    },
+    "rust_glancer": null
+  },
+  "rsym_workspace": {
+    "corpus": "rsym_workspace",
+    "total_probes": 19,
+    "rsym": {
+      "cold_index_ms": 2129.3,
+      "warm_init_ms": 4.31,
+      "ready_ms": 12.5,
+      "p50_ms": 1.323,
+      "p95_ms": 19.335,
+      "max_ms": 21.94,
+      "mem": {
+        "ps_rss_mb": 25.55,
+        "phys_footprint_mb": 5.08,
+        "phys_peak_mb": 5.49,
+        "mapped_file_rss_mb": 8.73
+      },
+      "summary_counts": {
+        "EXACT_MATCH": 16,
+        "PARTIAL": 3
+      },
+      "comparisons": [
+        {
+          "id": "rsym_def_navengine_open",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 2.051,
+          "ra_ms": 403.7,
+          "note": "both -> ['crates/rsym-resolve/src/engine/mod.rs:261']"
+        },
+        {
+          "id": "rsym_def_std_pathbuf",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 3.44,
+          "ra_ms": 0.261,
+          "note": "both -> ['sysroot:std/src/path.rs:1215']"
+        },
+        {
+          "id": "rsym_hover_std_pathbuf",
+          "category": "hover",
+          "status": "EXACT_MATCH",
+          "cand_ms": 1.219,
+          "ra_ms": 1.415,
+          "note": "cand='`std::path` ```rust pub struct PathBuf ``` --- An owned, mutable path (a' | ra=' ```rust std::path ``` ```rust pub struct PathBuf { /* \u2026 */ } ``` --- An'"
+        },
+        {
+          "id": "rsym_def_memmap2_crate",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.784,
+          "ra_ms": 0.185,
+          "note": "both -> ['crates.io:memmap2-0.9.12/src/lib.rs:1']"
+        },
+        {
+          "id": "rsym_def_memmap2_mmap",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.684,
+          "ra_ms": 0.546,
+          "note": "both -> ['crates.io:memmap2-0.9.12/src/lib.rs:893']"
+        },
+        {
+          "id": "rsym_def_expr_self",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.56,
+          "ra_ms": 14.169,
+          "note": "both -> ['crates/rsym-store/src/world.rs:271']"
+        },
+        {
+          "id": "rsym_typedef_expr_self",
+          "category": "typeDefinition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.898,
+          "ra_ms": 0.175,
+          "note": "both -> ['crates/rsym-store/src/world.rs:21']"
+        },
+        {
+          "id": "rsym_def_self_header_field",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.641,
+          "ra_ms": 0.088,
+          "note": "both -> ['crates/rsym-store/src/world.rs:23']"
+        },
+        {
+          "id": "rsym_def_arc_deref_method",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 1.214,
+          "ra_ms": 9.563,
+          "note": "both -> ['crates/rsym-store/src/world.rs:467']"
+        },
+        {
+          "id": "rsym_def_try_local_method",
+          "category": "definition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 6.836,
+          "ra_ms": 6.275,
+          "note": "both -> ['crates/rsym-resolve/src/engine/nav.rs:8']"
+        },
+        {
+          "id": "rsym_typedef_engine_local",
+          "category": "typeDefinition",
+          "status": "EXACT_MATCH",
+          "cand_ms": 2.783,
+          "ra_ms": 0.136,
+          "note": "both -> ['crates/rsym-resolve/src/engine/mod.rs:253']"
+        },
+        {
+          "id": "rsym_impl_mmapworld",
+          "category": "implementation",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.51,
+          "ra_ms": 50.424,
+          "note": "exact set (1 hits)"
+        },
+        {
+          "id": "rsym_refs_navengine_open",
+          "category": "references",
+          "status": "EXACT_MATCH",
+          "cand_ms": 19.335,
+          "ra_ms": 1916.825,
+          "note": "exact set (131 hits)"
+        },
+        {
+          "id": "rsym_docsym_world_rs",
+          "category": "documentSymbol",
+          "status": "EXACT_MATCH",
+          "cand_ms": 1.07,
+          "ra_ms": 1.979,
+          "note": "all 66 named symbols match 1:1 (total nodes cand=66 ra=68)"
+        },
+        {
+          "id": "rsym_highlight_self_header",
+          "category": "documentHighlight",
+          "status": "EXACT_MATCH",
+          "cand_ms": 10.587,
+          "ra_ms": 52.049,
+          "note": "exact lines (36 lines)"
+        },
+        {
+          "id": "rsym_ws_sym_mmapworld",
+          "category": "workspace/symbol",
+          "status": "EXACT_MATCH",
+          "cand_ms": 0.202,
+          "ra_ms": 436.973,
+          "note": "both found `MmapWorld` (hits cand=1 ra=1)"
+        },
+        {
+          "id": "rsym_inlay_cli_main",
+          "category": "inlayHint",
+          "status": "PARTIAL",
+          "cand_ms": 2.873,
+          "ra_ms": 30.334,
+          "note": "type_hints lines cand=25 ra=25 exact_type_match=22/25 diffs=['L629: cand=[\\'impl Iterator<Item = &str>\\'] vs ra=[\"Lines<\\'_>\"]', 'L636: cand=[\\'impl Iterator<Item = &str>\\'] vs ra=[\"Lines<\\'_>\"]', \"L652: cand=['i32'] vs ra=['usize']\"]"
+        },
+        {
+          "id": "rsym_inlay_lsp_server",
+          "category": "inlayHint",
+          "status": "PARTIAL",
+          "cand_ms": 7.013,
+          "ra_ms": 24.831,
+          "note": "type_hints lines cand=20 ra=21 exact_type_match=18/20 diffs=[\"L1750: cand=['FxHashMap<PathBuf, OpenDocument>'] vs ra=['HashMap<PathBuf, OpenDocument, \u2026>']\", \"L1758: cand=['FxHashMap<String, PathBuf>'] vs ra=['HashMap<String, PathBuf, \u2026>']\"]"
+        },
+        {
+          "id": "rsym_call_hierarchy_open",
+          "category": "callHierarchy",
+          "status": "PARTIAL",
+          "cand_ms": 26.3,
+          "ra_ms": 20.682,
+          "note": "prep(C=['open'],RA=['open']) in(C=100,RA=121,diff_ra=['adversarial_review_fixes_overlay_mod_fast_dot_cfg_comments_and_unbounded_assoc', 'batch3_pin_generic_bound_custom_slice_index_alias_and_completion_regressions', 'batch4_utf8_completion_opaque_impl_select_clone_and_blanket_assoc_regressions']) out(C=['Ok', 'clone', 'new', 'open'],RA=['Ok', 'clone', 'new', 'open'])"
+        }
+      ]
+    },
+    "rust_analyzer": {
+      "init_ms": 25.49,
+      "ready_ms": 13326.5,
+      "p50_ms": 6.275,
+      "p95_ms": 436.973,
+      "max_ms": 1916.82,
+      "mem": {
+        "ps_rss_mb": 1030.48,
+        "phys_footprint_mb": 800.6,
+        "phys_peak_mb": 1126.4,
+        "mapped_file_rss_mb": 0.08
+      }
+    },
+    "rust_glancer": null
+  },
+  "diagnostics": {
+    "id": "diagnostics_type_mismatch",
+    "category": "publishDiagnostics",
+    "rsym_status": "EXACT_MATCH",
+    "glancer_status": null,
+    "rsym_error_lines": [
+      2
+    ],
+    "glancer_error_lines": null,
+    "ra_error_lines": [
+      2
+    ],
+    "rsym_msg": "mismatched types\nexpected `u32`, found `&str`",
+    "glancer_msg": "",
+    "ra_msg": "mismatched types\nexpected `u32`, found `&str`"
+  }
+}

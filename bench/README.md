@@ -55,8 +55,9 @@ python3 bench/parity_vs_ra.py --label local_run --skip-glancer
 
 > Note: In the LSP parity runs, `rsym-lsp` runs with diagnostics and proc-macros disabled while `rust-analyzer 1.100.1` runs with build scripts and proc-macros enabled. Current multi-repository baselines are maintained in [`docs/SCORECARD.md`](../docs/SCORECARD.md).
 
-- `bench/results/baseline_macos_arm64.json` — macOS `arm64` indexing, LSP soak, AI agent CLI, `didSave`, and 32s idle reclaim on `rsym` and `rust-analyzer` (generated via `bench/run_bench.py`)
-- `bench/results/parity_macos_arm64.json` — macOS `arm64` differential parity (`rsym-lsp` vs `rust-analyzer 1.100.1`, generated via `bench/parity_vs_ra.py`)
+- [`bench/results/baseline_macos_arm64.json`](results/baseline_macos_arm64.json) — macOS `arm64` indexing (`2,036 / 2 ms` on `rsym`, `3,124 / 6 ms` on `rust-analyzer`), LSP soak (`21/21` & `36/36`), AI agent CLI, `didSave` (`7.7 / 9.1 ms`), and 32s idle reclaim (`27.81 MiB` RSS / `3.73 MiB` phys) (generated via `bench/run_bench.py`)
+- [`bench/results/parity_macos_arm64.json`](results/parity_macos_arm64.json) — macOS `arm64` differential parity (`rsym-lsp` `25.55 MiB` RSS / `5.08 MiB` phys / `1.323 ms` P50 / `19.335 ms` P95 vs `rust-analyzer 1.100.1` `1,030.48 MiB` RSS / `800.60 MiB` phys / `6.275 ms` P50 / `436.973 ms` P95; `16` exact / `3` partial + `1/1` diagnostics) (generated via `bench/parity_vs_ra.py`)
+- [`bench/results/zed-references.csv`](results/zed-references.csv) — 5-run alternating Zed interactive Find All References timings & RSS on `SourceRoot` (`61 ms` / `52 ms` / `12.0 MiB` vs `2,766 ms` / `110 ms` / `2,032.4 MiB`)
 
 ## What It Measures
 

@@ -210,61 +210,58 @@ Evaluation spans three repository sets (plus `--all-features` runs on `tower`, `
 | Yardstick | Result | Denominator & Methodology Notes |
 | --- | :--- | :--- |
 | **RA `$0` Conformance** | **974/977** in-scope (`99.7%`) | `192` out-of-scope and `4` harness-skipped of `1,173` upstream tests (`bench/ra_conformance.py`) |
-| **SCIP Go-to-Def (Development corpus)** | **98.1%** exact (`2,453/2,500`) | `6/2,500` wrong targets (`0.24%`), `1.6%` honest-unresolved; max P95 `3.0 ms`, max `7.1 MiB` LSP phys |
+| **SCIP Go-to-Def (Development corpus)** | **98.2%** exact (`2,454/2,500`) | `6/2,500` wrong targets (`0.24%`), `1.5%` honest-unresolved; max P95 `3.1 ms`, max `7.3 MiB` LSP phys |
 | **SCIP Go-to-Def (Extended regression corpus)** | **94.8%** exact (`1,210/1,277`) | **`14/1,277` (`1.10%`) raw wrong targets** (`0/1,277` excluding 14 dual workspace-vs-registry `Cargo.lock` SCIP collisions on `rust-analyzer`); max P95 `9.5 ms`, max `5.8 MiB` LSP phys |
-| **SCIP Go-to-Def (Application corpus)** | **98.9%** exact (`1,483/1,500`) | `2/1,500` wrong targets (`0.13%`), `0.9%` honest-unresolved (`axum`, `tonic`, `sqlx`); max P95 `4.7 ms`, max `5.9 MiB` LSP phys (`6.38 MiB` across all App benchmarks) |
-| **SCIP Find-Refs (Development corpus)** | **97.5%** Micro F1 | Precision `98.2%`, **Recall `96.7%`**, Macro F1 `97.2%` across `500` symbols (`10,480` GT refs); `36` symbols flagged `incomplete`, `0/500` silent misses (`0/1,386` across all 14 corpus configs: 5 dev + 3 extended + 3 application + 3 `--all-features`) |
-| **Masked Completion (0-Prefix)** | **96.2%** R@All (Dev) | `2,000` sites: R@5 `87.6%`, R@1 `53.1%`, MRR `0.675`, max P95 `6.9 ms`; Extended regression corpus `79.4%` default (`93.2%` on `rust-analyzer`); Application corpus `94.2%` |
-| **Compile-Verified Rename** | **57/72** applied, **57/57** compiled | `15` fail-closed refusals (`0` broken builds) + **`21/21` adversarial refusals** across `ripgrep`, `rsym`, `axum` |
-| **Structural Code Actions** | **101/101** offered, **97/101** (`96.0%`) compiled | Closed-loop `cargo check` across `fill_struct_fields`, `fill_match_arms`, `implement_missing_members`, `auto_import` |
-| **Broken Syntax & Live `DirtyOverlay`** | **642/650** (`98.8%`) recovery | `100.0%` retention vs clean (`642/642`) across 8 mid-typing scenarios (`rsym`, `ripgrep`); `0` crashes, `0` disk mutations, max P95 `7.2 ms` |
-| **Agent CLI vs Fair `rg` (30 tasks)** | **97.0%** vs `40.5%` Micro F1 | **`72.0%` fewer estimated tokens (`ceil(bytes / 4)`: `5,087` vs `18,175`)**, P95 `43.3 ms`, `30/30` JSON contract |
+| **SCIP Go-to-Def (Application corpus)** | **98.9%** exact (`1,483/1,500`) | `2/1,500` wrong targets (`0.13%`), `0.9%` honest-unresolved (`axum`, `tonic`, `sqlx`); max P95 `4.5 ms`, max `6.0 MiB` LSP phys (`6.45 MiB` across all App benchmarks) |
+| **SCIP Find-Refs (Development corpus)** | **97.4%** Micro F1 | Precision `98.2%`, **Recall `96.7%`**, Macro F1 `97.2%` across `500` symbols (`10,203` GT refs); `34` symbols flagged `incomplete`, `0/500` silent misses (`0/1,386` across all 14 corpus configs: 5 dev + 3 extended + 3 application + 3 `--all-features`) |
+| **Masked Completion (0-Prefix)** | **96.2%** R@All (Dev) | `2,000` sites: R@5 `87.6%`, R@1 `53.8%`, MRR `0.680`, max P95 `5.8 ms`; Extended regression corpus `79.4%` default (`93.2%` on `rust-analyzer`); Application corpus `94.2%` |
+| **Compile-Verified Rename** | **59/72** applied, **59/59** compiled | `13` fail-closed refusals (`0` broken builds) + **`21/21` adversarial refusals** across `ripgrep`, `rsym`, `axum` |
+| **Structural Code Actions** | **98/98** offered, **95/98** (`96.9%`) compiled | Closed-loop `cargo check` across `fill_struct_fields`, `fill_match_arms`, `implement_missing_members`, `auto_import` |
+| **Broken Syntax & Live `DirtyOverlay`** | **642/650** (`98.8%`) recovery | `100.0%` retention vs clean (`642/642`) across 8 mid-typing scenarios (`rsym`, `ripgrep`); `0` crashes, `0` disk mutations, max P95 `6.5 ms` |
+| **Agent CLI vs Fair `rg` (30 tasks)** | **97.1%** vs `38.1%` Micro F1 | **`73.7%` fewer estimated tokens (`ceil(bytes / 4)`: `5,323` vs `20,230`)**, P95 `25.1 ms`, `30/30` JSON contract |
 
-*Multi-step agent evaluation:* In a 12-task deterministic multi-step protocol replay (`bench/agent_e2e_ab.py --mode protocol-replay`), `rsym` CLI (`impact`/`batch`) scored `95.9%` Combined Micro F1 vs `29.7%` for scoped `rg` + bounded reads, using `93.5%` fewer estimated tokens (`11,685` vs `179,751`) and `12` vs `672` tool calls; full per-workflow tables are in [`docs/SCORECARD.md`](docs/SCORECARD.md).
+*Multi-step agent evaluation:* In a 12-task deterministic multi-step protocol replay (`bench/agent_e2e_ab.py --mode protocol-replay`), `rsym` CLI (`impact`/`batch`) scored `95.5%` Combined Micro F1 vs `30.7%` for scoped `rg` + bounded reads, using `94.5%` fewer estimated tokens (`11,853` vs `215,592`) and `12` vs `861` tool calls; full per-workflow tables are in [`docs/SCORECARD.md`](docs/SCORECARD.md).
 
 **Pull-request regression checks:** On PRs touching Rust crates or benchmark harnesses, [`.github/workflows/pr-bench.yml`](.github/workflows/pr-bench.yml) runs three parallel jobs on `ubuntu-latest`: (1) an alternating A/B performance, memory, and semantic guard (`bench/regression_guard.py`) on `rsym` and `ripgrep 14.1.1`, (2) a 50-probe, 16-capability parity suite against `rust-analyzer` on `ripgrep 14.1.1` (`bench/ripgrep_ra_parity.py`), and (3) the `rust-analyzer` `$0` conformance ratchet (`bench/ra_conformance.py --from-catalog --ratchet`).
 
-<details><summary><strong>Historical v0.1 LSP comparison & indexing snapshots (2026-12-20)</strong></summary>
+<details><summary><strong>LSP comparison & indexing snapshots (macOS arm64 public baseline)</strong></summary>
 
-These reference snapshots were captured on `2026-12-20` against an earlier revision of the rsym workspace (~66k Rust LOC; 1.27M LOC including dependencies) and a 306-crate `rust-analyzer` tree.
+These snapshots were captured on `macOS arm64` against the `rsym` workspace (`254,118` workspace Rust LOC; `1,460,505` indexed LOC across `132` crates including dependencies & sysroot) and a `308`-crate `rust-analyzer` tree (`2,753,018` indexed LOC). Raw JSON: [`bench/results/parity_macos_arm64.json`](bench/results/parity_macos_arm64.json) · [`bench/results/baseline_macos_arm64.json`](bench/results/baseline_macos_arm64.json).
 
-**Configuration note:** In the 2-way LSP timing table below, `rsym-lsp` opened a prebuilt index with Cargo diagnostics (`--no-diagnostics`) and procedural macros disabled, whereas `rust-analyzer 1.100.1` ran with build scripts and procedural macros enabled. Each platform ran 19 probes comprising 21 timed requests after initialization; startup waited for rsym’s `$/progress` end event or for `rust-analyzer` to remain idle for 800 ms with check-on-save disabled.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-compare-dark.svg" />
+  <img src="docs/assets/bench-compare-light.svg" alt="rsym and rust-analyzer 1.100.1 active memory and query latency comparison on the rsym workspace (macOS arm64)" width="100%" />
+</picture>
 
-### Language server comparison (2026-12-20 snapshot, differing feature configs)
+**Configuration note:** In the 2-way LSP timing table below, `rsym-lsp` opened a prebuilt index with Cargo diagnostics (`--no-diagnostics`) and procedural macros disabled, whereas `rust-analyzer 1.100.1` ran with build scripts and procedural macros enabled. Both servers ran 19 probes comprising 21 timed requests after initialization; startup waited for rsym’s `$/progress` end event or for `rust-analyzer` to remain idle for 800 ms with check-on-save disabled.
 
-| Server | OS | Ready (ms) | P50 (ms) | P95 (ms) | RSS (MiB) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| rsym-lsp (pre-indexed, checks & proc-macros off) | Linux | 2.3 | 1.394 | 5.162 | 24.72 |
-| rsym-lsp (pre-indexed, checks & proc-macros off) | macOS | 5.2 | 1.033 | 5.472 | 21.80 |
-| rust-analyzer 1.100.1 (build scripts & proc-macros on) | Linux | 4,027.6 | 2.954 | 422.362 | 1,243.55 |
-| rust-analyzer 1.100.1 (build scripts & proc-macros on) | macOS | 4,571.8 | 2.167 | 389.475 | 1,049.11 |
+### Language server comparison (`macOS arm64`, differing feature configs)
 
-16 of 19 probes matched exactly under the harness’s comparison rules on both platforms, and 3 matched partially (fewer inlay type hints in two sampled ranges, one `i32` vs `usize` inference mismatch, and one omitted `Ok` outgoing call).
+| Server | OS | Ready (ms) | P50 (ms) | P95 (ms) | RSS (MiB) | Phys (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| rsym-lsp (pre-indexed, checks & proc-macros off) | macOS arm64 | 12.5 | 1.323 | 19.335 | 25.55 | 5.08 |
+| rust-analyzer 1.100.1 (build scripts & proc-macros on) | macOS arm64 | 13,326.5 | 6.275 | 436.973 | 1,030.48 | 800.60 |
 
-### rsym indexing and memory (2026-12-20 snapshot)
+16 of 19 probes matched exactly under the harness’s comparison rules, and 3 matched partially (`22/25` and `18/20` exact inlay type hints in two sampled ranges, and `100` capped incoming calls vs `121` in `rust-analyzer` with exact outgoing calls), plus `1/1` diagnostics test matched.
+
+### rsym indexing and memory (`macOS arm64`)
 
 | Source tree | OS | Crates | Lines | Cold / warm (ms) | Peak RSS (MiB) | Disk (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| rsym | Linux | 132 | 1,266,398 | 955 / 164 | 158.45 | 14.7 |
-| rsym | macOS | 131 | 1,265,227 | 1,244 / 288 | 132.67 | 14.7 |
-| rust-analyzer | Linux | 306 | 3,145,778 | 1,200 / 544 | 233.77 | 43.7 |
-| rust-analyzer | macOS | 306 | 2,745,857 | 2,190 / 772 | 197.92 | 30.4 |
+| rsym | macOS arm64 | 132 | 1,460,505 | 2,036 / 2 | 131.25 | 18.5 |
+| rust-analyzer | macOS arm64 | 308 | 2,753,018 | 3,124 / 6 | 173.20 | 34.3 |
 
 | Source tree | OS | Checks | P50 / P95 (ms) | Active RSS / Phys (MiB) | Idle RSS / Phys (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| rsym | Linux | 21/21 | 1.512 / 5.469 | 25.29 / 23.27 | — |
-| rsym | macOS | 21/21 | 1.719 / 5.463 | 23.36 / 13.50 | — |
-| rust-analyzer | Linux | 36/36 | 3.415 / 18.109 | 43.29 / 41.27 | 9.85 / 2.75 |
-| rust-analyzer | macOS | 36/36 | 3.153 / 18.078 | 38.97 / 16.80 | 29.72 / 3.99 |
+| rsym | macOS arm64 | 21/21 | 2.521 / 19.599 | 27.86 / 5.25 | — |
+| rust-analyzer | macOS arm64 | 36/36 | 6.020 / 47.338 | 39.97 / 6.58 | 27.81 / 3.73 |
 
-### One-shot CLI queries (2026-12-20 snapshot, wall time in ms)
+### One-shot CLI queries (`macOS arm64`, wall time in ms)
 
 | Source tree | OS | `symbols` | `def --docs` | `refs` | `impls` | `outline --pub-only` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| rsym | Linux | 2.19 | 1.82 | 5.01 | 2.32 | 2.06 |
-| rsym | macOS | 5.73 | 4.64 | 7.34 | 4.63 | 4.75 |
-| rust-analyzer | Linux | 3.55 | 2.74 | 7.10 | 15.94 | 4.69 |
-| rust-analyzer | macOS | 9.06 | 5.77 | 10.92 | 21.04 | 9.67 |
+| rsym | macOS arm64 | 6.07 | 5.14 | 9.56 | 9.66 | 7.76 |
+| rust-analyzer | macOS arm64 | 7.79 | 8.01 | 12.51 | 30.74 | 10.02 |
 
 [Full scorecard](docs/SCORECARD.md) · [Reproduce the runs](bench/README.md)
 
