@@ -1,0 +1,328 @@
+name: PR Benchmark Guard
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "bench/regression_guard.py"
+      - "bench/ripgrep_ra_parity.py"
+      - "bench/parity_vs_ra.py"
+      - "bench/ra_conformance.py"
+      - "bench/conformance/**"
+      - ".github/workflows/pr-bench.yml"
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Number of alternating A/B rounds"
+        required: false
+        default: "3"
+        type: string
+      include_idle:
+        description: "Run 34s idle memory reclaim check on final round"
+        required: false
+        default: true
+        type: boolean
+      baseline_ref:
+        description: "Baseline git ref (default: main)"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  regression-guard:
+    name: Alternating A/B Perf, RSS & Semantic Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout candidate (PR head)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: cand
+          persist-credentials: false
+
+      - name: Checkout baseline (target branch)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.baseline_ref || 'main' }}
+          path: base
+          persist-credentials: false
+
+      - name: Checkout pinned real-world corpus (BurntSushi/ripgrep 14.1.1)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: BurntSushi/ripgrep
+          ref: "14.1.1"
+          path: ripgrep
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rust-src
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            base
+            cand
+            ripgrep
+
+      - name: Fetch ripgrep dependencies
+        working-directory: ripgrep
+        run: cargo fetch --locked
+
+      - name: Build baseline release binaries
+        working-directory: base
+        run: cargo build --release --locked -p rsym
+
+      - name: Build candidate release binaries
+        working-directory: cand
+        run: cargo build --release --locked -p rsym
+
+      - name: Run alternating A/B regression guard (rsym + ripgrep 14.1.1)
+        id: guard
+        shell: bash
+        env:
+          ROUNDS: ${{ inputs.rounds || '3' }}
+          INCLUDE_IDLE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.include_idle) || 'true' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.baseline_ref || 'main' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set +e
+          OUT_DIR="${RUNNER_TEMP}/pr-bench-ab"
+          mkdir -p "${OUT_DIR}"
+
+          EXTRA_ARGS=()
+          if [ "${INCLUDE_IDLE}" = "true" ]; then
+            EXTRA_ARGS+=(--include-idle)
+          fi
+
+          if ! [[ "${ROUNDS}" =~ ^[0-9]+$ ]] || [ "${ROUNDS}" -lt 1 ] || [ "${ROUNDS}" -gt 10 ]; then
+            echo "ERROR: rounds must be an integer between 1 and 10 (got: ${ROUNDS})" >&2
+            exit 1
+          fi
+
+          # Shared CI runners have higher latency jitter than bare metal; require a
+          # majority-of-rounds regression above both relative and absolute floors while
+          # keeping every semantic correctness gate (including ripgrep 30-site replay) blocking.
+          python3 cand/bench/regression_guard.py \
+            --workspace cand \
+            --baseline-dir base/target/release \
+            --candidate-dir cand/target/release \
+            --ripgrep-root ripgrep \
+            --rounds "${ROUNDS}" \
+            --latency-warn-pct 20 \
+            --latency-abs-floor-ms 2.0 \
+            --rss-warn-pct 8 \
+            --rss-abs-floor-mib 2.0 \
+            --fail-on-regression \
+            --json-out "${OUT_DIR}/report.json" \
+            --markdown-out "${OUT_DIR}/report.md" \
+            "${EXTRA_ARGS[@]}"
+          export GUARD_RC=$?
+
+          if [ -f "${OUT_DIR}/report.md" ]; then
+            {
+              echo "_Base: \`${BASE_SHA:0:12}\` · Head: \`${HEAD_SHA:0:12}\` · Runner: \`ubuntu-latest\`_"
+              echo ""
+              cat "${OUT_DIR}/report.md"
+            } > "${OUT_DIR}/comment.md"
+            cat "${OUT_DIR}/comment.md" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            {
+              echo "## rsym Automated Performance, Memory & Correctness Regression Guard"
+              echo ""
+              echo "Benchmark harness exited with code \`${GUARD_RC}\` before writing a report. Check workflow logs for details."
+            } > "${OUT_DIR}/comment.md"
+            cat "${OUT_DIR}/comment.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          python3 - <<'PY' > "${OUT_DIR}/meta.json"
+          import json, os
+          print(json.dumps({
+              "pr_number": int(os.environ["PR_NUMBER"]) if os.environ.get("PR_NUMBER", "").isdigit() else None,
+              "base_sha": os.environ.get("BASE_SHA", ""),
+              "head_sha": os.environ.get("HEAD_SHA", ""),
+              "exit_code": int(os.environ.get("GUARD_RC", "1")),
+          }))
+          PY
+
+          echo "exit_code=${GUARD_RC}" >> "${GITHUB_OUTPUT}"
+          exit "${GUARD_RC}"
+
+      - name: Upload A/B benchmark report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-bench-ab-report
+          path: |
+            ${{ runner.temp }}/pr-bench-ab/comment.md
+            ${{ runner.temp }}/pr-bench-ab/report.md
+            ${{ runner.temp }}/pr-bench-ab/report.json
+            ${{ runner.temp }}/pr-bench-ab/meta.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  ripgrep-ra-parity:
+    name: Real-World Parity vs rust-analyzer (ripgrep 14.1.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout candidate (PR head)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: cand
+          persist-credentials: false
+
+      - name: Checkout pinned real-world corpus (BurntSushi/ripgrep 14.1.1)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: BurntSushi/ripgrep
+          ref: "14.1.1"
+          path: ripgrep
+          persist-credentials: false
+
+      - name: Install Rust toolchain + rust-analyzer
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rust-src, rust-analyzer
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            cand
+            ripgrep
+
+      - name: Fetch ripgrep dependencies
+        working-directory: ripgrep
+        run: cargo fetch --locked
+
+      - name: Build candidate release binaries
+        working-directory: cand
+        run: cargo build --release --locked -p rsym
+
+      - name: Run 50-probe ripgrep 14.1.1 parity vs rust-analyzer
+        shell: bash
+        run: |
+          set +e
+          OUT_DIR="${RUNNER_TEMP}/pr-bench-parity"
+          mkdir -p "${OUT_DIR}"
+          RA_BIN="$(rustup which rust-analyzer)"
+
+          python3 cand/bench/ripgrep_ra_parity.py \
+            --ripgrep-root ripgrep \
+            --bin-dir cand/target/release \
+            --ra-bin "${RA_BIN}" \
+            --max-mismatches 0 \
+            --min-exact-matches 40 \
+            --min-inlay-exact-types 25 \
+            --max-rsym-rss-mib 90 \
+            --max-rsym-p95-ms 60 \
+            --fail-on-regression \
+            --json-out "${OUT_DIR}/parity.json" \
+            --markdown-out "${OUT_DIR}/parity.md"
+          PARITY_RC=$?
+
+          if [ -f "${OUT_DIR}/parity.md" ]; then
+            cat "${OUT_DIR}/parity.md" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            {
+              echo "## Real-World Parity Guard: \`rsym-lsp\` vs \`rust-analyzer\` on \`ripgrep 14.1.1\`"
+              echo ""
+              echo "Parity harness exited with code \`${PARITY_RC}\` before writing a report. Check workflow logs for details."
+            } > "${OUT_DIR}/parity.md"
+            cat "${OUT_DIR}/parity.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${PARITY_RC}"
+
+      - name: Upload RA parity report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-bench-ra-parity-report
+          path: |
+            ${{ runner.temp }}/pr-bench-parity/parity.md
+            ${{ runner.temp }}/pr-bench-parity/parity.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  ra-conformance-ratchet:
+    name: rust-analyzer $0 Conformance Ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout candidate (PR head)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: cand
+          persist-credentials: false
+
+      - name: Install Rust toolchain (with rust-src for sysroot fixtures)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rust-src
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            cand
+
+      - name: Build candidate release binaries
+        working-directory: cand
+        run: cargo build --release --locked -p rsym
+
+      - name: Run rust-analyzer $0 Conformance Ratchet (from committed catalog)
+        shell: bash
+        run: |
+          set +e
+          OUT_DIR="${RUNNER_TEMP}/pr-bench-conformance"
+          mkdir -p "${OUT_DIR}"
+
+          python3 cand/bench/ra_conformance.py \
+            --from-catalog \
+            --ratchet \
+            --bin-dir cand/target/release \
+            > "${OUT_DIR}/ratchet.log" 2>&1
+          RATCHET_RC=$?
+
+          cat "${OUT_DIR}/ratchet.log"
+          {
+            echo "## rust-analyzer \`\$0\` Conformance Ratchet"
+            echo ""
+            echo '```text'
+            tail -n 60 "${OUT_DIR}/ratchet.log"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${RATCHET_RC}"
+
+      - name: Upload conformance ratchet log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-bench-conformance-ratchet
+          path: ${{ runner.temp }}/pr-bench-conformance/ratchet.log
+          retention-days: 14
+          if-no-files-found: ignore

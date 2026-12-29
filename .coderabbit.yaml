@@ -1,0 +1,116 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+early_access: false
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  poem: false
+  review_status: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 5
+    base_branches:
+      - "^main$"
+
+  path_filters:
+    - "!Cargo.lock"
+    - "!docs/assets/**"
+    - "!bench/results/**"
+
+  path_instructions:
+    - path: "**/Cargo.toml"
+      instructions: |
+        Verify rsym's dependency and licensing invariants:
+        - NEVER allow introducing `salsa`, `rowan`, `chalk`, or `roaring` (directly or transitively).
+        - Flag any non-permissive dependencies (GPL, AGPL, LGPL, MPL) or unnecessary crate bloat.
+        - Check MSRV (`rust-version`) compatibility with the workspace manifest.
+
+    - path: "crates/rsym-parser/**"
+      instructions: |
+        Verify parser correctness, zero-resident-AST discipline, and attribution hygiene:
+        - Keep `rsym-parser` standalone with zero `salsa`/`rowan` dependencies and bounded thread-local scratch buffers (`release_thread_scratch`).
+        - Preserve `ParseMode::SkeletonOnly` O(N) body skipping and nested-item detection without panicking on malformed or truncated UTF-8/token streams.
+        - Maintain accurate upstream attribution comments when modifying adapted `rust-analyzer` grammar files.
+
+    - path: "crates/rsym-cfg/**"
+      instructions: |
+        Verify `#[cfg]` / `#[cfg_attr]` lexical and evaluation soundness:
+        - Never panic on malformed, deeply nested, or unrecognized `cfg(...)` predicates; return honest fallback evaluation semantics.
+        - Keep `cfg_attr` splitting and predicate matching consistent with Rust edition and target-triple conventions.
+
+    - path: "crates/rsym-store/**"
+      instructions: |
+        Audit binary format and memory-safety invariants carefully:
+        - Scrutinize every `unsafe` block (`bytemuck`, `memmap2`, `madvise`, Windows memory API FFI).
+        - Ensure `.ridx` and `world.ridx` parsers validate magic, version, section bounds, pointer alignment, and element divisibility, returning `io::ErrorKind::InvalidData` instead of panicking on malformed or truncated inputs.
+        - Verify `.ridx` writes remain strictly immutable and atomic (write temp file + atomic `rename(2)` on Unix or validated same-directory snapshot pointer flip on Windows under `CasFileLock`).
+
+    - path: "crates/rsym-index/**"
+      instructions: |
+        Verify Workspace Trust, incremental publishing, and version hygiene:
+        - Never execute `build.rs`, `cargo check`, or load compiled proc-macro dylibs unless explicitly opted in.
+        - Offline agent refresh paths must preserve `--offline`, `allow_proc_macros = false`, and `RUSTUP_AUTO_INSTALL=0`.
+        - Check whether changes to extracted shard/world semantics require bumping `SEMANTIC_VERSION` or `FORMAT_VERSION`.
+
+    - path: "crates/rsym-mbe/**"
+      instructions: |
+        Verify proc-macro and macro expansion safety:
+        - Keep proc-macro dylib loading strictly opt-in and bounded by timeouts/resource limits.
+        - Ensure declarative `macro_rules!` / `cfg_if!` / `cfg_select!` expansion stays bounded against recursion/expansion bombs.
+
+    - path: "crates/rsym-resolve/**"
+      instructions: |
+        Enforce rsym's zero-resident-AST and low-memory architecture:
+        - Flag any new long-lived AST caches, resident syntax trees, or unbounded caches on `NavEngine` / `Resolver`.
+        - Keep Tier 2 inference, trait solving, and Stage 2 reference verification ephemeral and bounded.
+        - Watch for unnecessary allocations/clones on hot LSP paths (completion, hover, inlayHint, documentSymbol, references, didChange).
+        - Preserve honest resolution metadata (`confidence`, `incomplete`, `truncated`) rather than silently fabricating unique targets.
+
+    - path: "crates/rsym-ty/**"
+      instructions: |
+        Ensure the trait-solver bridge remains strictly ephemeral per query (`bumpalo` arena dropped after query completion) with bounded recursion/fuel limits and zero Salsa/Rowan coupling.
+
+    - path: "crates/rsym-lsp/**"
+      instructions: |
+        Check LSP protocol correctness, responsiveness, and memory discipline:
+        - Verify 0-based UTF-16 code unit coordinate conversion (especially around non-ASCII/emoji characters).
+        - Preserve single-worker responsiveness, cooperative cancellation (`$/cancelRequest`), and idle memory reclaim (`MADV_DONTNEED` / Windows working-set trim + `mimalloc` purge).
+        - Ensure CLI `--no-diagnostics` and `--no-proc-macros` remain hard overrides that cannot be re-enabled by env vars or `initializationOptions`.
+        - Never execute `cargo check` / proc-macros in untrusted default mode.
+
+    - path: "crates/rsym/**"
+      instructions: |
+        Verify CLI / AI agent contract:
+        - `--format agent` must always emit valid single-line JSON respecting `--max-bytes`, even on usage/runtime errors.
+        - Preserve 1-based line, 1-based UTF-8 byte column CLI coordinates and documented exit codes (0/2/3/4/5/6).
+        - Ensure `--fresh=auto` read queries remain strictly offline and pure-parse.
+
+    - path: "bench/**"
+      instructions: |
+        Audit benchmark methodology, reproducibility, and output hygiene strictly:
+        - NEVER silently skip missing probe files, needles, or edit targets; fail fast and assert exact expected probe counts.
+        - NEVER turn missing or 0-sample metrics (`None`) into `0.0`, fabricate fallback constants, or award PASS to unmeasured guardrails — render `N/A` honestly.
+        - NEVER hardcode local machine paths (`/Users/...`, `/Volumes/...`, developer-specific directories) in scripts or emitted JSON/Markdown/HTML outputs; derive paths from `Path(__file__).resolve()`, env vars (`RSYM_CORPORA_DIR`, `RSYM_RA_ROOT`, `RSYM_RA_BIN`), or `rustup which`.
+        - Never hide raw wrong-target counts behind collision-adjusted numbers; always display raw counts alongside adjusted analyses.
+
+    - path: "scripts/**"
+      instructions: |
+        Audit installer scripts (`install.sh`, `install.ps1`) for security and cross-platform reliability:
+        - Always verify SHA-256 checksums before extracting or installing archives.
+        - Quote all path expansions safely (handle spaces and Unicode in install/temp paths) and clean up temporary directories reliably.
+        - Keep installed binaries consistent with `.github/workflows/release.yml` archive layouts.
+
+    - path: ".github/workflows/**"
+      instructions: |
+        Audit GitHub Actions security and reliability:
+        - Enforce least-privilege `permissions`.
+        - Never check out or execute untrusted fork PR code inside `pull_request_target` or privileged `workflow_run` jobs.
+
+chat:
+  auto_reply: true

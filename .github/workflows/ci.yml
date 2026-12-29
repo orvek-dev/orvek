@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+          - name: macOS arm64
+            os: macos-latest
+          - name: Windows x86_64
+            os: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy, rust-src
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check forbidden dependencies (no salsa / rowan / chalk / roaring)
+        shell: bash
+        run: |
+          if cargo tree --workspace --locked | grep -iE 'salsa|rowan|chalk|roaring'; then
+            echo "ERROR: Forbidden dependency detected!"
+            exit 1
+          fi
+
+      - name: Clippy (all targets, warnings denied)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+
+      - name: Check rustdoc (warnings denied)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Smoke test cargo install & CLI binaries
+        shell: bash
+        run: |
+          SMOKE_BASE="$(cygpath -m "${RUNNER_TEMP}" 2>/dev/null || printf '%s' "${RUNNER_TEMP}")"
+          EXT=""
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          cargo install --path crates/rsym --locked --root "${SMOKE_BASE}/rsym-smoke"
+          "${SMOKE_BASE}/rsym-smoke/bin/rsym${EXT}" --version
+          "${SMOKE_BASE}/rsym-smoke/bin/rsym${EXT}" --help >/dev/null
+          "${SMOKE_BASE}/rsym-smoke/bin/rsym-lsp${EXT}" --version
+          "${SMOKE_BASE}/rsym-smoke/bin/rsym-lsp${EXT}" --help >/dev/null
+          "${SMOKE_BASE}/rsym-smoke/bin/rsym${EXT}" index --no-std --world "${SMOKE_BASE}/world.ridx" --cache-dir "${SMOKE_BASE}/shards"
+          "${SMOKE_BASE}/rsym-smoke/bin/rsym${EXT}" --format agent --world "${SMOKE_BASE}/world.ridx" --fresh allow symbols MmapWorld
+
+  msrv:
+    name: MSRV (Rust 1.96.0)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install MSRV Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.96.0"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify MSRV check
+        run: cargo check --workspace --all-targets --locked

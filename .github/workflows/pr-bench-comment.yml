@@ -1,0 +1,168 @@
+name: PR Benchmark Comment
+
+on:
+  workflow_run:
+    workflows: ["PR Benchmark Guard"]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+  actions: read
+
+jobs:
+  comment:
+    name: Post Sticky Benchmark Summary
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.repository.id == github.event.repository.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Update sticky PR comment from trusted workflow_run metadata
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const wfRun = context.payload.workflow_run;
+            if (!wfRun || wfRun.event !== "pull_request") {
+              core.info("Ignoring non-pull_request workflow_run event.");
+              return;
+            }
+            if (Number(wfRun.repository?.id) !== Number(context.payload.repository?.id)) {
+              core.info("Ignoring workflow_run from a mismatched repository.");
+              return;
+            }
+
+            // Resolve target PR strictly from trusted GitHub workflow_run metadata.
+            const headSha = String(wfRun.head_sha || "");
+            if (!/^[0-9a-f]{40}$/i.test(headSha)) {
+              core.info("Invalid head_sha on workflow_run; skipping.");
+              return;
+            }
+            const repoId = Number(context.payload.repository?.id);
+            let prNumber = wfRun.pull_requests?.find(
+              (pr) => pr?.base?.repo?.id == null || Number(pr.base.repo.id) === repoId
+            )?.number;
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
+              const openPrs = await github.paginate(github.rest.pulls.list, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: "open",
+                per_page: 100,
+              });
+              const matched = openPrs.find((p) => p.head?.sha === headSha);
+              prNumber = matched?.number;
+            }
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
+              core.info("Could not match workflow_run head_sha to an open PR; skipping.");
+              return;
+            }
+
+            // Build the comment strictly from trusted GitHub API metadata
+            // (never extracting or pasting untrusted PR-controlled artifacts).
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: wfRun.id,
+              per_page: 100,
+            });
+
+            const conclusionBadge = (c) => {
+              switch (c) {
+                case "success":
+                  return "PASS (`success`)";
+                case "failure":
+                  return "FAIL (`failure`)";
+                case "cancelled":
+                  return "CANCELLED (`cancelled`)";
+                case "skipped":
+                  return "SKIPPED (`skipped`)";
+                case "timed_out":
+                  return "TIMED OUT (`timed_out`)";
+                case "neutral":
+                  return "NEUTRAL (`neutral`)";
+                default:
+                  return "UNKNOWN";
+              }
+            };
+
+            const sanitizeCell = (s) =>
+              String(s || "")
+                .replace(/[\r\n]+/g, " ")
+                .replace(/[|`\\\[\]@<>()"']/g, " ")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 120);
+
+            const overallConclusion = conclusionBadge(wfRun.conclusion);
+            const shortSha = headSha.slice(0, 12);
+            const runUrl = String(wfRun.html_url || "");
+            const validRunUrlRe = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs\/\d+$/;
+            const validJobUrlRe = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs\/\d+\/job\/\d+$/;
+            if (!validRunUrlRe.test(runUrl)) {
+              core.info("Unexpected workflow_run html_url; skipping.");
+              return;
+            }
+            const runNumber = Number.isInteger(wfRun.run_number) ? wfRun.run_number : 0;
+
+            const marker = "<!-- rsym-pr-bench -->";
+            const lines = [
+              marker,
+              "## rsym PR Benchmark Guard Summary",
+              "",
+              `- **Commit**: \`${shortSha}\``,
+              `- **Overall status**: ${overallConclusion}`,
+              `- **Detailed Step Summary & artifacts**: [PR Benchmark Guard run #${runNumber}](${runUrl})`,
+              "",
+              "| Job | Status | Details |",
+              "| :--- | :---: | :---: |",
+            ];
+
+            for (const job of jobs) {
+              const name = sanitizeCell(job.name);
+              const status = conclusionBadge(job.conclusion);
+              const jobUrl =
+                typeof job.html_url === "string" && validJobUrlRe.test(job.html_url)
+                  ? `[View job](${job.html_url})`
+                  : "—";
+              lines.push(`| ${name} | ${status} | ${jobUrl} |`);
+            }
+
+            if (jobs.length === 0) {
+              lines.push("| _(no jobs reported)_ | — | — |");
+            }
+
+            lines.push("");
+            lines.push(
+              "_Full A/B latency/RSS tables, ripgrep parity tables, and conformance ratchet logs are published in the workflow Step Summary and downloadable artifacts above._"
+            );
+
+            const body = lines.join("\n");
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+            });
+            const existing = comments.find(
+              (c) =>
+                c.user?.type === "Bot" &&
+                c.user?.login === "github-actions[bot]" &&
+                c.body?.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body,
+              });
+            }
