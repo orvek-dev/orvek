@@ -1,0 +1,30 @@
+[package]
+name = "rsym"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "rsym CLI and LSP server: ultra-low-memory, instant-cold-start Rust semantic navigation engine."
+
+[[bin]]
+name = "rsym"
+path = "src/main.rs"
+
+[[bin]]
+name = "rsym-lsp"
+path = "src/bin/rsym-lsp.rs"
+doc = false
+
+[dependencies]
+clap.workspace = true
+rsym-index.workspace = true
+rsym-lsp.workspace = true
+rsym-resolve.workspace = true
+rsym-store.workspace = true
+mimalloc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

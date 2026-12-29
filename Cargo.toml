@@ -2,12 +2,13 @@
 members = [
     "crates/rsym-parser",
     "crates/rsym-cfg",
-    "crates/rsym-store",
     "crates/rsym-mbe",
-    "crates/rsym-ty",
+    "crates/rsym-store",
     "crates/rsym-index",
     "crates/rsym-resolve",
+    "crates/rsym-ty",
     "crates/rsym-lsp",
+    "crates/rsym",
 ]
 resolver = "3"
 
@@ -17,34 +18,172 @@ edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rsym-dev/rsym"
+readme = "README.md"
+keywords = ["rust", "lsp", "code-navigation", "semantic-search", "ai-agent"]
+categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]
-rustc-hash = "2.1.5"
+rsym-parser = { path = "crates/rsym-parser" }
 rsym-cfg = { path = "crates/rsym-cfg" }
+rsym-mbe = { path = "crates/rsym-mbe" }
+rsym-store = { path = "crates/rsym-store" }
+rsym-index = { path = "crates/rsym-index" }
+rsym-resolve = { path = "crates/rsym-resolve" }
+rsym-ty = { path = "crates/rsym-ty" }
+rsym-lsp = { path = "crates/rsym-lsp" }
+
+# Core zero-copy / indexing / memory crates (all offline-verified against rustc 1.100.1)
 blake3 = "1.8.9"
+bumpalo = "3.20.4"
 bytemuck = "1.25.2"
+cargo_metadata = "0.23.1"
+clap = { version = "4.6.9", features = ["derive"] }
+crossbeam-channel = "0.5.17"
+ena = "0.14.4"
 fst = "0.4.7"
+hashbrown = "0.17.1"
 libc = "0.2.191"
 libmimalloc-sys = { version = "0.1.49", features = ["v2"] }
+lsp-server = "0.7.9"
 memmap2 = "0.9.12"
-rsym-parser = { path = "crates/rsym-parser" }
+mimalloc = { version = "0.1.52", features = ["v2"] }
+rayon = "1.12.0"
+rustc-hash = "2.1.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-bumpalo = "3.20.4"
-ena = "0.14.4"
-hashbrown = "0.17.1"
+url = "2.5.9"
+
+# Official rustc next-generation trait solver (39 transitive crates, 0 salsa/rowan)
 ra-ap-rustc_abi = "0.170.1"
 ra-ap-rustc_ast_ir = "0.170.1"
 ra-ap-rustc_index = "0.170.1"
 ra-ap-rustc_next_trait_solver = "0.170.1"
 ra-ap-rustc_type_ir = "0.170.1"
-rsym-mbe = { path = "crates/rsym-mbe" }
-rsym-store = { path = "crates/rsym-store" }
-cargo_metadata = "0.23.1"
-rayon = "1.12.0"
-rsym-index = { path = "crates/rsym-index" }
-rsym-ty = { path = "crates/rsym-ty" }
-rsym-resolve = { path = "crates/rsym-resolve" }
-crossbeam-channel = "0.5.17"
-lsp-server = "0.7.9"
-url = "2.5.9"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Size-optimize cold external CLI / Cargo-metadata / JSON / LSP-framing / data-model crates and
+# cold front-end/cfg/macro/type-IR library crates (`rsym-lsp`, `rsym-mbe`, `rsym-cfg`,
+# `ra-ap-rustc_type_ir`, `ra-ap-rustc_index`, `smallvec`, `thin-vec`), while keeping the root
+# binary crate (`rsym`, so `strip = "symbols"` and `opt-level = 3` LTO stay active) and EVERY
+# hot engine/solver/indexing/collection crate (`rsym-parser`, `rsym-store`, `rsym-index`,
+# `rsym-resolve`, `rsym-ty`, `ra-ap-rustc_next_trait_solver`, `ena`, `indexmap`, `fst`,
+# `blake3`, `hashbrown`, `memchr`, `rayon`, `rustc-hash`, `bumpalo`, `mimalloc`) at `opt-level = 3`.
+[profile.release.package.rsym-lsp]
+opt-level = "z"
+[profile.release.package.rsym-mbe]
+opt-level = "z"
+[profile.release.package.rsym-cfg]
+opt-level = "s"
+[profile.release.package.ra-ap-rustc_abi]
+opt-level = "z"
+[profile.release.package.ra-ap-rustc_ast_ir]
+opt-level = "z"
+[profile.release.package.ra-ap-rustc_index]
+opt-level = "s"
+[profile.release.package.ra-ap-rustc_type_ir]
+opt-level = "s"
+[profile.release.package.smallvec]
+opt-level = "s"
+[profile.release.package.thin-vec]
+opt-level = "s"
+[profile.release.package.crossbeam-channel]
+opt-level = "s"
+[profile.release.package.crossbeam-deque]
+opt-level = "s"
+[profile.release.package.crossbeam-epoch]
+opt-level = "s"
+[profile.release.package.crossbeam-utils]
+opt-level = "s"
+[profile.release.package.memmap2]
+opt-level = "z"
+[profile.release.package.utf8_iter]
+opt-level = "z"
+[profile.release.package.utf8parse]
+opt-level = "z"
+[profile.release.package.writeable]
+opt-level = "z"
+[profile.release.package.yoke]
+opt-level = "z"
+[profile.release.package.zerofrom]
+opt-level = "z"
+[profile.release.package.potential_utf]
+opt-level = "z"
+[profile.release.package.tinystr]
+opt-level = "z"
+[profile.release.package.icu_normalizer_data]
+opt-level = "z"
+[profile.release.package.icu_properties_data]
+opt-level = "z"
+[profile.release.package.rustc-literal-escaper]
+opt-level = "z"
+[profile.release.package.clap]
+opt-level = "z"
+[profile.release.package.clap_builder]
+opt-level = "z"
+[profile.release.package.clap_lex]
+opt-level = "z"
+[profile.release.package.anstream]
+opt-level = "z"
+[profile.release.package.anstyle]
+opt-level = "z"
+[profile.release.package.anstyle-parse]
+opt-level = "z"
+[profile.release.package.anstyle-query]
+opt-level = "z"
+[profile.release.package.strsim]
+opt-level = "z"
+[profile.release.package.cargo_metadata]
+opt-level = "z"
+[profile.release.package.cargo-platform]
+opt-level = "z"
+[profile.release.package.camino]
+opt-level = "z"
+[profile.release.package.semver]
+opt-level = "z"
+[profile.release.package.url]
+opt-level = "z"
+[profile.release.package.idna]
+opt-level = "z"
+[profile.release.package.idna_adapter]
+opt-level = "z"
+[profile.release.package.percent-encoding]
+opt-level = "z"
+[profile.release.package.form_urlencoded]
+opt-level = "z"
+[profile.release.package.icu_normalizer]
+opt-level = "z"
+[profile.release.package.icu_properties]
+opt-level = "z"
+[profile.release.package.icu_collections]
+opt-level = "z"
+[profile.release.package.icu_locale_core]
+opt-level = "z"
+[profile.release.package.icu_provider]
+opt-level = "z"
+[profile.release.package.zerovec]
+opt-level = "z"
+[profile.release.package.zerotrie]
+opt-level = "z"
+[profile.release.package.litemap]
+opt-level = "z"
+[profile.release.package.tracing]
+opt-level = "z"
+[profile.release.package.tracing-core]
+opt-level = "z"
+[profile.release.package.lsp-server]
+opt-level = "z"
+[profile.release.package.serde]
+opt-level = "z"
+[profile.release.package.serde_core]
+opt-level = "z"
+[profile.release.package.serde_json]
+opt-level = "z"
+[profile.release.package.zmij]
+opt-level = "z"
+[profile.release.package.itoa]
+opt-level = "z"
