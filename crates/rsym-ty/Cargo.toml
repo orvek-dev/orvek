@@ -1,0 +1,22 @@
+[package]
+name = "rsym-ty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-Salsa ephemeral Bump-Arena bridge to ra-ap-rustc_next_trait_solver."
+
+[lib]
+doctest = false
+
+[dependencies]
+bumpalo.workspace = true
+ena.workspace = true
+hashbrown.workspace = true
+ra-ap-rustc_abi.workspace = true
+ra-ap-rustc_ast_ir.workspace = true
+ra-ap-rustc_index.workspace = true
+ra-ap-rustc_next_trait_solver.workspace = true
+ra-ap-rustc_type_ir.workspace = true
+rustc-hash.workspace = true
