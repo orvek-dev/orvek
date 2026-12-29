@@ -1,6 +1,7 @@
 //! Rust module tree, cross-crate name/import/re-export/glob/prelude resolver,
-//! and single-file cursor analyzer with Tier 1 local type propagation.
+//! single-file cursor analyzer with Tier 1 local type propagation, and Tier 2 type inference.
 
+mod completion;
 pub mod cursor;
 pub mod locals;
 pub mod module_tree;
@@ -10,6 +11,7 @@ mod sig;
 pub(crate) mod std_tables;
 pub(crate) mod syntax_tree;
 pub(crate) mod text_scan;
+mod tier2;
 pub mod types;
 
 pub use cursor::{CursorAnalysis, CursorTarget, analyze_cursor, token_byte_span_at};
@@ -25,6 +27,8 @@ pub use overlay::{
 pub use resolver::{FstKindHint, Resolver};
 pub use rsym_parser::{Edition, release_thread_scratch as release_parser_scratch};
 pub use sig::TypeExpr;
+#[doc(hidden)]
+pub use tier2::{solver_arena_invocations, solver_panic_count};
 pub use types::{
     AutoImportEdit, CompletionCandidate, CompletionResolveInfo, CompletionResult,
     CompletionTextEdit, DeepRetryStats, DocumentHighlightHit, GlobalDefId, HoverInfo, ImplFilter,
