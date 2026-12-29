@@ -453,6 +453,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsym-resolve"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "fst",
+ "ra-ap-rustc_ast_ir",
+ "ra-ap-rustc_type_ir",
+ "rsym-cfg",
+ "rsym-index",
+ "rsym-mbe",
+ "rsym-parser",
+ "rsym-store",
+ "rsym-ty",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rsym-store"
 version = "0.1.0"
 dependencies = [

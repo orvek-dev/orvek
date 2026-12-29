@@ -6,6 +6,7 @@ members = [
     "crates/rsym-mbe",
     "crates/rsym-ty",
     "crates/rsym-index",
+    "crates/rsym-resolve",
 ]
 resolver = "3"
 
@@ -40,3 +41,5 @@ rsym-mbe = { path = "crates/rsym-mbe" }
 rsym-store = { path = "crates/rsym-store" }
 cargo_metadata = "0.23.1"
 rayon = "1.12.0"
+rsym-index = { path = "crates/rsym-index" }
+rsym-ty = { path = "crates/rsym-ty" }

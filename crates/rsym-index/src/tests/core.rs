@@ -619,6 +619,92 @@ edition = "2021"
 }
 
 #[test]
+fn index_real_rsym_workspace_and_verify_cas_hits() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("Cargo.toml");
+    assert!(
+        manifest.is_file(),
+        "expected workspace Cargo.toml at {}",
+        manifest.display()
+    );
+
+    let tmp = TempDirGuard::new("rsym-ws");
+    let opts = IndexOptions {
+        manifest_path: manifest,
+        world_path: tmp.path().join("world.ridx"),
+        shards_dir: tmp.path().join("shards"),
+        include_std: false,
+        threads: 4,
+        allow_proc_macros: false,
+        ..Default::default()
+    };
+
+    // Pass 1: cold CAS cache
+    let r1 = index_workspace(&opts).expect("first index pass");
+    assert!(
+        r1.ws_crates >= 7,
+        "expected >= 7 workspace crates, got {}",
+        r1.ws_crates
+    );
+    assert!(
+        r1.ext_crates >= 10,
+        "expected >= 10 external deps, got {}",
+        r1.ext_crates
+    );
+    assert_eq!(r1.cas_hits, 0, "cold pass must have 0 CAS hits");
+    assert_eq!(r1.cas_misses, r1.crates_total);
+
+    let w1 = MmapWorld::open(&opts.world_path).expect("open world pass 1");
+    assert!(w1.verify_checksum());
+    let idx_cid = w1
+        .find_crate_by_name("rsym_index")
+        .expect("find rsym_index");
+    let store_cid = w1
+        .find_crate_by_name("rsym_store")
+        .expect("find rsym_store");
+    assert_eq!(
+        w1.resolve_extern_crate(idx_cid, "rsym_store"),
+        Some(store_cid)
+    );
+    assert!(
+        w1.lookup_exact_symbol("MmapWorld")
+            .iter()
+            .any(|&(cid, _, kind)| cid == store_cid && kind == DefKind::Struct),
+        "SymbolFST must contain rsym_store::MmapWorld"
+    );
+    assert!(
+        !w1.impls_for_self_ty(hash64_str("MmapWorld")).is_empty(),
+        "impls_for_self_ty must contain impls for MmapWorld"
+    );
+    let w1_crates_len = w1.crates().len();
+    let w1_store_impls = w1.impls_for_self_ty(hash64_str("MmapWorld")).len();
+    drop(w1);
+
+    // Pass 2: warm CAS cache -> 100% external dependency CAS cache hits!
+    let r2 = index_workspace(&opts).expect("second index pass");
+    assert_eq!(r2.ext_crates, r1.ext_crates);
+    assert_eq!(r2.ws_crates, r1.ws_crates);
+    assert_eq!(
+        r2.cas_hits, r2.ext_crates,
+        "second pass must hit 100% CAS cache for all {} external deps (got {})",
+        r2.ext_crates, r2.cas_hits
+    );
+    assert_eq!(r2.cas_misses, r2.ws_crates);
+
+    let w2 = MmapWorld::open(&opts.world_path).expect("open world pass 2");
+    assert!(w2.verify_checksum());
+    assert_eq!(w2.crates().len(), w1_crates_len);
+    assert_eq!(
+        w2.impls_for_self_ty(hash64_str("MmapWorld")).len(),
+        w1_store_impls
+    );
+    assert!(w2.ws_files().len() >= 10);
+}
+
+#[test]
 fn macro_rules_cross_crate_cfg_if_bitflags_rustc_crates_and_out_dir_include() {
     let tmp = TempDirGuard::new("macros-include");
     let ws = tmp.path().join("ws");

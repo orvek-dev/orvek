@@ -1,0 +1,29 @@
+[package]
+name = "rsym-resolve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rust module tree, import/re-export/glob/prelude name resolver, and navigation query engine."
+
+[lib]
+doctest = false
+
+[dependencies]
+fst.workspace = true
+rsym-cfg.workspace = true
+rsym-mbe.workspace = true
+rsym-parser.workspace = true
+rsym-store.workspace = true
+rsym-ty.workspace = true
+ra-ap-rustc_ast_ir.workspace = true
+ra-ap-rustc_type_ir.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+rsym-index.workspace = true
+serde_json.workspace = true
