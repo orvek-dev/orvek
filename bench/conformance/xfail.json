@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-27T05:34:48Z",
+  "rsym_version": "rsym 0.1.0",
+  "total_xfail": 3,
+  "xfail": {
+    "goto_definition::cursor_on_impl": {
+      "feature": "goto_definition",
+      "reason": "wrong_target",
+      "detail": "expected 1 target(s), got 1 non-matching"
+    },
+    "hover::hover_const_eval_slice": {
+      "feature": "hover",
+      "reason": "type_mismatch",
+      "detail": "expected const type '&[i32; {const}]', got 'const FOO: &[i32; 5] = &[12; 5]'"
+    },
+    "hover::hover_const_generic_type_alias": {
+      "feature": "hover",
+      "reason": "type_mismatch",
+      "detail": "expected type alias RHS 'Foo<<expr>>', got 'type Foo2 = Foo<2>'"
+    }
+  }
+}
