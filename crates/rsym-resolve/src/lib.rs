@@ -3,13 +3,16 @@
 
 mod completion;
 pub mod cursor;
+pub mod editor;
 pub mod engine;
 pub mod locals;
 pub mod module_tree;
 pub mod overlay;
 mod refs;
+pub mod rename;
 pub mod resolver;
 mod sig;
+pub mod stats;
 pub(crate) mod std_tables;
 pub(crate) mod syntax_tree;
 pub(crate) mod text_scan;
@@ -18,6 +21,12 @@ pub mod types;
 
 pub use completion::{format_qualified_path_insert, ident_span_at};
 pub use cursor::{CursorAnalysis, CursorTarget, analyze_cursor, token_byte_span_at};
+pub use editor::{
+    ExternalDocsTarget, FoldingSpan, QuickActionEdit, RunnableItem, RunnableKind, StructuralAction,
+    SyntaxDiag, folding_ranges_in_source, folding_ranges_in_source_with_line_index,
+    matching_braces_in_source, runnables_in_source, selection_ranges_in_source,
+    syntax_diagnostics_in_source,
+};
 pub use engine::{
     EphemeralLineCache, NavEngine, outline_source, outline_source_arc,
     outline_source_arc_cold_active, outline_source_arc_with_cfg,
@@ -36,9 +45,16 @@ pub use refs::{
     collect_impl_self_ty_tokens_for_header_hit, find_def_name_byte_span,
     find_fn_param_name_byte_span, find_impl_self_ty_byte_span, is_path_invoked_as_call,
 };
+pub use rename::{WorkspaceRenameEdit, WorkspaceRenameOutcome};
 pub use resolver::{FstKindHint, Resolver};
 pub use rsym_parser::{Edition, release_thread_scratch as release_parser_scratch};
 pub use sig::TypeExpr;
+pub use stats::{
+    AnalysisStatsOptions, AnalysisStatsReport, CallCoverage, CrateStatsSummary,
+    DEFAULT_MAX_BODY_BYTES, EngineTelemetry, FailureBucket, FailureReason, FailureSample,
+    FailureSiteCounts, PathCoverage, ResolutionCoverage, ScopeStats, TypeBreakdown, TypeCoverage,
+    WorldStatsSummary,
+};
 #[doc(hidden)]
 pub use tier2::{solver_arena_invocations, solver_panic_count};
 pub use types::{
