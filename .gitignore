@@ -1,0 +1,12 @@
+/target/
+**/target/
+.rsym/
+*.ridx
+*.ridx.tmp
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+bench/results/*.json
+!bench/results/baseline_*.json
+!bench/results/parity_*.json

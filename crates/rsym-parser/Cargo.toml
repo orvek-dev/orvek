@@ -1,0 +1,17 @@
+[package]
+name = "rsym-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-Salsa, zero-rowan fork of rust-analyzer's parser with SkeletonOnly body-skipping mode."
+
+[lib]
+doctest = false
+
+[dependencies]
+drop_bomb = "0.1.5"
+ra-ap-rustc_lexer = "0.180.0"
+rustc-literal-escaper = "0.0.8"
+winnow = { version = "0.7.15", default-features = false }
