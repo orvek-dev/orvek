@@ -1,0 +1,21 @@
+[package]
+name = "rsym-mbe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-Salsa declarative macro_rules! expander, include!/OUT_DIR resolver, and sysroot rust-analyzer-proc-macro-srv IPC client with disk skeleton cache & idle reaping."
+
+[lib]
+doctest = false
+
+[dependencies]
+blake3.workspace = true
+rsym-parser.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

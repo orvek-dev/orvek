@@ -3,6 +3,7 @@ members = [
     "crates/rsym-parser",
     "crates/rsym-cfg",
     "crates/rsym-store",
+    "crates/rsym-mbe",
 ]
 resolver = "3"
 
@@ -22,3 +23,6 @@ fst = "0.4.7"
 libc = "0.2.191"
 libmimalloc-sys = { version = "0.1.49", features = ["v2"] }
 memmap2 = "0.9.12"
+rsym-parser = { path = "crates/rsym-parser" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
