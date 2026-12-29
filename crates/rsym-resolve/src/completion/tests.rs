@@ -1,0 +1,818 @@
+//! Unit tests for completion trigger, context, snippet, filter, and ranking helpers.
+
+use rsym_store::DefKind;
+
+use super::{
+    filter_active_fn_sig_params, find_module_use_insert_line, has_existing_call_suffix,
+    is_std_prelude_def, match_candidate_rank, match_dot_member_rank, prefix_matches,
+};
+
+#[test]
+fn prefix_matches_ascii_case_insensitive_and_utf8_safe() {
+    assert!(prefix_matches("ArgMatches", ""));
+    assert!(prefix_matches("ArgMatches", "Arg"));
+    assert!(prefix_matches("ArgMatches", "argm"));
+    assert!(prefix_matches("arg_matches", "ARG_"));
+    assert!(!prefix_matches("Arg", "ArgMatches"));
+    assert!(!prefix_matches("foo_bar", "baz"));
+    // Non-ASCII UTF-8 bytes remain exact while ASCII letters fold case.
+    assert!(prefix_matches("αBeta", "αb"));
+    assert!(prefix_matches("Fooα", "fooα"));
+    assert!(!prefix_matches("αBeta", "β"));
+}
+
+#[test]
+fn match_candidate_rank_orders_exact_prefix_initials_and_subsequence() {
+    assert_eq!(
+        match_candidate_rank("haystack_builder", "haystack_builder"),
+        Some(0)
+    );
+    assert_eq!(match_candidate_rank("haystack_builder", "hay"), Some(1));
+    assert_eq!(match_candidate_rank("haystack_builder", "HAY"), Some(2));
+    assert_eq!(match_candidate_rank("haystack_builder", "hb"), Some(3));
+    assert_eq!(match_candidate_rank("WalkState", "ws"), Some(3));
+    assert_eq!(match_candidate_rank("haystack_builder", "hsb"), Some(4));
+    // Single char fuzzy disabled; mismatched first char rejected in O(1).
+    assert_eq!(match_candidate_rank("haystack_builder", "sb"), None);
+    assert_eq!(
+        match_candidate_rank("haystack_builder", "nonexistent_method_xyz"),
+        None
+    );
+    // Dot-member bounded non-leading subsequence requires >= 3 ASCII chars.
+    assert_eq!(match_dot_member_rank("haystack_builder", "ystb"), Some(5));
+    assert_eq!(match_dot_member_rank("haystack_builder", "sb"), None);
+    assert_eq!(
+        match_dot_member_rank("haystack_builder", "nonexistent_method_xyz"),
+        None
+    );
+}
+
+#[test]
+fn filter_active_fn_sig_params_handles_nested_and_multi_cfg_attr() {
+    let eval = |expr: &str| match expr.trim() {
+        "unix" | "all()" => true,
+        "windows" | "any()" => false,
+        _ => true,
+    };
+    let sig = concat!(
+        "fn search_parallel(",
+        "#[cfg_attr(unix, cfg(windows))] win_nested: bool, ",
+        "#[cfg_attr(unix, cfg_attr(unix, cfg(windows)))] double_nested: bool, ",
+        "#[cfg_attr(unix, allow(unused), cfg(windows))] multi_attr: bool, ",
+        "#[cfg_attr(windows, cfg(windows))] inactive_outer: u8, ",
+        "#[cfg_attr(unix, cfg(unix))] active_nested: u16, ",
+        "args: &HiArgs, mode: SearchMode) -> bool",
+    );
+    let filtered = filter_active_fn_sig_params(sig, &eval).expect("cfg-filtered sig");
+    assert_eq!(
+        filtered,
+        "fn search_parallel(inactive_outer: u8, active_nested: u16, args: &HiArgs, mode: SearchMode) -> bool"
+    );
+    // Zero-alloc fast path when `cfg` is absent.
+    assert!(filter_active_fn_sig_params("fn plain(a: u32, b: u32)", &eval).is_none());
+}
+
+#[test]
+fn std_prelude_identity_excludes_display_debug_and_non_sysroot_types() {
+    assert!(is_std_prelude_def("core", DefKind::Enum, "Option", 2018));
+    assert!(is_std_prelude_def("alloc", DefKind::Struct, "Vec", 2021));
+    assert!(is_std_prelude_def("core", DefKind::Trait, "Clone", 2018));
+    // Display and Debug are NOT in any Rust edition prelude (require explicit import).
+    for ed in [2015u16, 2018, 2021, 2024] {
+        assert!(!is_std_prelude_def("core", DefKind::Trait, "Display", ed));
+        assert!(!is_std_prelude_def("std", DefKind::Trait, "Display", ed));
+        assert!(!is_std_prelude_def("core", DefKind::Trait, "Debug", ed));
+    }
+    // Rust 2021 prelude additions: TryFrom, TryInto, FromIterator.
+    for name in ["TryFrom", "TryInto", "FromIterator"] {
+        assert!(!is_std_prelude_def("core", DefKind::Trait, name, 2015));
+        assert!(!is_std_prelude_def("core", DefKind::Trait, name, 2018));
+        assert!(is_std_prelude_def("core", DefKind::Trait, name, 2021));
+        assert!(is_std_prelude_def("std", DefKind::Trait, name, 2024));
+    }
+    // Rust 2024 prelude additions: Future, IntoFuture.
+    for name in ["Future", "IntoFuture"] {
+        assert!(!is_std_prelude_def("core", DefKind::Trait, name, 2018));
+        assert!(!is_std_prelude_def("core", DefKind::Trait, name, 2021));
+        assert!(!is_std_prelude_def("std", DefKind::Trait, name, 2021));
+        assert!(is_std_prelude_def("core", DefKind::Trait, name, 2024));
+        assert!(is_std_prelude_def("std", DefKind::Trait, name, 2024));
+    }
+    // Non-sysroot crates with colliding names are NEVER prelude items.
+    assert!(!is_std_prelude_def(
+        "anyhow",
+        DefKind::TypeAlias,
+        "Result",
+        2024
+    ));
+    assert!(!is_std_prelude_def(
+        "my_crate",
+        DefKind::Struct,
+        "Box",
+        2024
+    ));
+    assert!(!is_std_prelude_def("core", DefKind::Struct, "Clone", 2024));
+    assert!(!is_std_prelude_def(
+        "my_crate",
+        DefKind::Trait,
+        "Future",
+        2024
+    ));
+}
+
+#[test]
+fn find_module_use_insert_line_respects_doc_comments_and_attrs() {
+    let src = "/*!\nHeader doc\n*/\n\nuse std::io;\n\nuse crate::flags::HiArgs;\n\n#[macro_use]\nmod messages;\n";
+    assert_eq!(find_module_use_insert_line(src), Some(7));
+
+    let no_uses = "#![allow(dead_code)]\n\n#[cfg(unix)]\nfn main() {}\n";
+    assert_eq!(find_module_use_insert_line(no_uses), Some(2));
+}
+
+#[test]
+fn has_existing_call_suffix_handles_parens_turbofish_and_comparison() {
+    let at = |s: &str, marker: &str| s.find(marker).unwrap() as u32;
+    assert!(!has_existing_call_suffix("obj.met", 7));
+    assert!(has_existing_call_suffix("obj.met()", at("obj.met()", "(")));
+    assert!(has_existing_call_suffix(
+        "obj.met::<T>()",
+        at("obj.met::<T>()", "::")
+    ));
+    assert!(has_existing_call_suffix(
+        "obj.col::<Vec<_>>()",
+        at("obj.col::<Vec<_>>()", "::")
+    ));
+    assert!(has_existing_call_suffix(
+        "obj.met::<Result<T, E>>()",
+        at("obj.met::<Result<T, E>>()", "::")
+    ));
+    assert!(has_existing_call_suffix(
+        "obj.method::<T>()",
+        at("obj.method::<T>()", "hod")
+    ));
+    assert!(has_existing_call_suffix(
+        "obj.col\n    ::<Vec<_>>()",
+        at("obj.col\n    ::<Vec<_>>()", "\n")
+    ));
+    assert!(has_existing_call_suffix(
+        "obj.col :: <Vec<_>>()",
+        at("obj.col :: <Vec<_>>()", " ::")
+    ));
+    // Comparison operator `<` must NOT be confused with turbofish.
+    assert!(!has_existing_call_suffix(
+        "obj.met < value",
+        at("obj.met < value", " <")
+    ));
+    // In Rust (no automatic semicolon insertion), a `(` on the next line without an
+    // intervening `;` is syntactically a call argument list at any indentation.
+    assert!(has_existing_call_suffix(
+        "obj.met\n()",
+        at("obj.met\n()", "\n")
+    ));
+    assert!(has_existing_call_suffix(
+        "fn f() {\n    iter.col\n    ()\n}\n",
+        at("fn f() {\n    iter.col\n    ()\n}\n", "\n    ()")
+    ));
+    assert!(has_existing_call_suffix(
+        "fn f() {\n    /* 🧩 */ x.le\n()\n}\n",
+        at("fn f() {\n    /* 🧩 */ x.le\n()\n}\n", "\n()")
+    ));
+    // Block comment (including nested block comment) or line comment before turbofish!
+    assert!(has_existing_call_suffix(
+        "iter.col /* keep */ ::<Vec<_>>()",
+        at("iter.col /* keep */ ::<Vec<_>>()", " /*")
+    ));
+    assert!(has_existing_call_suffix(
+        "iter.col /* outer /* inner */ */ ::<Vec<_>>()",
+        at("iter.col /* outer /* inner */ */ ::<Vec<_>>()", " /*")
+    ));
+    assert!(has_existing_call_suffix(
+        "iter.col // note\n    ::<Vec<_>>()",
+        at("iter.col // note\n    ::<Vec<_>>()", " //")
+    ));
+
+    // Record variant brace detection skips comments and rejects statement blocks.
+    let s_rec = "Error::WithDe { depth, err }";
+    assert!(super::detect_existing_suffix(s_rec, at(s_rec, " {")).has_record_brace);
+    let s_rec_cmt = "Error::WithDe /* keep */ { depth, err }";
+    assert!(super::detect_existing_suffix(s_rec_cmt, at(s_rec_cmt, " /*")).has_record_brace);
+    let s_stmt = "if cond { let x = 1; }";
+    assert!(!super::detect_existing_suffix(s_stmt, at(s_stmt, " {")).has_record_brace);
+
+    // Multiline indented call parens and record braces (LF + CRLF + comments)
+    let s_ml_call = "fn f() {\n    iter.col\n        ()\n}\n";
+    assert!(
+        super::detect_existing_suffix(s_ml_call, at(s_ml_call, "\n        ()"))
+            .has_call_or_turbofish
+    );
+    let s_crlf_call = "fn f() {\r\n    iter.col\r\n        ()\r\n}\r\n";
+    assert!(
+        super::detect_existing_suffix(s_crlf_call, at(s_crlf_call, "\r\n        ()"))
+            .has_call_or_turbofish
+    );
+    let s_cmt_call = "iter.col /* keep */ ()";
+    assert!(super::detect_existing_suffix(s_cmt_call, at(s_cmt_call, " /*")).has_call_or_turbofish);
+    let s_ml_cmt_call = "iter.col /* line1\n line2 */ ()";
+    assert!(
+        super::detect_existing_suffix(s_ml_cmt_call, at(s_ml_cmt_call, " /*"))
+            .has_call_or_turbofish
+    );
+    let s_ml_rec = "fn f() {\n    Error::WithDe\n        { depth, err }\n}\n";
+    assert!(super::detect_existing_suffix(s_ml_rec, at(s_ml_rec, "\n        {")).has_record_brace);
+    let s_crlf_rec = "fn f() {\r\n    Error::WithDe\r\n        { depth: 1, err }\r\n}\r\n";
+    assert!(
+        super::detect_existing_suffix(s_crlf_rec, at(s_crlf_rec, "\r\n        {")).has_record_brace
+    );
+
+    // Counterexamples: semicolon ends statement before next-line closure call or block.
+    let s_semi = "fn f() {\n    iter.col;\n        ()\n}\n";
+    assert!(!super::detect_existing_suffix(s_semi, at(s_semi, ";")).has_call_or_turbofish);
+    let s_semi_closure = "fn f(s: &str) {\n    let _ = s.le;\n    (|| {})();\n}\n";
+    assert!(
+        !super::detect_existing_suffix(s_semi_closure, at(s_semi_closure, ";"))
+            .has_call_or_turbofish
+    );
+    let s_semi_block = "fn f(s: &str) {\n    let _ = s.le;\n    {\n        let _ = s;\n    }\n}\n";
+    assert!(!super::detect_existing_suffix(s_semi_block, at(s_semi_block, ";")).has_record_brace);
+    let s_block_call = "fn f() {\n    Error::WithDe\n        { do_work() }\n}\n";
+    assert!(
+        !super::detect_existing_suffix(s_block_call, at(s_block_call, "\n        {"))
+            .has_record_brace
+    );
+}
+
+#[test]
+fn detect_completion_trigger_supports_non_ascii_identifiers() {
+    let dot_src = "fn f(s: S) { s.长 }";
+    let dot_off = (dot_src.find('长').unwrap() + '长'.len_utf8()) as u32;
+    match super::detect_completion_trigger(dot_src, dot_off) {
+        super::CompletionTrigger::DotMember { prefix, .. } => assert_eq!(prefix, "长"),
+        _ => panic!("expected DotMember for non-ASCII dot prefix"),
+    }
+
+    let path_src = "fn f() { 枚举::变体 }";
+    let path_off = (path_src.find("变体").unwrap() + "变体".len()) as u32;
+    match super::detect_completion_trigger(path_src, path_off) {
+        super::CompletionTrigger::PathMember {
+            segments,
+            is_global,
+            prefix,
+        } => {
+            assert_eq!(segments, vec!["枚举"]);
+            assert!(!is_global);
+            assert_eq!(prefix, "变体");
+        }
+        _ => panic!("expected PathMember for non-ASCII path prefix"),
+    }
+}
+
+#[test]
+fn inline_mod_use_insert_respects_outer_doc_inner_attr_inner_doc_and_extern_crate() {
+    let call = |src: &str, mod_name: &str, needle: &str, import_path: &str| {
+        let mod_start = src.find("mod ").unwrap() as u32;
+        let mod_end = src.rfind('}').unwrap() as u32 + 1;
+        let mod_name_end = (src.find(mod_name).unwrap() + mod_name.len()) as u32;
+        let byte_offset = src.find(needle).unwrap() as u32;
+        super::find_inline_mod_use_insert_edit(
+            src,
+            mod_start,
+            mod_end,
+            mod_name_end,
+            byte_offset,
+            import_path,
+            super::detect_line_ending(src, byte_offset as usize),
+        )
+        .unwrap()
+    };
+
+    let doc_src = "mod rg_doc {\n    /// Must stay on show.\n    pub fn show<T: Display>() {}\n}\n";
+    let edit_doc = call(doc_src, "rg_doc", "Display", "std::fmt::Display");
+    assert_eq!(edit_doc.insert_line, 1);
+    assert_eq!(edit_doc.new_text, "    use std::fmt::Display;\n");
+
+    let mix_src =
+        "mod rg_mix {\n    #![allow(dead_code)]\n    //! Detail\n    fn show<T: Display>() {}\n}\n";
+    let edit_mix = call(mix_src, "rg_mix", "Display", "std::fmt::Display");
+    assert_eq!(edit_mix.insert_line, 3);
+    assert_eq!(edit_mix.new_text, "    use std::fmt::Display;\n");
+
+    let mixed_line =
+        "mod rg_mix { #![allow(dead_code)]\n    //! Detail\n    fn show<T: Display>() {}\n}\n";
+    let edit_mixed = call(mixed_line, "rg_mix", "Display", "std::fmt::Display");
+    assert_eq!(edit_mixed.insert_line, 2);
+    assert_eq!(edit_mixed.new_text, "    use std::fmt::Display;\n");
+
+    let prelude_src = "mod rg_explicit {\n    #![no_implicit_prelude]\n    extern crate std;\n    fn show<T: TryFrom<u8>>() {}\n}\n";
+    let edit_prelude = call(
+        prelude_src,
+        "rg_explicit",
+        "TryFrom",
+        "std::convert::TryFrom",
+    );
+    assert_eq!(edit_prelude.insert_line, 3);
+    assert_eq!(edit_prelude.new_text, "    use std::convert::TryFrom;\n");
+}
+
+#[test]
+fn outer_attr_scanner_detects_doc_hidden_unstable_deprecated_and_flyimport_ignores() {
+    let hidden_prev = "pub struct Other;\n#[doc(hidden)]\n/// docs\n";
+    let f1 = super::scan_outer_attrs_backward(hidden_prev);
+    assert!(f1.doc_hidden);
+    assert!(!f1.unstable);
+
+    // Previous item's `#[doc(hidden)]` must NOT bleed across `;` or `}`!
+    let prev_item = "#[doc(hidden)]\npub struct Hidden;\n/// visible docs\n";
+    let f2 = super::scan_outer_attrs_backward(prev_item);
+    assert!(!f2.doc_hidden);
+
+    // `#[unstable]` overridden by sibling `#[stable]`.
+    let unstable_only = "#[unstable(feature = \"foo\", issue = \"1\")]\n#[inline]\n";
+    assert!(super::scan_outer_attrs_backward(unstable_only).unstable);
+    let both_stable =
+        "#[unstable(feature = \"foo\")]\n#[stable(feature = \"rust1\", since = \"1.0.0\")]\n";
+    assert!(!super::scan_outer_attrs_backward(both_stable).unstable);
+
+    // `#[rust_analyzer::completions(ignore_flyimport)]` & `ignore_flyimport_methods`.
+    let ign = "#[rust_analyzer::completions(ignore_flyimport)]\n#[deprecated]\n";
+    let f3 = super::scan_outer_attrs_forward(ign);
+    assert!(f3.ignore_flyimport);
+    assert!(!f3.ignore_flyimport_methods);
+    assert!(f3.deprecated);
+    let ign_m = "#[rust_analyzer::completions(ignore_flyimport_methods)] pub trait T {}";
+    let f4 = super::scan_outer_attrs_forward(ign_m);
+    assert!(f4.ignore_flyimport_methods);
+    assert!(!f4.ignore_flyimport);
+}
+
+#[test]
+fn use_statement_and_nested_use_tree_detection_stops_at_prior_items() {
+    let s1 = "pub struct X;\npub mod bar {}\npub use ;";
+    assert!(!super::in_use_statement(s1, s1.find(';').unwrap() as u32));
+    assert!(super::in_use_statement(s1, s1.rfind(';').unwrap() as u32));
+
+    let s2 = "struct X;\nmod bar {}\nuse {};";
+    assert!(super::in_use_statement(s2, s2.rfind('}').unwrap() as u32));
+
+    let s3 = "mod foo { pub mod bar { pub mod baz {} } }\nuse foo::{bar::{baz::}}";
+    let off3 = (s3.find("baz::").unwrap() + "baz::".len()) as u32;
+    assert!(super::in_use_statement(s3, off3));
+    match super::detect_completion_trigger(s3, off3) {
+        super::CompletionTrigger::PathMember {
+            segments,
+            is_global,
+            prefix,
+        } => {
+            assert_eq!(segments, vec!["foo", "bar", "baz"]);
+            assert!(!is_global);
+            assert_eq!(prefix, "");
+        }
+        _ => panic!("expected nested use PathMember"),
+    }
+
+    // Bare type anchor `<Bar>::foo` stays PathMember (never falls through to IdentPrefix).
+    let s4 = "fn main() { <Bar>::foo }";
+    let off4 = (s4.find("foo").unwrap() + 3) as u32;
+    match super::detect_completion_trigger(s4, off4) {
+        super::CompletionTrigger::PathMember {
+            segments,
+            is_global,
+            prefix,
+        } => {
+            assert_eq!(segments, vec!["Bar"]);
+            assert!(!is_global);
+            assert_eq!(prefix, "foo");
+        }
+        _ => panic!("expected PathMember for <Bar>::foo"),
+    }
+}
+
+#[test]
+fn ranking_helpers_count_args_callable_fields_and_exclude_current_line() {
+    assert_eq!(super::count_call_args_at_paren("()", 0), Some(0));
+    assert_eq!(super::count_call_args_at_paren("(a)", 0), Some(1));
+    assert_eq!(
+        super::count_call_args_at_paren("(f(1, 2), g::<A, B>())", 0),
+        Some(2)
+    );
+    assert!(super::is_callable_field_detail(Some("fn() -> u32")));
+    assert!(super::is_callable_field_detail(Some("Box<dyn FnMut(i32)>")));
+    assert!(!super::is_callable_field_detail(Some("u32")));
+    assert!(!super::is_callable_field_detail(Some("String")));
+
+    // File-local frequency strictly excludes the current line so masked tokens never leak.
+    let src = "fn a() {\n    x.push(1);\n    x.len();\n    x.unique_on_this_line();\n}\n";
+    let off = src.find("unique_on_this_line").unwrap() as u32;
+    let counts = super::collect_file_local_ident_counts(src, off, true);
+    assert_eq!(counts.get("push").copied(), Some(1));
+    assert_eq!(counts.get("len").copied(), Some(1));
+    assert_eq!(counts.get("unique_on_this_line"), None);
+}
+
+#[test]
+fn phase2_derive_smart_ptr_blanket_and_mod_kind_helpers() {
+    // `#[derive(...)]` extraction handles qualified paths and multi-derives.
+    let derives =
+        super::extract_derive_names_from_window("#[derive(clap::Parser, Debug, Clone)]\n");
+    assert_eq!(derives, vec!["Parser", "Debug", "Clone"]);
+
+    // Reference + lifetime stripping preserves raw type path cleanly.
+    assert_eq!(
+        super::strip_type_ref_and_lifetimes("&'a mut TcpStream"),
+        "TcpStream"
+    );
+    assert_eq!(super::strip_type_ref_and_lifetimes("&'static str"), "str");
+
+    // Transparent smart-pointer unwrapping emits outer wrapper AND inner target paths.
+    let paths = super::extract_type_and_deref_paths("Pin<Box<libc::aiocb>>");
+    assert_eq!(
+        paths,
+        vec![
+            (vec!["Pin".to_owned()], false),
+            (vec!["Box".to_owned()], false),
+            (vec!["libc".to_owned(), "aiocb".to_owned()], false),
+        ]
+    );
+    let arc_paths = super::extract_type_and_deref_paths("Arc<Inner<T>>");
+    assert_eq!(
+        arc_paths,
+        vec![
+            (vec!["Arc".to_owned()], false),
+            (vec!["Inner".to_owned()], false),
+        ]
+    );
+
+    // Unconstrained blanket impl detector rejects bounded/where/concrete impls.
+    assert!(super::is_unconstrained_blanket_impl_sig(
+        "impl<T> Configure for T"
+    ));
+    assert!(super::is_unconstrained_blanket_impl_sig(
+        "impl<T: ?Sized> Ext for T"
+    ));
+    assert!(!super::is_unconstrained_blanket_impl_sig(
+        "impl<T: Clone> Ext for T"
+    ));
+    assert!(!super::is_unconstrained_blanket_impl_sig(
+        "impl<T> Ext for T where T: Debug"
+    ));
+    assert!(!super::is_unconstrained_blanket_impl_sig(
+        "impl Configure for Foo"
+    ));
+
+    // Module member pre-filter drops consts/fns in type position (`MaybeUninit::<libc::|>`).
+    assert!(super::mod_member_kind_allowed(
+        rsym_store::DefKind::Struct,
+        true,
+        false
+    ));
+    assert!(!super::mod_member_kind_allowed(
+        rsym_store::DefKind::Const,
+        true,
+        false
+    ));
+    assert!(!super::mod_member_kind_allowed(
+        rsym_store::DefKind::Fn,
+        true,
+        false
+    ));
+    assert!(super::mod_member_kind_allowed(
+        rsym_store::DefKind::Const,
+        false,
+        true
+    ));
+    assert!(!super::mod_member_kind_allowed(
+        rsym_store::DefKind::Fn,
+        false,
+        true
+    ));
+}
+
+#[test]
+fn phase2_postfix_format_escape_restricted_reexport_and_word_overlap_helpers() {
+    // Postfix `.format` / `.println` hoists compound `{ expr }` args while preserving `{{`
+    // and keeping simple `{x}` format captures intact.
+    assert_eq!(
+        super::format_like_string_postfix_args("\"{ 2 + 2 } {{lit}} {a.b:?}\""),
+        "\"{} {{lit}} {:?}\", 2 + 2, a.b"
+    );
+
+    // Postfix snippet escaper escapes `\` and `$` without escaping `}`.
+    assert_eq!(
+        super::escape_postfix_snippet("a \\ $1 { b }"),
+        "a \\\\ \\$1 { b }"
+    );
+
+    // Same-crate `pub(crate)` / `pub(super)` re-export extraction respects `allow_pub_super`.
+    let head = "pub(crate) use inner::{Alpha, Beta as Gamma};\npub(super) use sub::Delta;\nuse priv_mod::Eps;\n";
+    let crate_only = super::extract_restricted_pub_use_names(head, false);
+    assert!(crate_only.contains("Alpha"));
+    assert!(crate_only.contains("Gamma"));
+    assert!(!crate_only.contains("Delta"));
+    assert!(!crate_only.contains("Eps"));
+    let with_super = super::extract_restricted_pub_use_names(head, true);
+    assert!(with_super.contains("Delta"));
+
+    // Snake/Camel word overlap scoring & callback-arg context guard.
+    let mut target_words = Vec::new();
+    super::split_ident_words("output_buffer_len", &mut target_words);
+    assert!(super::ident_word_overlap_score("buffer_len", &target_words) > 0);
+    assert_eq!(
+        super::ident_word_overlap_score("unrelated_xyz", &target_words),
+        0
+    );
+
+    let src_cb = "fn f(o: Option<E>) { let _ = o.unwrap_or(E::); let _ = o.map(Foo::); }";
+    let tree_cb =
+        crate::syntax_tree::SyntaxTree::build_for_range(src_cb, 0, src_cb.len() as u32, 8);
+    let unwrap_off = (src_cb.find("E::").unwrap() + 3) as u32;
+    let map_off = (src_cb.find("Foo::").unwrap() + 5) as u32;
+    let ctx_unwrap =
+        super::analyze_site_context(&tree_cb, src_cb, unwrap_off, unwrap_off, false, false);
+    let ctx_map = super::analyze_site_context(&tree_cb, src_cb, map_off, map_off, false, false);
+    assert!(!ctx_unwrap.is_callback_arg);
+    assert!(ctx_map.is_callback_arg);
+}
+
+#[test]
+fn phase3_fuzzy_macro_sig_keyword_guard_and_site_context_helpers() {
+    // In-scope single-char dummy triggers pass client-side filtering; longer prefixes match case-insensitively.
+    // Flyimport fuzzy matching enforces exact prefix for short all-uppercase (`RC` -> `RC_ITEM`, not `Rc`/`rc`),
+    // case-insensitive prefix for short lowercase (`rc` -> `Rc`), and subsequence matching for 3+ chars.
+    assert!(super::in_scope_prefix_matches("TestStruct", "x"));
+    assert!(super::in_scope_prefix_matches("TestStruct", "test"));
+    assert!(!super::in_scope_prefix_matches("foo", "xyz"));
+    assert!(super::flyimport_fuzzy_rank("RC_ITEM", "RC").is_some());
+    assert!(super::flyimport_fuzzy_rank("Rc", "RC").is_none());
+    assert!(super::flyimport_fuzzy_rank("rc", "RC").is_none());
+    assert!(super::flyimport_fuzzy_rank("Rc", "rc").is_some());
+    assert!(super::flyimport_fuzzy_rank("TestStruct", "tst").is_some());
+    assert!(super::flyimport_fuzzy_rank("TestStruct", "TestS").is_some());
+
+    // Macro formatting respects `#[rust_analyzer::macro_style(braces)]` and strips suffixes cleanly.
+    let (lbl_paren, snip_paren) = super::format_fn_macro_completion("makro", true, None);
+    assert_eq!(lbl_paren, "makro!(…)");
+    assert_eq!(snip_paren.as_deref(), Some("makro!($0)"));
+    let (lbl_brace, snip_brace) = super::format_fn_macro_completion(
+        "macro_with_curlies",
+        true,
+        Some("#[rust_analyzer::macro_style(braces)]\n"),
+    );
+    assert_eq!(lbl_brace, "macro_with_curlies!");
+    assert_eq!(snip_brace.as_deref(), Some("macro_with_curlies! {$0}"));
+    assert_eq!(super::strip_macro_label_suffix("makro!(…)"), "makro");
+    assert_eq!(
+        super::strip_macro_label_suffix("macro_with_curlies!"),
+        "macro_with_curlies"
+    );
+    assert!(super::is_rustc_builtin_non_fn_macro(
+        rsym_store::DefKind::MacroDef,
+        "Clone",
+        "pub macro Clone {}",
+        Some("#[rustc_builtin_macro]\n"),
+    ));
+    assert!(!super::is_rustc_builtin_non_fn_macro(
+        rsym_store::DefKind::MacroDef,
+        "format_args",
+        "pub macro format_args {}",
+        Some("#[rustc_builtin_macro]\n"),
+    ));
+
+    // Signature / generic / type-qualification / pattern-name helpers.
+    assert_eq!(
+        super::parse_generic_params_from_header("struct Foo<'a, T: Copy = u32, const N: usize>"),
+        (1, vec![(false, true), (true, false)])
+    );
+    assert_eq!(
+        super::parse_fn_sig_params_and_ret("fn bar(a: u32, b: &str) -> Result<i32, E>"),
+        (
+            vec!["u32".to_owned(), "&str".to_owned()],
+            Some("Result<i32, E>".to_owned()),
+        )
+    );
+    let mut mod_names = rustc_hash::FxHashSet::default();
+    mod_names.insert("Foo".to_owned());
+    assert_eq!(
+        super::qualify_type_str_for_mod("Option<Foo>", "foo::", &mod_names),
+        "Option<foo::Foo>".to_owned()
+    );
+    assert_eq!(
+        super::qualify_type_str_for_mod("u32", "foo::", &mod_names),
+        "u32".to_owned()
+    );
+    assert_eq!(
+        super::suggest_snake_case_pat_name("MyStruct"),
+        Some("my_struct".to_owned())
+    );
+    assert!(super::sig_has_generics("struct Box<T>(T)"));
+    assert!(!super::sig_has_generics("struct Unit;"));
+
+    // `use ::f` leading-keyword guard must NOT absorb `use` as a path segment!
+    let use_src = "use ::f";
+    match super::detect_completion_trigger(use_src, use_src.len() as u32) {
+        super::CompletionTrigger::PathMember {
+            segments,
+            is_global,
+            prefix,
+        } => {
+            assert!(segments.is_empty());
+            assert!(is_global);
+            assert_eq!(prefix, "f");
+        }
+        _ => panic!("expected PathMember for `use ::f`"),
+    }
+
+    // Phase 3 `analyze_site_context` signals:
+    // 1) `followed_path_seg` on `std::|::spawn`
+    let s_seg = "fn main() { std::::spawn(); }";
+    let t_seg = crate::syntax_tree::SyntaxTree::build_for_range(s_seg, 0, s_seg.len() as u32, 8);
+    let o_seg = (s_seg.find("std::").unwrap() + 5) as u32;
+    let c_seg = super::analyze_site_context(&t_seg, s_seg, o_seg, o_seg, false, false);
+    assert!(c_seg.followed_by_colons);
+    assert_eq!(c_seg.followed_path_seg.as_deref(), Some("spawn"));
+
+    // 2) `[(); Self::|]` array length expression is NOT strict type pos!
+    let s_arr = "struct S { f: [(); Self::] }";
+    let t_arr = crate::syntax_tree::SyntaxTree::build_for_range(s_arr, 0, s_arr.len() as u32, 8);
+    let o_arr = (s_arr.find("Self::").unwrap() + 6) as u32;
+    let c_arr = super::analyze_site_context(&t_arr, s_arr, o_arr, o_arr, false, false);
+    assert!(!c_arr.is_strict_type_pos);
+
+    // 3) Range arg `drain(..)`, `== Some(...)`, `as usize`, and `contains(char::|)` callback!
+    let s_misc = "fn f(v: Vec<u8>, s: &str) { v.(..); if v.() == Some(1) {} let _ = v. as usize; s.contains(char::); }";
+    let t_misc = crate::syntax_tree::SyntaxTree::build_for_range(s_misc, 0, s_misc.len() as u32, 8);
+    let o_rng = (s_misc.find("v.(..)").unwrap() + 2) as u32;
+    let c_rng = super::analyze_site_context(&t_misc, s_misc, o_rng, o_rng, false, true);
+    assert!(c_rng.call_first_arg_is_range);
+    let o_opt = (s_misc.find("v.() ==").unwrap() + 2) as u32;
+    let c_opt = super::analyze_site_context(&t_misc, s_misc, o_opt, o_opt, false, true);
+    assert!(c_opt.wants_option_or_result);
+    let o_as = (s_misc.find("v. as").unwrap() + 2) as u32;
+    let c_as = super::analyze_site_context(&t_misc, s_misc, o_as, o_as, false, true);
+    assert!(c_as.wants_int);
+    let o_cb = (s_misc.find("char::").unwrap() + 6) as u32;
+    let c_cb = super::analyze_site_context(&t_misc, s_misc, o_cb, o_cb, false, false);
+    assert!(c_cb.is_callback_arg);
+}
+
+#[test]
+fn method_detail_param_count_and_return_type_ignore_tuple_ret_and_closure_arrows() {
+    // Tuple return types MUST NOT confuse parameter count (`size_hint` has 0 non-self params,
+    // `prepare_enum_variant_enum` has 1, `duplex` has 1, `unit_ret` has 0).
+    assert_eq!(
+        super::rank::method_detail_non_self_param_count("fn(&self) -> (usize, Option<usize>)"),
+        Some(0)
+    );
+    assert_eq!(
+        super::rank::method_detail_non_self_param_count("fn(&self) -> ()"),
+        Some(0)
+    );
+    assert_eq!(
+        super::rank::method_detail_non_self_param_count(
+            "fn(variants: &[Variant]) -> (TokenStream, Stmts)"
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        super::rank::method_detail_non_self_param_count(
+            "fn(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>"
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        super::rank::method_detail_non_self_param_count(
+            "fn(&mut self, a: (u8, u16), f: impl FnMut(T) -> bool) -> (usize, usize)"
+        ),
+        Some(2)
+    );
+
+    // Return-type extraction MUST ignore `->` inside closure parameters or `where` clauses.
+    assert_eq!(
+        super::rank::detail_return_type_str("method", "fn(&self, f: impl FnMut(T) -> bool)"),
+        None
+    );
+    assert_eq!(
+        super::rank::detail_return_type_str("method", "fn(&self) -> impl Fn(u32) -> bool"),
+        Some("impl Fn(u32) -> bool")
+    );
+    assert_eq!(
+        super::rank::detail_return_type_str("method", "fn(&self) -> Option<T> where T: Fn(A) -> B"),
+        Some("Option<T> where T: Fn(A) -> B")
+    );
+    assert_eq!(
+        super::rank::detail_return_type_str("fn", "fn(x: u32) -> (u32, u32)"),
+        Some("(u32, u32)")
+    );
+    // `where` clause arrow without declared return type must return `None`, NOT `B`.
+    assert_eq!(
+        super::rank::detail_return_type_str("method", "fn(&self) where T: Fn(A) -> B"),
+        None
+    );
+    assert_eq!(
+        super::rank::detail_return_type_str("method", "fn(&self) -> impl Fn() -> ()"),
+        Some("impl Fn() -> ()")
+    );
+    // Generic bound arrow before fn params must not hijack param parens!
+    assert_eq!(
+        super::rank::method_detail_non_self_param_count("fn f<F: Fn() -> (u8, u8)>(&self, x: F)"),
+        Some(1)
+    );
+    assert_eq!(
+        super::rank::method_detail_non_self_param_count(
+            "fn(&self, cb: Wrapper<fn() -> u8, u16>) -> bool"
+        ),
+        Some(1)
+    );
+    let sig_generic = "fn f<F: Fn() -> (u8, u8)>(x: F)";
+    let (_, lp, rp) = super::snippet::find_fn_param_parens(sig_generic).unwrap();
+    assert_eq!(&sig_generic[lp..=rp], "(x: F)");
+
+    // Compact rendered `fn(&self) -> fn (u8)` must match the FIRST param list, NOT `fn (u8)`!
+    let compact_fn_ret = "fn(&self) -> fn (u8)";
+    let (_, lp2, rp2) = super::snippet::find_fn_param_parens(compact_fn_ret).unwrap();
+    assert_eq!(&compact_fn_ret[lp2..=rp2], "(&self)");
+    assert_eq!(
+        super::rank::detail_return_type_str("method", compact_fn_ret),
+        Some("fn (u8)")
+    );
+    assert!(!super::rank::detail_is_unit_return(compact_fn_ret));
+
+    // Comment between `)` and `->` must still parse return type and NOT count as unit return.
+    assert_eq!(
+        super::rank::detail_return_type_str("method", "fn(&self) /* units */ -> u8"),
+        Some("u8")
+    );
+    assert!(!super::rank::detail_is_unit_return(
+        "fn(&self) /* units */ -> u8"
+    ));
+    assert!(super::rank::detail_is_unit_return(
+        "fn(&self) -> () where T: Clone"
+    ));
+    assert!(super::rank::detail_is_unit_return(
+        "fn(&self) where T: Fn(A) -> B"
+    ));
+    // Malformed detail must NEVER be misclassified as unit return.
+    assert!(!super::rank::detail_is_unit_return("malformed detail"));
+
+    // Char literal `'"'` inside generic param must NOT open a double-quoted string.
+    let char_quote_sig = "fn alpha_func(x: C<'\"'>, y: i32) -> u8";
+    let (_, lp3, rp3) = super::snippet::find_fn_param_parens(char_quote_sig).unwrap();
+    assert_eq!(&char_quote_sig[lp3..=rp3], "(x: C<'\"'>, y: i32)");
+}
+
+#[test]
+fn utf8_multibyte_boundaries_never_panic_in_context_and_record_scanners() {
+    // 1. Unmatched `{` with multibyte UTF-8 right across the 8 KiB cutoff in `record.rs`
+    //    (cursor sits right after `, ` so the scanner actually enters step 4!).
+    let prefix = "fn f() { let _ = S { a: 1, ";
+    let mut rec_src = String::from(prefix);
+    rec_src.push_str(&" ".repeat(8180));
+    rec_src.push_str("中文ééééééééééééééé");
+    let ctx = super::detect_record_field_context(&rec_src, prefix.len())
+        .expect("cursor after `, ` must exercise record context scanner");
+    assert!(
+        !ctx.has_closing_brace,
+        "truncated 8 KiB scan without `}}` must mark has_closing_brace=false"
+    );
+
+    // 1b. Raw string containing `}` must NOT close record context prematurely.
+    let raw_rec =
+        r##"struct S { text: &'static str, n: u8 } fn f() { let _ = S { text: r#""}"#, n: 1 }; }"##;
+    let s_off = raw_rec.rfind("S {").unwrap();
+    let raw_ctx = super::detect_record_context_anywhere(raw_rec, s_off).unwrap();
+    assert!(raw_ctx.has_closing_brace);
+    assert!(raw_ctx.existing_fields.contains("text"));
+    assert!(raw_ctx.existing_fields.contains("n"));
+
+    // 2. `impl` lookahead with multibyte UTF-8 right across the 256-byte cutoff in `context.rs`
+    //    (preceding word MUST be `impl` so `is_impl_trait_for_header` runs its 256B loop).
+    let impl_prefix = "impl ";
+    let mut ctx_src = String::from(impl_prefix);
+    let off = ctx_src.len() as u32;
+    ctx_src.push_str(&"a".repeat(255));
+    ctx_src.push_str("中文 for Bar {}");
+    let tree = crate::syntax_tree::SyntaxTree::build_for_offset(&ctx_src, off);
+    let _ = super::analyze_site_context(&tree, &ctx_src, off, off, false, false);
+
+    // 3. `file_allows_unstable` with multibyte UTF-8 straddling byte 4096.
+    let mut unstable_src = String::from("//");
+    unstable_src.push_str(&"a".repeat(4093));
+    unstable_src.push_str("中\nfn f() {}");
+    assert!(!super::filter::file_allows_unstable(&unstable_src));
+
+    // 4. `find_expr_chain_start` and `is_type_position_for_path` with multibyte UTF-8 at 256B.
+    let mut chain_src = String::from("fn f(){ \"é");
+    chain_src.push_str(&"a".repeat(254));
+    chain_src.push_str("\".le }");
+    let dot_pos = chain_src.rfind('.').unwrap();
+    let chain_start = super::context::find_expr_chain_start(&chain_src, dot_pos, true);
+    assert!(chain_src.is_char_boundary(chain_start));
+
+    let mut path_src = String::from("fn f(){ let é");
+    path_src.push_str(&"a".repeat(254));
+    path_src.push_str(" = Foo::; }");
+    let colon_pos = path_src.rfind("::").unwrap();
+    assert!(!super::context::is_type_position_for_path_completion(
+        &path_src,
+        (colon_pos + 2) as u32,
+        0
+    ));
+}

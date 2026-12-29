@@ -16,6 +16,7 @@ pub(crate) mod text_scan;
 mod tier2;
 pub mod types;
 
+pub use completion::{format_qualified_path_insert, ident_span_at};
 pub use cursor::{CursorAnalysis, CursorTarget, analyze_cursor, token_byte_span_at};
 pub use engine::{
     EphemeralLineCache, NavEngine, outline_source, outline_source_arc,

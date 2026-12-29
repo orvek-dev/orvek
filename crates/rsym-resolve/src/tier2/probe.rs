@@ -4067,3 +4067,233 @@ fn method_sig_requires_pin_self(sig: &str) -> bool {
             && ty.head_name() == Some("Pin")
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::probe_counters;
+    use crate::{DirtyOverlay, NavEngine};
+    use rsym_index::{IndexOptions, index_workspace};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir()
+                .join(format!("rsym-probe-test-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn dirty_overlay_skips_std_only_trait_impls_in_o1_without_losing_user_traits() {
+        let dir = TempDir::new("std-skip-counters");
+        let ws = dir.0.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"probe_perf\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let base_src = r#"use std::ops::{Deref, DerefMut};
+use std::borrow::{Borrow, BorrowMut};
+use std::hash::Hash;
+use std::fmt;
+use std::io;
+use std::iter;
+
+mod ext {
+    pub trait LocalExt {
+        fn push_ext(&self) {}
+    }
+}
+
+pub struct MyVec<T>(Vec<T>);
+impl<T> MyVec<T> {
+    pub fn push_one(&self) {}
+}
+impl<T> Drop for MyVec<T> { fn drop(&mut self) {} }
+impl<T> Deref for MyVec<T> { type Target = [T]; fn deref(&self) -> &[T] { &self.0 } }
+impl<T> DerefMut for MyVec<T> { fn deref_mut(&mut self) -> &mut [T] { &mut self.0 } }
+impl<T> std::convert::TryFrom<&[T]> for MyVec<T> { type Error = (); fn try_from(_: &[T]) -> Result<Self, ()> { Err(()) } }
+impl<T> iter::FromIterator<T> for MyVec<T> { fn from_iter<I: IntoIterator<Item = T>>(_: I) -> Self { MyVec(Vec::new()) } }
+impl<T> fmt::Debug for MyVec<T> { fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } }
+impl io::Write for MyVec<u8> { fn write(&mut self, b: &[u8]) -> io::Result<usize> { Ok(b.len()) } fn flush(&mut self) -> io::Result<()> { Ok(()) } }
+impl<T> ext::LocalExt for MyVec<T> {}
+
+pub fn use_vec(v: &MyVec<u8>) {
+    v.push_
+}
+"#;
+        fs::write(&lib_rs, base_src).unwrap();
+
+        let world_p = ws.join(".rsym/world.ridx");
+        let shards_dir = dir.0.join("shards");
+        index_workspace(&IndexOptions {
+            manifest_path: ws.join("Cargo.toml"),
+            world_path: world_p.clone(),
+            shards_dir,
+            include_std: true,
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let engine = NavEngine::open(&world_p).unwrap();
+        let dirty_src = format!("{base_src}// dirty edit\n");
+        let mut ov = DirtyOverlay::new();
+        ov.insert(
+            engine
+                .parse_overlay_file(&lib_rs, Arc::from(dirty_src.as_str()))
+                .unwrap(),
+        );
+        let off = (dirty_src.find("v.push_").unwrap() + "v.push_".len()) as u32;
+
+        probe_counters::reset();
+        let res = engine
+            .complete_with_overlay_cancel(&lib_rs, off, Some(&dirty_src), Some(&ov), 64, None)
+            .unwrap();
+        let c = probe_counters::snapshot();
+
+        let labels: Vec<&str> = res.items.iter().map(|i| i.label.as_str()).collect();
+        assert!(
+            labels.contains(&"push_one"),
+            "inherent method must remain present: {labels:?}"
+        );
+        assert!(
+            labels.contains(&"push_ext"),
+            "unimported non-sysroot trait method must still be discovered: {labels:?}"
+        );
+        assert!(
+            c.overlay_unimp_std_skipped >= 5,
+            "Drop/TryFrom/FromIterator/Debug/Write in DirtyOverlay must be skipped in O(1), counters={c:?}"
+        );
+        assert_eq!(
+            c.overlay_unimp_inspected, 1,
+            "ONLY the non-sysroot `ext::LocalExt` trait should consume overlay unimported inspection budget, counters={c:?}"
+        );
+        assert_eq!(
+            c.unimported_hits, 1,
+            "expected exactly 1 unimported hit (ext::LocalExt), counters={c:?}"
+        );
+    }
+
+    #[test]
+    fn pin_self_inherent_method_on_bounded_generic_impl() {
+        let dir = TempDir::new("pin_self_bounded_impl");
+        let ws = dir.0.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"pin_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let src = r#"
+mod unrelated_alias {
+    // Regression guard: an unimported single-letter `type W = ...` in another module/crate
+    // must NEVER hijack the caller's generic type param `W: AsyncWrite` via FST alias fallback!
+    #[allow(dead_code)]
+    pub type W = (u32, u8);
+}
+
+mod async_write {
+    use std::ops::DerefMut;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    pub trait AsyncWrite {
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()>;
+    }
+
+    impl<T: ?Sized + AsyncWrite + Unpin> AsyncWrite for &mut T {
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            Pin::new(&mut **self.get_mut()).poll_flush(cx)
+        }
+    }
+
+    impl<P> AsyncWrite for Pin<P>
+    where
+        P: DerefMut + Unpin,
+        P::Target: AsyncWrite,
+    {
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            self.get_mut().as_mut().poll_flush(cx)
+        }
+    }
+}
+
+mod util {
+    use crate::async_write::AsyncWrite;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    pin_project! {
+        pub struct BufWriter<W> {
+            #[pin]
+            pub(super) inner: W,
+        }
+    }
+
+    impl<W: AsyncWrite> BufWriter<W> {
+        fn flush_buf(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
+        }
+        pub fn get_pin_mut(self: Pin<&mut Self>) -> Pin<&mut W> {
+            self.project().inner
+        }
+    }
+
+    impl<W: AsyncWrite> AsyncWrite for BufWriter<W> {
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let _ = self.as_mut().flush_buf(cx);
+            self.get_pin_mut().poll_flush(cx)
+        }
+    }
+}
+"#;
+        fs::write(&lib_rs, src).unwrap();
+        let world_p = ws.join(".rsym/world.ridx");
+        index_workspace(&IndexOptions {
+            manifest_path: ws.join("Cargo.toml"),
+            world_path: world_p.clone(),
+            shards_dir: dir.0.join("shards"),
+            include_std: true,
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let engine = NavEngine::open(&world_p).unwrap();
+        let off_flush = (src.find("flush_buf(cx)").unwrap() + 1) as u32;
+        let defs_flush = engine.goto_def_at_offset(&lib_rs, off_flush, None).unwrap();
+        assert!(
+            defs_flush.iter().any(|d| d.name == "flush_buf"),
+            "flush_buf must resolve: {defs_flush:?}"
+        );
+        let off_gpm = (src.find("get_pin_mut().poll_flush").unwrap() + 1) as u32;
+        let defs_gpm = engine.goto_def_at_offset(&lib_rs, off_gpm, None).unwrap();
+        assert!(
+            defs_gpm.iter().any(|d| d.name == "get_pin_mut"),
+            "get_pin_mut must resolve: {defs_gpm:?}"
+        );
+        let off_pf =
+            (src.find("get_pin_mut().poll_flush").unwrap() + "get_pin_mut().".len() + 1) as u32;
+        let defs_pf = engine.goto_def_at_offset(&lib_rs, off_pf, None).unwrap();
+        assert!(
+            defs_pf.iter().any(|d| d.name == "poll_flush"),
+            "poll_flush must resolve: {defs_pf:?}"
+        );
+    }
+}
