@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a navigation, indexing, LSP, CLI, or memory/performance issue in rsym.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities (e.g., workspace trust bypasses or malformed `.ridx` memory-safety issues), please use **GitHub Security Advisories** instead of a public issue (see `SECURITY.md`).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - LSP server (`rsym lsp` / `rsym-lsp`)
+        - CLI / Agent mode (`rsym --format agent`)
+        - Indexer / Storage (`rsym index`, `.ridx`)
+        - Name resolution / Type inference / Trait solver
+        - Macro / `#[cfg]` handling
+        - Benchmarks / Build / Packaging
+    validations:
+      required: true
+
+  - type: input
+    id: rsym_version
+    attributes:
+      label: rsym version
+      description: Output of `rsym --version` (or commit hash if built from source)
+      placeholder: "rsym 0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, architecture, and Rust toolchain
+      description: e.g. `macOS 15 arm64, rustc 1.100.1, Zed 0.x` or `Ubuntu 24.04 x86_64, Neovim 0.11`
+      placeholder: "Linux x86_64 / macOS arm64, rustc ..., editor ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Minimal Rust snippet, `Cargo.toml` / flags, cursor position, or CLI command that triggers the issue.
+      placeholder: |
+        1. Run `rsym index`
+        2. Run `rsym def ...` or invoke `textDocument/definition` at line X, col Y
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior
+      description: What did you expect rsym to return, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Optional `rsym stats`, `--format agent` JSON output, or LSP logs.
+    validations:
+      required: false

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">rsym</title>
+  <defs>
+    <linearGradient id="avatar-glass" x2=".8" y2="1">
+      <stop offset="0" stop-color="#1B222E"/>
+      <stop offset=".48" stop-color="#0D1117"/>
+      <stop offset="1" stop-color="#070A10"/>
+    </linearGradient>
+    <linearGradient id="avatar-edge" x2=".23" y2="1">
+      <stop offset="0" stop-color="#F3F6FA" stop-opacity=".28"/>
+      <stop offset=".43" stop-color="#F3F6FA" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#FDBA74" stop-opacity=".15"/>
+    </linearGradient>
+    <radialGradient id="avatar-light" cy=".56" r=".53">
+      <stop offset="0" stop-color="#F97316" stop-opacity=".23"/>
+      <stop offset=".53" stop-color="#EF580B" stop-opacity=".1"/>
+      <stop offset="1" stop-color="#C2410C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="avatar-copper" x1=".28" y1="0" x2=".62" y2="1">
+      <stop offset="0" stop-color="#FFD396"/>
+      <stop offset=".32" stop-color="#FFAC55"/>
+      <stop offset=".7" stop-color="#F97316"/>
+      <stop offset="1" stop-color="#D6470A"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#avatar-glass)"/>
+  <rect width="128" height="128" rx="28" fill="url(#avatar-light)"/>
+  <rect x=".8" y=".8" width="126.4" height="126.4" rx="27.2" fill="none" stroke="url(#avatar-edge)" stroke-width=".6"/>
+  <g transform="translate(64 64) scale(.69) translate(-64 -64)">
+    <path fill="url(#avatar-copper)" d="M8 36 64 4 120 36 92 52 64 36 8 68ZM8 80 36 64V108L8 124ZM46.5 58 64 48 81.5 58 64 68ZM46.5 90 120 48V80L95.5 94 120 108 92 124 46.5 98Z"/>
+    <path fill="#FFDE9E" d="M46.5 58 64 48 81.5 58 64 68Z" opacity=".85"/>
+    <path fill="#8C2407" opacity=".25" d="M64 4 120 36 92 52 64 36ZM67.5 110 95.5 94 120 108 92 124Z"/>
+  </g>
+</svg>

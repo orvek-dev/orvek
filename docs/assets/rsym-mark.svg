@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">rsym</title>
+  <style>
+    @media (prefers-color-scheme: dark) { path { fill: #FFA34D } }
+  </style>
+  <!-- Three isometric shards frame a single resolved symbol. -->
+  <path fill="#BD470C" d="M8 36 64 4 120 36 92 52 64 36 8 68ZM8 80 36 64V108L8 124ZM46.5 58 64 48 81.5 58 64 68ZM46.5 90 120 48V80L95.5 94 120 108 92 124 46.5 98Z"/>
+</svg>

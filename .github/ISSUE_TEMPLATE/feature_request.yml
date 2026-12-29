@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a focused capability or improvement aligned with rsym's low-memory architecture.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        rsym prioritizes low memory, fast cold start, and zero resident AST/query graphs (semantic highlighting, formatting, and whole-workspace AST-heavy assists are intentionally out of scope).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What workflow in your editor or AI coding agent is blocked or awkward today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI flag, LSP method, or behavior you'd like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: architecture
+    attributes:
+      label: Memory & architectural impact (optional)
+      description: Can this be computed ephemerally per query or from the existing `.ridx` index without adding resident RAM or forbidden dependencies?
+    validations:
+      required: false

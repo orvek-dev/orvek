@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 160" role="img" aria-labelledby="title"
+     font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" text-anchor="middle">
+  <title id="title">rsym — Rust code navigation for editors and agents</title>
+  <defs>
+    <linearGradient id="hd-copper" x1=".28" y1="0" x2=".62" y2="1">
+      <stop offset="0" stop-color="#FFD396"/>
+      <stop offset=".32" stop-color="#FFA34D"/>
+      <stop offset=".7" stop-color="#F06A1A"/>
+      <stop offset="1" stop-color="#D6470A"/>
+    </linearGradient>
+    <radialGradient id="hd-glow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="translate(326 62) scale(211 110)">
+      <stop offset="0" stop-color="#F06A1A" stop-opacity=".17"/>
+      <stop offset=".55" stop-color="#F06A1A" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#F06A1A" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="hd-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r=".8" fill="#A9B8CA" opacity=".21"/>
+    </pattern>
+    <linearGradient id="hd-fade">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".25"/>
+      <stop offset=".15" stop-color="#FFFFFF"/>
+      <stop offset=".36" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset=".64" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset=".85" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity=".25"/>
+    </linearGradient>
+    <mask id="hd-wings">
+      <rect width="880" height="160" rx="16" fill="url(#hd-fade)"/>
+    </mask>
+    <linearGradient id="hd-planes" x2="1" y2="0">
+      <stop offset="0" stop-color="#F06A1A" stop-opacity="0"/>
+      <stop offset="1" stop-color="#FFA34D" stop-opacity=".8"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="879" height="159" rx="16" fill="#090B0E" stroke="#242B35"/>
+  <rect width="880" height="160" rx="16" fill="url(#hd-glow)"/>
+  <rect width="880" height="160" rx="16" fill="url(#hd-dots)" mask="url(#hd-wings)"/>
+  <g fill="none" stroke="url(#hd-planes)" stroke-linejoin="round" opacity=".42">
+    <g>
+      <path d="M43.75 1 168 72 15.75 159"/>
+      <path d="M154 80 168 88 43.75 159" opacity=".55"/>
+      <path d="M154 96 168 104 71.75 159" opacity=".25"/>
+      <path d="M164.5 72 168 70 171.5 72 168 74Z" fill="#FFA34D" stroke="none"/>
+    </g>
+    <g transform="translate(880 0) scale(-1 1)">
+      <path d="M43.75 1 168 72 15.75 159"/>
+      <path d="M154 80 168 88 43.75 159" opacity=".55"/>
+      <path d="M154 96 168 104 71.75 159" opacity=".25"/>
+      <path d="M164.5 72 168 70 171.5 72 168 74Z" fill="#FFA34D" stroke="none"/>
+    </g>
+  </g>
+
+  <g transform="translate(439.14 62)">
+    <g transform="translate(-154 -41) scale(.64)">
+      <path fill="url(#hd-copper)" d="M8 36 64 4 120 36 92 52 64 36 8 68ZM8 80 36 64V108L8 124ZM46.5 58 64 48 81.5 58 64 68ZM46.5 90 120 48V80L95.5 94 120 108 92 124 46.5 98Z"/>
+      <path fill="#FFDE9E" d="M46.5 58 64 48 81.5 58 64 68Z" opacity=".85"/>
+      <path fill="#8C2407" opacity=".25" d="M64 4 120 36 92 52 64 36ZM67.5 110 95.5 94 120 108 92 124Z"/>
+    </g>
+    <!-- Custom outlines for r, s, y and m. Shared 48-unit x-height. -->
+    <g transform="translate(-57 -26)" fill="#F3F6FA">
+      <path d="M0 0H11.6V9.8C14.5 2.3 20.2-.6 27.1-.6H29V11.8H26.3C17.1 11.8 12.3 16.5 12.3 26.2V48H0Z"/>
+      <path d="M54-.9C66.2-.9 74.2 4.7 75.1 14.6H63.4C62.5 10.3 59.1 8.1 53.8 8.1C48.6 8.1 45.7 10.1 45.7 13.2
+               C45.7 16.1 48.2 17.4 53.3 18.3L61 19.7C71.7 21.6 76.1 26 76.1 33.6C76.1 42.9 67.8 48.9 54.7 48.9
+               C41.1 48.9 32.9 42.7 32.2 32.6H44.1C44.9 37.4 48.9 39.8 55 39.8C60.7 39.8 64 37.9 64 34.6
+               C64 31.8 61.8 30.3 56.5 29.4L48.9 28C38.8 26.2 33.7 21.8 33.7 14.2C33.7 5.1 41.6-.9 54-.9Z"/>
+      <path d="M78 0H91.4L103.8 34.7 115.7 0H128.6L108.5 53.6C105.2 62.4 99.6 66.3 90.4 66.3H82.2L88.2 55.9
+               H90.2C94.3 55.9 96.1 54.2 97.6 49.8L98 48.6Z"/>
+      <path d="M133 0H144.8V7C147.8 1.8 152.9-.9 159.3-.9C166.4-.9 171.4 2.3 173.9 8.1
+               C177.2 2.4 183-.9 190.3-.9C201.1-.9 207.6 5.9 207.6 17.6V48H195.3V20.3
+               C195.3 13.5 192.3 9.8 186.2 9.8C180.2 9.8 176.4 14.2 176.4 21.3V48H164.1V20.3
+               C164.1 13.5 161.1 9.8 155.1 9.8C149.1 9.8 145.3 14.2 145.3 21.3V48H133Z"/>
+    </g>
+  </g>
+  <text x="440" y="133" font-size="16" font-weight="500" letter-spacing=".08" fill="#D3DBE6">Rust code navigation for editors and agents</text>
+</svg>

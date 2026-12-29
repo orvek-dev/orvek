@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 264" role="img" aria-labelledby="title desc"
+     font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" fill="#101723">
+  <title id="title">rsym-lsp vs rust-analyzer on the rsym workspace</title>
+  <desc id="desc">On macOS arm64, pre-indexed rsym-lsp with checks off used 25.6 MiB of active memory versus 1,030.5 MiB for rust-analyzer 1.100.1 with build scripts on. Across 19 LSP probes, P95 query latency was 19.3 ms versus 437.0 ms. Both scales start at zero.</desc>
+  <defs>
+    <linearGradient id="bl-card" x2="0" y2="1">
+      <stop offset="0" stop-color="#FCFDFE"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="bl-rim" x2="0" y2="1">
+      <stop offset="0" stop-color="#D8DFE8"/>
+      <stop offset=".35" stop-color="#E4E8EE"/>
+      <stop offset="1" stop-color="#E4E8EE"/>
+    </linearGradient>
+    <linearGradient id="bl-copper" x1=".2" x2=".7" y2="1">
+      <stop offset="0" stop-color="#FA863A"/>
+      <stop offset=".4" stop-color="#E05A16"/>
+      <stop offset="1" stop-color="#BD470C"/>
+    </linearGradient>
+    <linearGradient id="bl-steel" x2="1" y2=".15">
+      <stop offset="0" stop-color="#798FAA"/>
+      <stop offset="1" stop-color="#536B87"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="879" height="263" rx="16" fill="#FAFAFA" stroke="#E4E8EE"/>
+  <text x="22" y="35" font-size="15" font-weight="700" letter-spacing="-.25">rsym-lsp vs rust-analyzer</text>
+  <text x="858" y="34" text-anchor="end" font-size="12" fill="#586578">rsym workspace · macOS arm64 · lower is better</text>
+  <g transform="translate(22 58)">
+    <rect width="408" height="166" rx="14" fill="url(#bl-card)" stroke="url(#bl-rim)"/>
+    <path d="M14 1.5H394" stroke="#FFFFFF" stroke-opacity=".9"/>
+    <text x="24" y="30" font-size="14" font-weight="600" letter-spacing="-.2">Active Memory (RSS)</text>
+    <rect x="286" y="13" width="98" height="24" rx="12" fill="#FFF0E3"/>
+    <text x="335" y="29" text-anchor="middle" font-size="12" font-weight="700" fill="#BD470C">40.3× lower</text>
+
+    <!-- Bar widths = 360 × (25.55, 1030.48) / 1050 MiB. -->
+    <text x="24" y="64" font-size="13.5" font-weight="600">rsym-lsp</text>
+    <text x="384" y="64" text-anchor="end" font-size="15" font-weight="700" fill="#BD470C">25.6 MiB</text>
+    <rect x="24" y="76" width="360" height="10" rx="5" fill="#E9EDF3"/>
+    <rect x="24" y="76" width="8.76" height="10" rx="4.38" fill="url(#bl-copper)"/>
+
+    <text x="24" y="119" font-size="13.5" fill="#4B586B">rust-analyzer</text>
+    <text x="384" y="119" text-anchor="end" font-size="15" font-weight="600">1,030.5 MiB</text>
+    <rect x="24" y="131" width="360" height="10" rx="5" fill="#E9EDF3"/>
+    <rect x="24" y="131" width="353.30742857142855" height="10" rx="5" fill="url(#bl-steel)"/>
+  </g>
+
+  <g transform="translate(450 58)">
+    <rect width="408" height="166" rx="14" fill="url(#bl-card)" stroke="url(#bl-rim)"/>
+    <path d="M14 1.5H394" stroke="#FFFFFF" stroke-opacity=".9"/>
+    <text x="24" y="30" font-size="14" font-weight="600" letter-spacing="-.2">Query Latency (P95)</text>
+    <rect x="286" y="13" width="98" height="24" rx="12" fill="#FFF0E3"/>
+    <text x="335" y="29" text-anchor="middle" font-size="12" font-weight="700" fill="#BD470C">22.6× faster</text>
+
+    <!-- Bar widths = 360 × (19.335, 436.973) / 450 ms. -->
+    <text x="24" y="64" font-size="13.5" font-weight="600">rsym-lsp</text>
+    <text x="384" y="64" text-anchor="end" font-size="15" font-weight="700" fill="#BD470C">19.3 ms</text>
+    <rect x="24" y="76" width="360" height="10" rx="5" fill="#E9EDF3"/>
+    <rect x="24" y="76" width="15.468" height="10" rx="5" fill="url(#bl-copper)"/>
+
+    <text x="24" y="119" font-size="13.5" fill="#4B586B">rust-analyzer</text>
+    <text x="384" y="119" text-anchor="end" font-size="15" font-weight="600">437.0 ms</text>
+    <rect x="24" y="131" width="360" height="10" rx="5" fill="#E9EDF3"/>
+    <rect x="24" y="131" width="349.5784" height="10" rx="5" fill="url(#bl-steel)"/>
+  </g>
+
+  <text x="440" y="247" text-anchor="middle" font-size="11.5" fill="#586578">Linear scale · 19 LSP probes · pre-indexed rsym (checks off) vs rust-analyzer 1.100.1 (build scripts on)</text>
+</svg>

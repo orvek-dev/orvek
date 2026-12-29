@@ -1,14 +1,300 @@
-# rsym
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/rsym-banner-dark.svg" />
+  <img src="docs/assets/rsym-banner-light.svg" alt="rsym — Rust code navigation for editors and agents" width="100%" />
+</picture>
 
-rsym is an experimental, low-memory Rust language server and command-line code navigation tool.
+**rsym** is an experimental, low-memory Rust language server and command-line code navigation tool.
 
-It uses an immutable memory-mapped index (`.ridx`) for fast cross-crate navigation, on-demand arena-backed type inference, and a structured CLI for editors and coding agents.
+It builds a memory-mapped index for fast cross-crate navigation, runs on-demand type inference via a temporary per-query [`ra-ap-rustc_next_trait_solver`](docs/architecture.md) arena (no Salsa, no resident syntax trees), and exposes a structured JSON interface for coding agents.
 
-## Workspace
+> **Limitations:** rsym prioritizes fast cross-crate navigation and low resident memory. Complex macros, type inference, and references can produce incomplete results. `rust-analyzer` remains the recommended choice for a full Rust IDE experience.
 
-This repository is organized as a Cargo workspace under `crates/`.
+<p align="center">
+  <a href="#quick-start">Quick start</a> · <a href="#when-to-use-rsym-vs-rust-analyzer">When to use</a> · <a href="#editor-setup">Editors</a> ·
+  <a href="#agent-cli">CLI</a> · <a href="#benchmarks--semantic-evaluation">Benchmarks</a> · <a href="#architecture">Architecture</a> · <a href="#workspace-trust">Workspace trust</a>
+</p>
+
+## Quick start
+
+rsym is currently installed from source (requires Rust 1.96 or newer; installs both `rsym` and `rsym-lsp`):
+
+```sh
+cargo install --git https://github.com/rsym-dev/rsym rsym --locked
+rustup component add rust-src
+```
+
+> Prebuilt binaries and installer scripts ([`scripts/install.sh`](scripts/install.sh) for Linux `x86_64` / macOS `arm64`, [`scripts/install.ps1`](scripts/install.ps1) for Windows `x86_64`) will become active once `v0.1.0` is published on [GitHub Releases](https://github.com/rsym-dev/rsym/releases).
+
+From a Rust workspace (for example, an rsym checkout), build the index and run queries:
+
+```sh
+rsym index
+rsym def NavEngine::open
+rsym calls in NavEngine::open --limit 3
+```
+
+Initial `rsym index` invokes `cargo metadata` (trying `--offline` first, with online fallback unless `CARGO_NET_OFFLINE=true` is set) and `rustc --print cfg`, while build scripts (`build.rs`) and procedural macro dylibs remain disabled by default. Navigation queries run offline. rsym writes `.rsym/.gitignore` and `CACHEDIR.TAG` automatically so `.rsym/` stays out of `git status`. In an rsym checkout, `NavEngine::open` resolves to [`engine/mod.rs`](crates/rsym-resolve/src/engine/mod.rs).
+
+## When to use rsym vs rust-analyzer
+
+| If you need… | Start with |
+| --- | --- |
+| Cross-crate navigation with a small resident memory footprint (large repos, laptops, multiple git worktrees) | **rsym** |
+| Scriptable definitions, references, and call graphs without a running language server | **rsym CLI** |
+| Navigation with background Cargo checks and compiled procedural macros disabled by default | **rsym** |
+| Full IDE semantics, complex proc-macro expansion, semantic highlighting, formatting, or broad assists | **rust-analyzer** |
+
+You can keep `rust-analyzer` in your editor and use rsym’s CLI alongside it.
+
+## Editor setup
+
+Configure your editor to start `rsym lsp` over stdio (or use `rsym-lsp` if it expects a single executable). All examples below use rsym’s untrusted-safe default (no `cargo check` / `build.rs` execution and no compiled proc-macro loading). You can run `rsym index` ahead of time or let `rsym lsp` build the index in the background. See the [editor guide](docs/editors.md) for LSP options and how to opt into diagnostics and proc-macros on trusted workspaces.
+
+rsym supports navigation, hover, completion (including postfix templates), signature help, inlay hints, outlines, folding, selection range, local and fail-closed cross-file rename, real-time syntax diagnostics, compiler and structural quick fixes (auto-import, fill struct fields, implement missing trait members, fill match arms), runnable CodeLens, Cargo `examples/` & `benches/`, `.rsym.toml` / `--features auto`, non-Cargo `rust-project.json` workspaces, and unsaved buffers. Semantic highlighting and formatting are out of scope.
+
+<details><summary><strong>Zed</strong> · <code>~/.config/zed/settings.json</code></summary>
+
+This runs rsym in Zed’s `rust-analyzer` slot. Replace `"/absolute/path/to/rsym"` with the output of `command -v rsym` (Zed requires an absolute binary path).
+
+```json
+{
+  "languages": {
+    "Rust": {
+      "language_servers": [
+        "rust-analyzer"
+      ]
+    }
+  },
+  "lsp": {
+    "rust-analyzer": {
+      "binary": {
+        "path": "/absolute/path/to/rsym",
+        "arguments": ["lsp"]
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details><summary><strong>Neovim 0.11+</strong> · <code>~/.config/nvim/init.lua</code></summary>
+
+```lua
+vim.lsp.config("rsym", {
+  cmd = { "rsym", "lsp" },
+  filetypes = { "rust" },
+  root_markers = { "Cargo.toml", ".git" },
+})
+vim.lsp.enable("rsym")
+```
+
+</details>
+
+<details><summary><strong>Helix</strong> · <code>~/.config/helix/languages.toml</code></summary>
+
+```toml
+[language-server.rsym]
+command = "rsym"
+args = ["lsp"]
+
+[[language]]
+name = "rust"
+language-servers = ["rsym"]
+```
+
+</details>
+
+<details><summary><strong>VS Code</strong> · <code>settings.json</code> with the rust-analyzer extension</summary>
+
+```json
+{ "rust-analyzer.server.path": "rsym-lsp" }
+```
+
+</details>
+
+<details><summary><strong>Claude Code and OpenCode</strong> · LSP for coding agents</summary>
+
+For Claude Code, set `ENABLE_LSP_TOOL=1` and add a plugin `.lsp.json`.
+
+```json
+{
+  "rust": {
+    "command": "rsym",
+    "args": ["lsp", "--no-diagnostics", "--no-proc-macros"],
+    "extensionToLanguage": { ".rs": "rust" },
+    "initializationOptions": { "inlayHints": false }
+  }
+}
+```
+
+For OpenCode, add the server to `opencode.json`.
+
+```json
+{
+  "lsp": {
+    "rust": {
+      "command": ["rsym", "lsp", "--no-diagnostics", "--no-proc-macros"],
+      "extensions": [".rs"],
+      "initialization": { "inlayHints": false }
+    }
+  }
+}
+```
+
+</details>
+
+## Agent CLI
+
+Each `--format agent` query runs offline, prints one line of JSON, and exits with no background server required. The default output budget is 4,096 bytes (`--max-bytes`).
+
+Find callers of `NavEngine::open` in an rsym checkout:
+
+```sh
+rsym --format agent calls in NavEngine::open --limit 3 |
+  jq -c '{first_caller:.items[0].path,fresh,confidence,truncated,incomplete}'
+```
+
+```json
+{"first_caller":"rsym_lsp::server::lifecycle::open_verified_engine","fresh":true,"confidence":"exact","truncated":true,"incomplete":[]}
+```
+
+Here the target resolved exactly against a fresh index and the caller list was capped by `--limit 3`:
+
+| Field | Meaning |
+| --- | --- |
+| `fresh` | Whether the index passed freshness checks (`--fresh auto` attempts an offline refresh and may return `fresh: false` on failure; `--fresh check` fails on stale indexes) |
+| `confidence` | Target resolution confidence, emitted on commands that resolve call/impl/reference targets or ambiguous lookups |
+| `truncated` | A `--limit` or `--max-bytes` output cap was reached |
+| `incomplete` | Known reasons results may be missing (an empty array does not guarantee exhaustive coverage) |
+
+<details><summary><strong>Reusing snapshot-bound symbol handles across queries</strong></summary>
+
+Capture a symbol handle (`@<snap8>.<crate_id>.<def_id>`) from `symbols` and reuse it across follow-up queries. Handles expire when the index snapshot changes; run `symbols` again after a refresh.
+
+```sh
+id=$(rsym --format agent symbols NavEngine --workspace-only | jq -er '.items[0].id')
+rsym --format agent def "$id" --docs
+rsym --format agent refs "$id" --kind type --limit 20
+rsym --format agent --max-bytes 16384 calls in NavEngine::open --limit 100
+```
+
+</details>
+
+The [agent guide](SKILL.md) documents all 8 command families (`symbols`, `def` / `hover` alias, `refs`, `impls`, `calls`, `outline`, `impact` for multi-hop caller/test impact analysis, and `batch` for single-world-open stdin JSONL queries), addressing modes, and exit codes.
+
+## Benchmarks & Semantic Evaluation
+
+rsym is evaluated against `rust-analyzer` SCIP indexes, upstream `rust-analyzer` `$0` conformance tests, `cargo check` refactoring verification, and broken-syntax editing probes. A refreshed public baseline is maintained in [`docs/SCORECARD.md`](docs/SCORECARD.md) and the [live scorecard dashboard](https://rsym-dev.github.io/rsym/) (offline copy: [`docs/scorecard/index.html`](docs/scorecard/index.html), [`docs/scorecard/history.json`](docs/scorecard/history.json)).
+
+> **Snapshot note:** Current multi-repository semantic, latency, and memory baselines are tracked in [`docs/SCORECARD.md`](docs/SCORECARD.md) and [https://rsym-dev.github.io/rsym/](https://rsym-dev.github.io/rsym/).
+
+### Find All References in Zed
+
+Single-symbol interactive measurement on `SourceRoot` (`crates/base-db/src/input.rs:93:14`) inside a modified `rust-analyzer` source snapshot (`1d49649b8859`, based on `5964147a2155`). Medians across 5 alternating runs, timed **after indexing completed** (startup and indexing excluded), with background checks, build scripts, and procedural macros disabled on both servers. Both servers returned 35 matching reference locations across 10 files plus 1 declaration location (with differing selection ranges on line 93). See [Methodology](bench/README.md#find-all-references-in-zed) and [Raw measurements (CSV)](bench/results/zed-references.csv); the screen recording will be hosted as a release asset upon `v0.1.0`.
+
+| Metric (median of 5 runs, single symbol `SourceRoot`) | rsym 0.1.0 | rust-analyzer 1.100.1 |
+| --- | ---: | ---: |
+| First search (time to visible results) | 61 ms | 2,766 ms |
+| Repeat search (time to visible results) | 52 ms | 110 ms |
+| Server RSS after repeat search | 12.0 MiB | 2,032.4 MiB |
+
+### Multi-Repository Semantic Evaluation
+
+Evaluation spans three repository sets (plus `--all-features` runs on `tower`, `hyper`, and `tokio` — 14 corpus configurations total, pinned in [`bench/corpora.toml`](bench/corpora.toml)):
+
+- **Development corpus** (5 repos): `rsym`, `ripgrep 14.1.1`, `serde 1.0.228`, `clap 4.5.60`, `tokio 1.54.2`
+- **Extended regression corpus** (3 repos): `tower 0.5.3`, `hyper 1.9.0`, `rust-analyzer`
+- **Application corpus** (3 repos): `axum 0.7.9`, `tonic 0.12.3`, `sqlx 0.8.3`
+
+| Yardstick | Result | Denominator & Methodology Notes |
+| --- | :--- | :--- |
+| **RA `$0` Conformance** | **974/977** in-scope (`99.7%`) | `192` out-of-scope and `4` harness-skipped of `1,173` upstream tests (`bench/ra_conformance.py`) |
+| **SCIP Go-to-Def (Development corpus)** | **98.1%** exact (`2,453/2,500`) | `6/2,500` wrong targets (`0.24%`), `1.6%` honest-unresolved; max P95 `3.0 ms`, max `7.1 MiB` LSP phys |
+| **SCIP Go-to-Def (Extended regression corpus)** | **94.8%** exact (`1,210/1,277`) | **`14/1,277` (`1.10%`) raw wrong targets** (`0/1,277` excluding 14 dual workspace-vs-registry `Cargo.lock` SCIP collisions on `rust-analyzer`); max P95 `9.5 ms`, max `5.8 MiB` LSP phys |
+| **SCIP Go-to-Def (Application corpus)** | **98.9%** exact (`1,483/1,500`) | `2/1,500` wrong targets (`0.13%`), `0.9%` honest-unresolved (`axum`, `tonic`, `sqlx`); max P95 `4.7 ms`, max `5.9 MiB` LSP phys (`6.38 MiB` across all App benchmarks) |
+| **SCIP Find-Refs (Development corpus)** | **97.5%** Micro F1 | Precision `98.2%`, **Recall `96.7%`**, Macro F1 `97.2%` across `500` symbols (`10,480` GT refs); `36` symbols flagged `incomplete`, `0/500` silent misses (`0/1,386` across all 14 corpus configs: 5 dev + 3 extended + 3 application + 3 `--all-features`) |
+| **Masked Completion (0-Prefix)** | **96.2%** R@All (Dev) | `2,000` sites: R@5 `87.6%`, R@1 `53.1%`, MRR `0.675`, max P95 `6.9 ms`; Extended regression corpus `79.4%` default (`93.2%` on `rust-analyzer`); Application corpus `94.2%` |
+| **Compile-Verified Rename** | **57/72** applied, **57/57** compiled | `15` fail-closed refusals (`0` broken builds) + **`21/21` adversarial refusals** across `ripgrep`, `rsym`, `axum` |
+| **Structural Code Actions** | **101/101** offered, **97/101** (`96.0%`) compiled | Closed-loop `cargo check` across `fill_struct_fields`, `fill_match_arms`, `implement_missing_members`, `auto_import` |
+| **Broken Syntax & Live `DirtyOverlay`** | **642/650** (`98.8%`) recovery | `100.0%` retention vs clean (`642/642`) across 8 mid-typing scenarios (`rsym`, `ripgrep`); `0` crashes, `0` disk mutations, max P95 `7.2 ms` |
+| **Agent CLI vs Fair `rg` (30 tasks)** | **97.0%** vs `40.5%` Micro F1 | **`72.0%` fewer estimated tokens (`ceil(bytes / 4)`: `5,087` vs `18,175`)**, P95 `43.3 ms`, `30/30` JSON contract |
+
+*Multi-step agent evaluation:* In a 12-task deterministic multi-step protocol replay (`bench/agent_e2e_ab.py --mode protocol-replay`), `rsym` CLI (`impact`/`batch`) scored `95.9%` Combined Micro F1 vs `29.7%` for scoped `rg` + bounded reads, using `93.5%` fewer estimated tokens (`11,685` vs `179,751`) and `12` vs `672` tool calls; full per-workflow tables are in [`docs/SCORECARD.md`](docs/SCORECARD.md).
+
+**Pull-request regression checks:** On PRs touching Rust crates or benchmark harnesses, [`.github/workflows/pr-bench.yml`](.github/workflows/pr-bench.yml) runs three parallel jobs on `ubuntu-latest`: (1) an alternating A/B performance, memory, and semantic guard (`bench/regression_guard.py`) on `rsym` and `ripgrep 14.1.1`, (2) a 50-probe, 16-capability parity suite against `rust-analyzer` on `ripgrep 14.1.1` (`bench/ripgrep_ra_parity.py`), and (3) the `rust-analyzer` `$0` conformance ratchet (`bench/ra_conformance.py --from-catalog --ratchet`).
+
+<details><summary><strong>Historical v0.1 LSP comparison & indexing snapshots (2026-12-20)</strong></summary>
+
+These reference snapshots were captured on `2026-12-20` against an earlier revision of the rsym workspace (~66k Rust LOC; 1.27M LOC including dependencies) and a 306-crate `rust-analyzer` tree.
+
+**Configuration note:** In the 2-way LSP timing table below, `rsym-lsp` opened a prebuilt index with Cargo diagnostics (`--no-diagnostics`) and procedural macros disabled, whereas `rust-analyzer 1.100.1` ran with build scripts and procedural macros enabled. Each platform ran 19 probes comprising 21 timed requests after initialization; startup waited for rsym’s `$/progress` end event or for `rust-analyzer` to remain idle for 800 ms with check-on-save disabled.
+
+### Language server comparison (2026-12-20 snapshot, differing feature configs)
+
+| Server | OS | Ready (ms) | P50 (ms) | P95 (ms) | RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| rsym-lsp (pre-indexed, checks & proc-macros off) | Linux | 2.3 | 1.394 | 5.162 | 24.72 |
+| rsym-lsp (pre-indexed, checks & proc-macros off) | macOS | 5.2 | 1.033 | 5.472 | 21.80 |
+| rust-analyzer 1.100.1 (build scripts & proc-macros on) | Linux | 4,027.6 | 2.954 | 422.362 | 1,243.55 |
+| rust-analyzer 1.100.1 (build scripts & proc-macros on) | macOS | 4,571.8 | 2.167 | 389.475 | 1,049.11 |
+
+16 of 19 probes matched exactly under the harness’s comparison rules on both platforms, and 3 matched partially (fewer inlay type hints in two sampled ranges, one `i32` vs `usize` inference mismatch, and one omitted `Ok` outgoing call).
+
+### rsym indexing and memory (2026-12-20 snapshot)
+
+| Source tree | OS | Crates | Lines | Cold / warm (ms) | Peak RSS (MiB) | Disk (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| rsym | Linux | 132 | 1,266,398 | 955 / 164 | 158.45 | 14.7 |
+| rsym | macOS | 131 | 1,265,227 | 1,244 / 288 | 132.67 | 14.7 |
+| rust-analyzer | Linux | 306 | 3,145,778 | 1,200 / 544 | 233.77 | 43.7 |
+| rust-analyzer | macOS | 306 | 2,745,857 | 2,190 / 772 | 197.92 | 30.4 |
+
+| Source tree | OS | Checks | P50 / P95 (ms) | Active RSS / Phys (MiB) | Idle RSS / Phys (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| rsym | Linux | 21/21 | 1.512 / 5.469 | 25.29 / 23.27 | — |
+| rsym | macOS | 21/21 | 1.719 / 5.463 | 23.36 / 13.50 | — |
+| rust-analyzer | Linux | 36/36 | 3.415 / 18.109 | 43.29 / 41.27 | 9.85 / 2.75 |
+| rust-analyzer | macOS | 36/36 | 3.153 / 18.078 | 38.97 / 16.80 | 29.72 / 3.99 |
+
+### One-shot CLI queries (2026-12-20 snapshot, wall time in ms)
+
+| Source tree | OS | `symbols` | `def --docs` | `refs` | `impls` | `outline --pub-only` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| rsym | Linux | 2.19 | 1.82 | 5.01 | 2.32 | 2.06 |
+| rsym | macOS | 5.73 | 4.64 | 7.34 | 4.63 | 4.75 |
+| rust-analyzer | Linux | 3.55 | 2.74 | 7.10 | 15.94 | 4.69 |
+| rust-analyzer | macOS | 9.06 | 5.77 | 10.92 | 21.04 | 9.67 |
+
+[Full scorecard](docs/SCORECARD.md) · [Reproduce the runs](bench/README.md)
+
+</details>
+
+## Architecture
+
+rsym indexes signatures up front and parses function bodies on demand. Symbol lookups read the [index](docs/architecture.md) directly. When a query needs the trait solver, rsym allocates a temporary arena and frees it when the query ends.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+  <img src="docs/assets/architecture-light.svg" alt="One .ridx shard per crate feeds direct symbol lookups or a temporary trait solver. The editor and CLI share both query paths." width="100%" />
+</picture>
+
+- **Each workspace** keeps its own shards in `.rsym/shards/`. Worktrees share a per-user content-addressed cache of dependencies and standard library crates in `$XDG_CACHE_HOME/rsym/shards/` (falling back to `~/.cache/rsym/shards/`, or `%LOCALAPPDATA%\rsym\shards` on Windows).
+- **Reference searches** use an inverted index to narrow the search to candidate functions. rsym verifies candidate bodies on demand and can load full files for additional context.
+- **Unsaved edits** overlay the index. On a body-only save, rsym rebuilds the affected crate, reuses symbol and implementation tables, and atomically replaces `.rsym/world.ridx`.
+
+## Workspace trust
+
+Initial `rsym index` invokes `cargo metadata` (trying `--offline` first, with online fallback unless `CARGO_NET_OFFLINE=true` is set) and `rustc --print cfg` to discover the crate graph and active `#[cfg]` flags. Cargo build scripts (`build.rs`, invoked by `cargo check` / `cargo clippy`) and compiled procedural macro dylibs remain disabled by default and require [explicit trust](SECURITY.md).
+
+| Capability | Default | Opt in |
+| --- | --- | --- |
+| Navigation, real-time syntax diagnostics, skeleton runnable CodeLens, `macro_rules!`, existing `OUT_DIR` sources | Enabled | None needed |
+| Background Cargo diagnostics in `target/rsym-check` | Off | `rsym lsp --diagnostics` or `RSYM_DIAGNOSTICS=clippy` |
+| Already compiled procedural macros | Off | `rsym index --proc-macros` or `rsym lsp --proc-macros` |
+
+`rsym lsp --trust-workspace` enables both opt-in features. The LSP flags `--no-diagnostics` and `--no-proc-macros` override environment variables and editor settings. Agent CLI queries (`--format agent --fresh=auto`) run strictly offline and always leave both off.
 
 ## License
 
-Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
-See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for upstream attributions.
+[Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. [Third-party licenses](THIRD_PARTY_LICENSES.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)

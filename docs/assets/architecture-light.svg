@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 280" role="img" aria-labelledby="title desc"
+     font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" text-anchor="middle" fill="#101723">
+  <title id="title">How rsym serves editors and agents</title>
+  <desc id="desc">The Rust indexer writes one shard per crate. LSP and CLI queries use the memory-mapped .ridx for direct symbol lookups or on-demand trait solving in an ephemeral arena.</desc>
+  <defs>
+    <linearGradient id="al-card" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FDFEFF"/>
+    </linearGradient>
+    <linearGradient id="al-rim" x2="0" y2="1">
+      <stop offset="0" stop-color="#D8DFE8"/>
+      <stop offset="1" stop-color="#E4E8EE"/>
+    </linearGradient>
+    <radialGradient id="al-warm" cy="0" r="1">
+      <stop offset="0" stop-color="#FFF3E8"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </radialGradient>
+    <linearGradient id="al-copper" x2="0" y2="1">
+      <stop offset="0" stop-color="#F1AE7C"/>
+      <stop offset="1" stop-color="#F4CFB5"/>
+    </linearGradient>
+    <radialGradient id="al-halo">
+      <stop offset=".55" stop-color="#E05A16" stop-opacity=".1"/>
+      <stop offset="1" stop-color="#E05A16" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="al-flow" x2=".6" y2="1">
+      <stop offset="0" stop-color="#E05A16"/>
+      <stop offset="1" stop-color="#BD470C"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="879" height="279" rx="16" fill="#FAFAFA" stroke="#E4E8EE"/>
+  <g fill="url(#al-halo)">
+    <ellipse cx="308" cy="140" rx="128" ry="79"/>
+    <ellipse cx="546" cy="205" rx="140" ry="75"/>
+  </g>
+
+  <!-- Both query paths lead to the same interface. -->
+  <g fill="none" stroke="#77869C" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M184 140H214M209 136 214 140 209 144"/>
+    <path d="M396 140H399C426 140 412 75 438 75H442M437 71 442 75 437 79"/>
+    <path d="M399 140C426 140 412 205 438 205H442" stroke="url(#al-flow)"/>
+    <path d="M437 201 442 205 437 209" stroke="#BD470C"/>
+    <path d="M644 75C672 75 659 140 684 140H690M644 205C672 205 659 140 684 140M685 136 690 140 685 144"/>
+  </g>
+
+  <g transform="translate(102 85)">
+    <rect x="-81.5" y=".5" width="163" height="109" rx="14" fill="url(#al-card)" stroke="url(#al-rim)"/>
+    <g transform="translate(0 30)" fill="none" stroke="#485C75" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M-7.5-12H3L10-5V9.5A2.5 2.5 0 0 1 7.5 12H-7.5A2.5 2.5 0 0 1-10 9.5V-9.5A2.5 2.5 0 0 1-7.5-12Z"/>
+      <path d="M3-12V-5H10M-2-2-6 2-2 6M2-2 6 2 2 6"/>
+    </g>
+    <text y="66" font-size="16" font-weight="600" letter-spacing="-.3">Rust Indexer</text>
+    <text y="88" font-size="13" fill="#4B586B">One shard per crate</text>
+  </g>
+
+  <g transform="translate(308 85)">
+    <rect x="-87.5" y=".5" width="175" height="109" rx="14" fill="url(#al-warm)" stroke="url(#al-copper)"/>
+    <g transform="translate(0 30)" fill="none" stroke="#BD470C" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M-12-5 0-11.5 12-5 0 1.5Z" fill="#BD470C" fill-opacity=".16"/>
+      <path d="M-12 0 0 6.5 12 0M-12 5 0 11.5 12 5"/>
+    </g>
+    <text y="66" font-size="16" font-weight="600" letter-spacing="-.3">Zero-Copy .ridx</text>
+    <text y="88" font-size="13" fill="#4B586B">Memory-mapped CAS</text>
+  </g>
+
+  <g transform="translate(546 20)">
+    <rect x="-97.5" y=".5" width="195" height="109" rx="14" fill="url(#al-card)" stroke="url(#al-rim)"/>
+    <g transform="translate(0 30)" fill="none" stroke="#485C75" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+      <circle cx="-2" cy="-2" r="9"/>
+      <path d="M4.5 4.5 11.5 11.5"/>
+      <path d="M-6.5-2-2-4.5 2.5-2-2 .5Z" fill="#485C75" stroke="none"/>
+    </g>
+    <text y="66" font-size="16" font-weight="600" letter-spacing="-.3">Direct Lookup</text>
+    <text y="88" font-size="13" fill="#4B586B">Symbols &amp; inverted index</text>
+  </g>
+
+  <g transform="translate(546 150)">
+    <rect x="-97.5" y=".5" width="195" height="109" rx="14" fill="url(#al-warm)" stroke="url(#al-copper)"/>
+    <g transform="translate(0 30)" fill="none" stroke="#BD470C" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="-11.5" y="-10" width="23" height="20" rx="3"/>
+      <path d="M-11.5 0H11.5M-3-10V0M3 0V10"/>
+      <path d="M-11-9.5H-3V0H-11ZM3 0H11V9.5H3Z" fill="#BD470C" fill-opacity=".2" stroke="none"/>
+    </g>
+    <text y="66" font-size="16" font-weight="600" letter-spacing="-.3">Ephemeral Arena</text>
+    <text y="88" font-size="13" fill="#4B586B">On-demand trait solver</text>
+  </g>
+
+  <g transform="translate(778 85)">
+    <rect x="-81.5" y=".5" width="163" height="109" rx="14" fill="url(#al-card)" stroke="url(#al-rim)"/>
+    <g transform="translate(0 30)" fill="none" stroke="#485C75" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="-12" y="-10.5" width="24" height="21" rx="3"/>
+      <path d="M-6-4-1.5 0-6 4M1.5 4H6.5"/>
+    </g>
+    <text y="66" font-size="16" font-weight="600" letter-spacing="-.3">LSP &amp; CLI</text>
+    <text y="88" font-size="13" fill="#4B586B">Editors &amp; agents</text>
+  </g>
+</svg>
