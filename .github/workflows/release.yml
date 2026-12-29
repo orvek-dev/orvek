@@ -1,0 +1,260 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: rsym-x86_64-unknown-linux-gnu.tar.gz
+            ext: ""
+            format: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: rsym-aarch64-apple-darwin.tar.gz
+            ext: ""
+            format: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: rsym-x86_64-pc-windows-msvc.zip
+            ext: ".exe"
+            format: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches Cargo.toml workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          WS_VER="$(awk '
+            /^\[workspace\.package\]/ { in_sec = 1; next }
+            /^\[/ { in_sec = 0 }
+            in_sec && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "${WS_VER}" ]; then
+            echo "ERROR: Could not extract [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "${TAG_VER}" != "${WS_VER}" ]; then
+            echo "ERROR: Tag version (${TAG_VER}) does not match Cargo.toml workspace version (${WS_VER})" >&2
+            exit 1
+          fi
+          echo "Verified tag v${TAG_VER} matches Cargo.toml version ${WS_VER}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rsym
+
+      - name: Package binaries (Unix)
+        if: matrix.format == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          REF_SAFE="${GITHUB_REF_NAME//\//-}"
+          STAGE="${RUNNER_TEMP}/rsym-${REF_SAFE}-${{ matrix.target }}"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/rsym" "${STAGE}/"
+          ln -sf rsym "${STAGE}/rsym-lsp"
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.md README.md SKILL.md "${STAGE}/"
+          tar -C "${RUNNER_TEMP}" -czf "${{ matrix.archive }}" "rsym-${REF_SAFE}-${{ matrix.target }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.archive }}" > "${{ matrix.archive }}.sha256"
+          elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "${{ matrix.archive }}" > "${{ matrix.archive }}.sha256"
+          else
+            echo "Neither sha256sum nor shasum found!" >&2
+            exit 1
+          fi
+
+      - name: Package binaries (Windows)
+        if: matrix.format == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $refSafe = $env:GITHUB_REF_NAME -replace '/', '-'
+          $target = "${{ matrix.target }}"
+          $archive = "${{ matrix.archive }}"
+          $stage = Join-Path $env:RUNNER_TEMP "rsym-$refSafe-$target"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/$target/release/rsym.exe" $stage
+          Copy-Item "target/$target/release/rsym-lsp.exe" $stage
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_LICENSES.md, README.md, SKILL.md $stage
+          Compress-Archive -Path $stage -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "$archive.sha256"),
+            "$hash  $archive`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Smoke test extracted archive binaries (Unix)
+        if: matrix.format == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "${{ matrix.archive }}.sha256"
+          else
+            shasum -a 256 -c "${{ matrix.archive }}.sha256"
+          fi
+          VERIFY_DIR="${RUNNER_TEMP}/verify-extract"
+          rm -rf "${VERIFY_DIR}"
+          mkdir -p "${VERIFY_DIR}"
+          tar -xzf "${{ matrix.archive }}" -C "${VERIFY_DIR}"
+          BIN_DIR="$(find "${VERIFY_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'rsym-*' | head -n 1)"
+          if [ -z "${BIN_DIR}" ]; then
+            echo "ERROR: Could not locate extracted archive directory" >&2
+            exit 1
+          fi
+          RSYM_VER="$("${BIN_DIR}/rsym" --version)"
+          LSP_VER="$("${BIN_DIR}/rsym-lsp" --version)"
+          echo "Extracted binaries: ${RSYM_VER} | ${LSP_VER}"
+          "${BIN_DIR}/rsym" --help >/dev/null
+          "${BIN_DIR}/rsym-lsp" --help >/dev/null
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "${RSYM_VER}" != "rsym ${TAG_VER}" ]; then
+              echo "ERROR: Extracted rsym --version (${RSYM_VER}) != expected (rsym ${TAG_VER})" >&2
+              exit 1
+            fi
+            if [ "${LSP_VER}" != "rsym-lsp ${TAG_VER}" ]; then
+              echo "ERROR: Extracted rsym-lsp --version (${LSP_VER}) != expected (rsym-lsp ${TAG_VER})" >&2
+              exit 1
+            fi
+          fi
+          "${BIN_DIR}/rsym" index --no-std \
+            --world "${VERIFY_DIR}/world.ridx" \
+            --cache-dir "${VERIFY_DIR}/shards"
+          SYM_JSON="$("${BIN_DIR}/rsym" --format agent \
+            --world "${VERIFY_DIR}/world.ridx" \
+            --fresh allow \
+            symbols MmapWorld)"
+          echo "${SYM_JSON}"
+          echo "${SYM_JSON}" | grep -q '"MmapWorld"'
+
+      - name: Smoke test extracted archive binaries (Windows)
+        if: matrix.format == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "${{ matrix.archive }}"
+          $sumLine = (Get-Content -Path "$archive.sha256" -Raw).Trim()
+          if ($sumLine -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+            throw "Malformed checksum file: $sumLine"
+          }
+          $expectedHash = $Matches[1].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($expectedHash -ne $actualHash) {
+            throw "Checksum mismatch: expected $expectedHash, got $actualHash"
+          }
+          $verifyDir = Join-Path $env:RUNNER_TEMP 'verify-extract'
+          if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
+          New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
+          Expand-Archive -Path $archive -DestinationPath $verifyDir -Force
+          $binDir = Get-ChildItem -Path $verifyDir -Directory -Filter 'rsym-*' | Select-Object -First 1
+          if (-not $binDir) {
+            throw 'Could not locate extracted archive directory'
+          }
+          $rsymExe = Join-Path $binDir.FullName 'rsym.exe'
+          $lspExe = Join-Path $binDir.FullName 'rsym-lsp.exe'
+          $rsymVer = (& $rsymExe --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "rsym.exe --version failed ($LASTEXITCODE)" }
+          $lspVer = (& $lspExe --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "rsym-lsp.exe --version failed ($LASTEXITCODE)" }
+          Write-Host "Extracted binaries: $rsymVer | $lspVer"
+          & $rsymExe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "rsym.exe --help failed ($LASTEXITCODE)" }
+          & $lspExe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "rsym-lsp.exe --help failed ($LASTEXITCODE)" }
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tagVer = $env:GITHUB_REF_NAME.Substring(1)
+            if ($rsymVer -ne "rsym $tagVer") {
+              throw "Extracted rsym.exe --version ($rsymVer) != expected (rsym $tagVer)"
+            }
+            if ($lspVer -ne "rsym-lsp $tagVer") {
+              throw "Extracted rsym-lsp.exe --version ($lspVer) != expected (rsym-lsp $tagVer)"
+            }
+          }
+          $worldPath = Join-Path $verifyDir 'world.ridx'
+          $shardsDir = Join-Path $verifyDir 'shards'
+          & $rsymExe index --no-std --world $worldPath --cache-dir $shardsDir
+          if ($LASTEXITCODE -ne 0) { throw "rsym.exe index failed ($LASTEXITCODE)" }
+          $symJson = (& $rsymExe --format agent --world $worldPath --fresh allow symbols MmapWorld) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "rsym.exe symbols failed ($LASTEXITCODE)" }
+          Write-Host $symJson
+          $parsed = $symJson | ConvertFrom-Json
+          if (-not ($parsed.items | Where-Object { $_.name -eq 'MmapWorld' })) {
+            throw 'Expected MmapWorld symbol in agent JSON output'
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ matrix.archive }}
+            ${{ matrix.archive }}.sha256
+
+  publish:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd artifacts
+          cat *.sha256 > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
