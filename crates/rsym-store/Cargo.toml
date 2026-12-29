@@ -1,0 +1,23 @@
+[package]
+name = "rsym-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-copy mmap CAS shard (.ridx) and merged world super-index (world.ridx) storage engine."
+
+[lib]
+doctest = false
+
+[dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+fst.workspace = true
+libmimalloc-sys.workspace = true
+memmap2.workspace = true
+rsym-cfg.workspace = true
+rustc-hash.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
