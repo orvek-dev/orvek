@@ -1,0 +1,14 @@
+[package]
+name = "rsym-cfg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rust #[cfg(...)] parser and evaluator against rustc target cfg + Cargo features."
+
+[lib]
+doctest = false
+
+[dependencies]
+rustc-hash.workspace = true

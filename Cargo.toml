@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/rsym-parser",
+    "crates/rsym-cfg",
 ]
 resolver = "3"
 
@@ -10,3 +11,6 @@ edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rsym-dev/rsym"
+
+[workspace.dependencies]
+rustc-hash = "2.1.5"
