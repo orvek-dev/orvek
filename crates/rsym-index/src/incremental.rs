@@ -448,14 +448,27 @@ pub(crate) fn refresh_workspace_incremental_impl(
     })?;
 
     // Anti-thundering-herd double-check under `index.lock`: if another process already
-    // brought `world.ridx` up to date while we waited AND every required shard referenced
-    // by `world.ridx` is present and structurally valid, return immediately!
+    // brought `world.ridx` up to date while we waited, every required shard referenced by
+    // `world.ridx` is present and structurally valid, AND companion plan/world identity is
+    // already consistent (`Compatible`), return immediately! Requiring `Compatible` ensures
+    // that upgrading/invalidating `plan.bin` after an earlier incremental save (where
+    // `plan.json` still references an older `world_sig`) never traps `check_world_identity`
+    // in `PendingOrMissing`.
     if is_world_fresh_for_config(
         &opts.world_path,
         &opts.manifest_path,
         opts.include_std,
         opts.allow_proc_macros,
         &opts.cargo_cfg,
+    ) && matches!(
+        crate::check_world_identity(
+            &opts.world_path,
+            &opts.manifest_path,
+            opts.include_std,
+            opts.allow_proc_macros,
+            &opts.cargo_cfg,
+        ),
+        crate::WorldIdentityCheck::Compatible { .. }
     ) && let Ok(world) = MmapWorld::open(&opts.world_path)
         && world.semantic_version() == SEMANTIC_VERSION
         && crate::compat::workspace_root_matches(&world, &opts.manifest_path, None).is_ok()

@@ -1536,7 +1536,7 @@ fn p0_5_semantic_version_bumped_and_rejects_v5_upgrade_artifacts() {
         assert!(FORMAT_VERSION == 1);
         assert!(SEMANTIC_VERSION == 1);
         assert!(PLAN_VERSION == 1);
-        assert!(PLAN_BIN_VERSION == 1);
+        assert!(PLAN_BIN_VERSION == 2);
         assert!(STAMP_VERSION == 1);
     }
 
@@ -2154,6 +2154,93 @@ fn plan_bin_adversarial_corruption_deletion_and_json_drift_fallback_cleanly() {
     assert!(plan_bin.is_file());
     let w_final = MmapWorld::open(&world_path).unwrap();
     assert_eq!(w_final.lookup_exact_symbol("dup_name").len(), 2);
+}
+
+#[test]
+fn plan_bin_rejects_same_len_same_mtime_plan_json_version_drift() {
+    let tmp = TempDirGuard::new("plan_bin_same_len_mtime_drift");
+    let ws = tmp.path().join("ws");
+    write_test_file(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"pbin_ver_guard\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_test_file(&ws.join("src/lib.rs"), "pub fn stable() -> u32 { 7 }\n");
+
+    let world_path = default_world_path(&ws);
+    let plan_json = world_path.parent().unwrap().join("plan.json");
+    let plan_bin = world_path.parent().unwrap().join("plan.bin");
+    let opts = IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: tmp.path().join("shards"),
+        include_std: false,
+        threads: 2,
+        ..Default::default()
+    };
+
+    index_workspace(&opts).unwrap();
+    assert!(plan_json.is_file() && plan_bin.is_file());
+    let orig_bytes = fs::read(&plan_json).unwrap();
+    let orig_str = std::str::from_utf8(&orig_bytes).unwrap();
+    let orig_mtime = fs::metadata(&plan_json).unwrap().modified().unwrap();
+    let orig_sig = crate::stat_file_sig(&plan_json).unwrap();
+
+    // Mutate `semantic_version`, `format_version`, and `plan_version` in `plan.json` while
+    // preserving BOTH exact byte length AND exact filesystem mtime: `plan.bin` MUST detect the
+    // content drift and refuse to serve stale cached state!
+    for (needle, replacement) in [
+        (
+            format!("\"semantic_version\":{SEMANTIC_VERSION}"),
+            format!("\"semantic_version\":{}", SEMANTIC_VERSION + 1),
+        ),
+        (
+            format!("\"format_version\":{FORMAT_VERSION}"),
+            format!("\"format_version\":{}", FORMAT_VERSION + 1),
+        ),
+        (
+            format!("\"plan_version\":{PLAN_VERSION}"),
+            format!("\"plan_version\":{}", PLAN_VERSION + 1),
+        ),
+    ] {
+        assert_eq!(needle.len(), replacement.len());
+        assert!(
+            orig_str.contains(&needle),
+            "missing `{needle}` in plan.json"
+        );
+        let mutated = orig_str.replacen(&needle, &replacement, 1);
+        assert_eq!(mutated.len(), orig_bytes.len());
+        fs::write(&plan_json, mutated.as_bytes()).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&plan_json)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        assert_eq!(
+            crate::stat_file_sig(&plan_json),
+            Some(orig_sig),
+            "test invariant: file length and mtime must stay identical"
+        );
+        assert!(
+            IndexPlan::load(&world_path).is_none(),
+            "plan.bin must reject same-len/same-mtime `{needle}` -> `{replacement}` drift"
+        );
+        assert!(
+            IndexPlan::load_identity(&world_path).is_none(),
+            "plan.bin identity must reject same-len/same-mtime `{needle}` -> `{replacement}` drift"
+        );
+    }
+
+    // Restoring exact original `plan.json` bytes + mtime resumes fast `plan.bin` loading cleanly.
+    fs::write(&plan_json, &orig_bytes).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&plan_json)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+    assert!(IndexPlan::load(&world_path).is_some());
+    assert!(IndexPlan::load_identity(&world_path).is_some());
 }
 
 #[test]
@@ -3465,4 +3552,78 @@ fn concurrent_background_writer_during_index_and_incremental_refresh_never_stamp
             "converged world.ridx must contain `{final_sym}`"
         );
     }
+}
+
+#[test]
+fn plan_bin_upgrade_after_incremental_save_recovers_without_new_source_edit() {
+    let tmp = TempDirGuard::new("plan_bin_upgrade_recovery");
+    let ws = tmp.path().join("ws");
+    write_test_file(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"upgrade_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let lib_rs = ws.join("src/lib.rs");
+    write_test_file(&lib_rs, "pub fn initial_sym() -> u32 { 1 }\n");
+
+    let world_path = default_world_path(&ws);
+    let opts = IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: tmp.path().join("shards"),
+        include_std: false,
+        threads: 2,
+        ..Default::default()
+    };
+    index_workspace(&opts).unwrap();
+
+    // Perform an incremental edit so `world.ridx` + `plan.bin` advance ahead of `plan.json`.
+    write_test_file(
+        &lib_rs,
+        "pub fn initial_sym() -> u32 { 1 }\npub fn incremental_sym() -> u32 { 2 }\n",
+    );
+    let inc = refresh_workspace_incremental(&opts).unwrap();
+    assert!(inc.incremental, "second refresh must take incremental path");
+
+    // Simulate upgrading from an older PLAN_BIN_VERSION (e.g. v1 -> v2) by rewriting
+    // plan.bin's version field so plan.bin is rejected while plan.json still references the
+    // earlier pre-incremental world_sig.
+    let bin_path = crate::plan_bin::plan_bin_path_for(&world_path);
+    let mut bin_bytes = fs::read(&bin_path).unwrap();
+    assert!(bin_bytes.len() >= 8);
+    bin_bytes[4..8].copy_from_slice(&(PLAN_BIN_VERSION - 1).to_le_bytes());
+    fs::write(&bin_path, &bin_bytes).unwrap();
+
+    // Identity check reports PendingOrMissing (NOT Compatible) because plan.bin was rejected
+    // and plan.json still carries the older world_sig.
+    assert!(
+        matches!(
+            check_world_identity(
+                &world_path,
+                &opts.manifest_path,
+                false,
+                false,
+                &opts.cargo_cfg,
+            ),
+            WorldIdentityCheck::PendingOrMissing
+        ),
+        "downgraded plan.bin with older plan.json must not claim Compatible"
+    );
+
+    // Without ANY further source edit, running incremental refresh must NOT get trapped by
+    // the under-lock stamp freshness shortcut; it must re-sync plan.json + plan.bin so
+    // check_world_identity immediately converges back to Compatible!
+    let _ = refresh_workspace_incremental(&opts).unwrap();
+    assert!(
+        matches!(
+            check_world_identity(
+                &world_path,
+                &opts.manifest_path,
+                false,
+                false,
+                &opts.cargo_cfg,
+            ),
+            WorldIdentityCheck::Compatible { .. }
+        ),
+        "refresh after plan.bin version upgrade must recover to Compatible without another edit"
+    );
 }

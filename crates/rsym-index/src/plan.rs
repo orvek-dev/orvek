@@ -493,14 +493,16 @@ pub(crate) struct PlanCrateFeaturesOnly {
 
 impl IndexPlan {
     /// Load ONLY the small identity/cfg header, preferring the compact binary sidecar `.rsym/plan.bin`
-    /// when strictly matched to companion `.rsym/plan.json`, falling back to `plan.json`.
+    /// when strictly matched (length, mtime, AND BLAKE3 content hash) to companion `.rsym/plan.json`,
+    /// falling back to `plan.json` without a second disk read.
     pub(crate) fn load_identity(world_path: &Path) -> Option<PlanIdentityHeader> {
         let json_path = plan_path_for(world_path);
         let base_sig = stat_file_sig(&json_path)?;
-        if let Some(hdr) = crate::plan_bin::load_identity(world_path, base_sig) {
+        let bytes = fs::read(&json_path).ok()?;
+        let base_hash = crate::plan_bin::plan_json_content_hash(&bytes);
+        if let Some(hdr) = crate::plan_bin::load_identity(world_path, base_sig, base_hash) {
             return Some(hdr);
         }
-        let bytes = fs::read(&json_path).ok()?;
         let hdr: PlanIdentityHeader = serde_json::from_slice(&bytes).ok()?;
         if hdr.plan_version != PLAN_VERSION
             || hdr.format_version != FORMAT_VERSION
@@ -679,10 +681,11 @@ impl IndexPlan {
     pub(crate) fn load(world_path: &Path) -> Option<Self> {
         let json_path = plan_path_for(world_path);
         let base_sig = stat_file_sig(&json_path)?;
-        if let Some(plan) = crate::plan_bin::load_plan(world_path, base_sig) {
+        let bytes = fs::read(&json_path).ok()?;
+        let base_hash = crate::plan_bin::plan_json_content_hash(&bytes);
+        if let Some(plan) = crate::plan_bin::load_plan(world_path, base_sig, base_hash) {
             return Some(plan);
         }
-        let bytes = fs::read(&json_path).ok()?;
         let plan: Self = serde_json::from_slice(&bytes).ok()?;
         if plan.plan_version != PLAN_VERSION
             || plan.format_version != FORMAT_VERSION
@@ -699,11 +702,12 @@ impl IndexPlan {
         let tmp = dest.with_extension(format!("json.{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec(self)
             .map_err(|e| io::Error::other(format!("serialize plan.json: {e}")))?;
+        let base_hash = crate::plan_bin::plan_json_content_hash(&bytes);
         fs::write(&tmp, bytes)?;
         atomic_replace_file(&tmp, &dest)?;
         if let Some(base_sig) = stat_file_sig(&dest) {
             if !matches!(
-                crate::plan_bin::save_plan(self, world_path, base_sig),
+                crate::plan_bin::save_plan(self, world_path, base_sig, base_hash),
                 Ok(true)
             ) {
                 let _ = fs::remove_file(crate::plan_bin::plan_bin_path_for(world_path));
@@ -715,12 +719,17 @@ impl IndexPlan {
     }
 
     /// Fast `.rs`-only incremental persistence: updates compact binary `.rsym/plan.bin` (~0.15 ms)
-    /// bound to the existing `.rsym/plan.json` without re-serializing 169 KiB of JSON.
+    /// bound to the existing `.rsym/plan.json` (by sig + BLAKE3 content hash) without re-serializing
+    /// 169 KiB of JSON.
     pub(crate) fn save_incremental(&self, world_path: &Path) -> io::Result<()> {
-        if let Some(base_sig) = stat_file_sig(&plan_path_for(world_path))
-            && crate::plan_bin::save_plan(self, world_path, base_sig)?
+        let json_path = plan_path_for(world_path);
+        if let Some(base_sig) = stat_file_sig(&json_path)
+            && let Ok(json_bytes) = fs::read(&json_path)
         {
-            return Ok(());
+            let base_hash = crate::plan_bin::plan_json_content_hash(&json_bytes);
+            if crate::plan_bin::save_plan(self, world_path, base_sig, base_hash)? {
+                return Ok(());
+            }
         }
         self.save(world_path)
     }

@@ -17,7 +17,7 @@ use crate::plan::{
 };
 
 const PLAN_BIN_MAGIC: &[u8; 4] = b"RSYB";
-pub const PLAN_BIN_VERSION: u32 = 1;
+pub const PLAN_BIN_VERSION: u32 = 2;
 
 pub(crate) fn plan_bin_path_for(world_path: &Path) -> PathBuf {
     world_path
@@ -269,11 +269,22 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(crate) fn encode_plan(plan: &IndexPlan, base_plan_json_sig: FileSig) -> Option<Vec<u8>> {
+pub(crate) fn plan_json_content_hash(json_bytes: &[u8]) -> u64 {
+    let digest = blake3::hash(json_bytes);
+    let b = digest.as_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+pub(crate) fn encode_plan(
+    plan: &IndexPlan,
+    base_plan_json_sig: FileSig,
+    base_plan_json_hash: u64,
+) -> Option<Vec<u8>> {
     let mut w = Writer::with_capacity(48 * 1024);
     w.buf.extend_from_slice(PLAN_BIN_MAGIC);
     w.u32(PLAN_BIN_VERSION);
     w.file_sig(base_plan_json_sig);
+    w.u64(base_plan_json_hash);
 
     // Identity header prefix (read directly by `load_identity` without parsing full plan body).
     w.u32(plan.plan_version);
@@ -419,8 +430,12 @@ pub(crate) fn encode_plan(plan: &IndexPlan, base_plan_json_sig: FileSig) -> Opti
     Some(w.buf)
 }
 
-fn verify_and_open<'a>(bytes: &'a [u8], expected_json_sig: FileSig) -> Option<Reader<'a>> {
-    if bytes.len() < 4 + 4 + 20 + 8 {
+fn verify_and_open<'a>(
+    bytes: &'a [u8],
+    expected_json_sig: FileSig,
+    expected_json_hash: u64,
+) -> Option<Reader<'a>> {
+    if bytes.len() < 4 + 4 + 20 + 8 + 8 {
         return None;
     }
     let payload_len = bytes.len() - 8;
@@ -436,6 +451,9 @@ fn verify_and_open<'a>(bytes: &'a [u8], expected_json_sig: FileSig) -> Option<Re
         return None;
     }
     if r.file_sig()? != expected_json_sig {
+        return None;
+    }
+    if r.u64()? != expected_json_hash {
         return None;
     }
     Some(r)
@@ -489,15 +507,20 @@ fn read_identity_prefix(r: &mut Reader<'_>) -> Option<PlanIdentityHeader> {
 pub(crate) fn load_identity(
     world_path: &Path,
     expected_json_sig: FileSig,
+    expected_json_hash: u64,
 ) -> Option<PlanIdentityHeader> {
     let bytes = fs::read(plan_bin_path_for(world_path)).ok()?;
-    let mut r = verify_and_open(&bytes, expected_json_sig)?;
+    let mut r = verify_and_open(&bytes, expected_json_sig, expected_json_hash)?;
     read_identity_prefix(&mut r)
 }
 
-pub(crate) fn load_plan(world_path: &Path, expected_json_sig: FileSig) -> Option<IndexPlan> {
+pub(crate) fn load_plan(
+    world_path: &Path,
+    expected_json_sig: FileSig,
+    expected_json_hash: u64,
+) -> Option<IndexPlan> {
     let bytes = fs::read(plan_bin_path_for(world_path)).ok()?;
-    let mut r = verify_and_open(&bytes, expected_json_sig)?;
+    let mut r = verify_and_open(&bytes, expected_json_sig, expected_json_hash)?;
     let hdr = read_identity_prefix(&mut r)?;
 
     let target_directory = r.path()?;
@@ -696,8 +719,9 @@ pub(crate) fn save_plan(
     plan: &IndexPlan,
     world_path: &Path,
     base_plan_json_sig: FileSig,
+    base_plan_json_hash: u64,
 ) -> io::Result<bool> {
-    let Some(bytes) = encode_plan(plan, base_plan_json_sig) else {
+    let Some(bytes) = encode_plan(plan, base_plan_json_sig, base_plan_json_hash) else {
         return Ok(false);
     };
     let dest = plan_bin_path_for(world_path);

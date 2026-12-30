@@ -23,7 +23,7 @@ fn version_isolated_dir_helpers_and_markers() {
     assert_eq!(FORMAT_VERSION, 1);
     assert_eq!(SEMANTIC_VERSION, 1);
     assert_eq!(PLAN_VERSION, 1);
-    assert_eq!(PLAN_BIN_VERSION, 1);
+    assert_eq!(PLAN_BIN_VERSION, 2);
     assert_eq!(STAMP_VERSION, 1);
     assert_eq!(STAMP_MAGIC, "RSYM_STAMP_V1");
     assert_eq!(rsym_mbe::PM_CACHE_VERSION, 1);
