@@ -1670,3 +1670,209 @@ impl<'a> InferCtxtLike for InferCtxt<'a> {
         inner.opaques.duplicate_entries.clear();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Single-function ephemeral `TyVid` constraint table (`LocalTyVarTable<T>`)
+// ---------------------------------------------------------------------------
+
+/// Origin of a single-function local inference variable (`TyVid`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LocalTyVarOrigin {
+    /// Uninitialized `let x;` awaiting later assignment.
+    UninitLocal,
+    /// Unbound generic type parameter from a constructor/callee (`Vec::new()`, `channel()`, etc.).
+    GenericParam,
+    /// Unconstrained `None` literal (`Option<?v>`).
+    OptionNone,
+    /// Empty `vec![]` macro literal (`Vec<?v>`).
+    EmptyVecMacro,
+    /// Untyped closure parameter (`|x| ...`).
+    ClosureParam,
+    /// Deferred expression awaiting upstream constraint resolution.
+    DeferredExpr,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LocalVarSlot {
+    Unknown,
+    Known(u32),
+}
+
+impl UnifyValue for LocalVarSlot {
+    type Error = ut::NoError;
+
+    fn unify_values(v1: &Self, v2: &Self) -> Result<Self, ut::NoError> {
+        match (*v1, *v2) {
+            (LocalVarSlot::Known(a), LocalVarSlot::Unknown)
+            | (LocalVarSlot::Unknown, LocalVarSlot::Known(a)) => Ok(LocalVarSlot::Known(a)),
+            (LocalVarSlot::Known(a), LocalVarSlot::Known(_)) => Ok(LocalVarSlot::Known(a)),
+            (LocalVarSlot::Unknown, LocalVarSlot::Unknown) => Ok(LocalVarSlot::Unknown),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct LocalTyVidKey(TyVid);
+
+impl UnifyKey for LocalTyVidKey {
+    type Value = LocalVarSlot;
+
+    #[inline]
+    fn index(&self) -> u32 {
+        self.0.as_u32()
+    }
+
+    #[inline]
+    fn from_index(i: u32) -> Self {
+        Self(TyVid::from_u32(i))
+    }
+
+    fn tag() -> &'static str {
+        "LocalTyVidKey"
+    }
+}
+
+/// Ephemeral single-function union-find constraint table keyed by `TyVid`, storing arbitrary
+/// resolved type representations `T` plus bounded dependent expression node IDs for worklist
+/// re-evaluation when variables unify. Drops to 0 bytes as soon as function inference finishes.
+pub struct LocalTyVarTable<T> {
+    table: ut::InPlaceUnificationTable<LocalTyVidKey>,
+    values: Vec<T>,
+    origins: Vec<LocalTyVarOrigin>,
+    dependents: FxHashMap<u32, Vec<u32>>,
+}
+
+impl<T> Default for LocalTyVarTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> LocalTyVarTable<T> {
+    const MAX_DEPENDENTS_PER_VAR: usize = 24;
+
+    pub fn new() -> Self {
+        Self {
+            table: ut::InPlaceUnificationTable::new(),
+            values: Vec::new(),
+            origins: Vec::new(),
+            dependents: FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.origins.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.origins.is_empty()
+    }
+
+    /// Allocate a fresh identified unknown type variable (`TyVid`).
+    pub fn new_var(&mut self, origin: LocalTyVarOrigin) -> TyVid {
+        let key = self.table.new_key(LocalVarSlot::Unknown);
+        self.origins.push(origin);
+        key.0
+    }
+
+    #[inline]
+    pub fn origin(&self, vid: TyVid) -> Option<LocalTyVarOrigin> {
+        self.origins.get(vid.as_usize()).copied()
+    }
+
+    /// Return the canonical union-find root for `vid`.
+    #[inline]
+    pub fn root(&mut self, vid: TyVid) -> TyVid {
+        if vid.as_usize() >= self.origins.len() {
+            return vid;
+        }
+        self.table.find(LocalTyVidKey(vid)).0
+    }
+
+    /// Look up the resolved value bound to `vid`'s equivalence class, if known.
+    pub fn probe(&mut self, vid: TyVid) -> Option<&T> {
+        if vid.as_usize() >= self.origins.len() {
+            return None;
+        }
+        match self.table.probe_value(LocalTyVidKey(vid)) {
+            LocalVarSlot::Known(idx) => self.values.get(idx as usize),
+            LocalVarSlot::Unknown => None,
+        }
+    }
+
+    /// Record that `expr_nid` depends on `vid` being constrained so it can be retried once resolved.
+    pub fn register_dependent(&mut self, vid: TyVid, expr_nid: u32) {
+        if vid.as_usize() >= self.origins.len() {
+            return;
+        }
+        let root = self.table.find(LocalTyVidKey(vid)).0.as_u32();
+        let list = self.dependents.entry(root).or_default();
+        if list.len() < Self::MAX_DEPENDENTS_PER_VAR && !list.contains(&expr_nid) {
+            list.push(expr_nid);
+        }
+    }
+
+    /// Unify two type variables `a` and `b`. If one class was already known and the other
+    /// unknown, returns the newly unblocked dependent expression node IDs from the unknown side.
+    pub fn unify_vars(&mut self, a: TyVid, b: TyVid) -> Vec<u32> {
+        if a.as_usize() >= self.origins.len() || b.as_usize() >= self.origins.len() {
+            return Vec::new();
+        }
+        let ra = self.table.find(LocalTyVidKey(a)).0;
+        let rb = self.table.find(LocalTyVidKey(b)).0;
+        if ra == rb {
+            return Vec::new();
+        }
+        let va = self.table.probe_value(LocalTyVidKey(ra));
+        let vb = self.table.probe_value(LocalTyVidKey(rb));
+        let deps_a = self.dependents.remove(&ra.as_u32()).unwrap_or_default();
+        let deps_b = self.dependents.remove(&rb.as_u32()).unwrap_or_default();
+        let _ = self
+            .table
+            .unify_var_var(LocalTyVidKey(ra), LocalTyVidKey(rb));
+        let new_root = self.table.find(LocalTyVidKey(ra)).0.as_u32();
+        match (va, vb) {
+            (LocalVarSlot::Known(_), LocalVarSlot::Unknown) => deps_b,
+            (LocalVarSlot::Unknown, LocalVarSlot::Known(_)) => deps_a,
+            (LocalVarSlot::Unknown, LocalVarSlot::Unknown) => {
+                let mut merged = deps_a;
+                for n in deps_b {
+                    if merged.len() >= Self::MAX_DEPENDENTS_PER_VAR {
+                        break;
+                    }
+                    if !merged.contains(&n) {
+                        merged.push(n);
+                    }
+                }
+                if !merged.is_empty() {
+                    self.dependents.insert(new_root, merged);
+                }
+                Vec::new()
+            }
+            (LocalVarSlot::Known(_), LocalVarSlot::Known(_)) => Vec::new(),
+        }
+    }
+
+    /// Bind `vid`'s equivalence class to `value` if currently unknown, returning all dependent
+    /// expression node IDs newly unblocked for the local retry worklist queue.
+    pub fn assign(&mut self, vid: TyVid, value: T) -> Option<Vec<u32>> {
+        if vid.as_usize() >= self.origins.len() {
+            return None;
+        }
+        let root = self.table.find(LocalTyVidKey(vid)).0;
+        if matches!(
+            self.table.probe_value(LocalTyVidKey(root)),
+            LocalVarSlot::Known(_)
+        ) {
+            return None;
+        }
+        let idx = self.values.len() as u32;
+        self.values.push(value);
+        let _ = self
+            .table
+            .unify_var_value(LocalTyVidKey(root), LocalVarSlot::Known(idx));
+        Some(self.dependents.remove(&root.as_u32()).unwrap_or_default())
+    }
+}

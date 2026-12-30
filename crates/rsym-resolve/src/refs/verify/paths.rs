@@ -1190,6 +1190,23 @@ impl NavEngine {
             return true;
         }
         if is_alias {
+            if in_fn_body
+                && !is_global
+                && self.enclosing_blocks_alias_resolves_to_target(
+                    (eff_tree, src, tok.parent),
+                    VerifyScope {
+                        crate_id,
+                        from_mod,
+                        inline_path: &inline_path,
+                        enclosing_item,
+                        overlay,
+                    },
+                    &seg_refs,
+                    target_id,
+                )
+            {
+                return true;
+            }
             return false;
         }
         // Bare `IDENT_PAT` (`match x { A => ... }`) that did not resolve in module scope is only
@@ -2399,6 +2416,78 @@ impl NavEngine {
     /// Verify via AST `USE` statements strictly in lexically enclosing blocks of `start_node`
     /// whether a bare unit variant pattern (`A`) is imported from `target_id`'s enum (`Enum::*`,
     /// `Enum::A`, or `Self::*` inside `impl Enum`). Never matches comments or sibling blocks!
+    /// Resolve a function-local `use <path> as <Alias>;` import in an enclosing block
+    /// (`STMT_LIST` / `BLOCK_EXPR`) when verifying `is_alias` references inside a function body
+    /// (e.g. `use TryCurrentErrorKind as E; match self.kind { E::NoContext => ... }`).
+    fn enclosing_blocks_alias_resolves_to_target(
+        &self,
+        ast: (&SyntaxTree, &str, u32),
+        scope: VerifyScope<'_>,
+        seg_refs: &[&str],
+        target_id: GlobalDefId,
+    ) -> bool {
+        let (tree, src, start_node) = ast;
+        let Some(&alias_head) = seg_refs.first() else {
+            return false;
+        };
+        let VerifyScope {
+            crate_id,
+            from_mod,
+            inline_path,
+            enclosing_item,
+            overlay,
+        } = scope;
+        for &anc in &tree.ancestors(start_node) {
+            let ak = tree.nodes[anc as usize].kind;
+            if ak == SyntaxKind::FN {
+                break;
+            }
+            if !matches!(ak, SyntaxKind::STMT_LIST | SyntaxKind::BLOCK_EXPR) {
+                continue;
+            }
+            for ch in tree.child_nodes(anc) {
+                if tree.nodes[ch as usize].kind != SyntaxKind::USE {
+                    continue;
+                }
+                let use_txt = tree.node_text(src, ch);
+                if !use_txt.contains(" as ") {
+                    continue;
+                }
+                for imp in crate::overlay::parse_use_statement_text(use_txt, false) {
+                    if imp.is_glob
+                        || imp.path.is_empty()
+                        || imp.alias.is_empty()
+                        || imp.alias == "_"
+                    {
+                        continue;
+                    }
+                    if strip_raw_ident(&imp.alias) != strip_raw_ident(alias_head) {
+                        continue;
+                    }
+                    let mut rewritten: Vec<&str> = imp.path.iter().map(String::as_str).collect();
+                    rewritten.extend_from_slice(&seg_refs[1..]);
+                    let resolved = self.resolver.resolve_path_with_overlay(
+                        crate_id,
+                        from_mod,
+                        inline_path,
+                        enclosing_item,
+                        &rewritten,
+                        imp.is_global,
+                        0,
+                        overlay,
+                    );
+                    if resolved
+                        .iter()
+                        .any(|&d| self.def_matches_target(d, target_id, overlay))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn enclosing_blocks_import_enum_variant(
         &self,
         ast: (&SyntaxTree, &str, u32),

@@ -716,19 +716,15 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             }
         }
         if !derived_fps.is_empty() {
-            let mut visited_traits: FxHashSet<GlobalDefId> = FxHashSet::default();
-            let mut queue: std::collections::VecDeque<GlobalDefId> =
-                std::collections::VecDeque::new();
+            let mut seeds: Vec<GlobalDefId> = Vec::new();
             for (tname, tgid) in &candidate_traits {
-                if derived_fps.contains(&rsym_store::hash64_str(tname))
-                    && visited_traits.insert(*tgid)
-                {
-                    queue.push_back(*tgid);
+                if derived_fps.contains(&rsym_store::hash64_str(tname)) && !seeds.contains(tgid) {
+                    seeds.push(*tgid);
                 }
             }
             // Also check derive-trait names directly reachable in `world` for traits derived
             // without an explicit `use` (e.g. `#[derive(clap::Parser)]` or `#[derive(Default)]`).
-            if queue.is_empty() {
+            if seeds.is_empty() {
                 for &known_derive in &["Parser", "Subcommand", "Args", "ValueEnum", "Default"] {
                     if derived_fps.contains(&rsym_store::hash64_str(known_derive)) {
                         let world_ref = self.session.resolver.world();
@@ -741,15 +737,15 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                                     crate_id: cid,
                                     local_def: ldef,
                                 };
-                                if visited_traits.insert(gid) {
-                                    queue.push_back(gid);
+                                if !seeds.contains(&gid) {
+                                    seeds.push(gid);
                                 }
                             }
                         }
                     }
                 }
             }
-            while let Some(td) = queue.pop_front() {
+            for td in self.session.collect_super_traits_bfs(&seeds, true, 16) {
                 for fdef in self.session.resolver.find_trait_assoc_item(
                     td,
                     method_name,
@@ -765,13 +761,6 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 }
                 if !out.is_empty() {
                     return out;
-                }
-                if visited_traits.len() < 16 {
-                    for sup in self.session.super_traits_cached(td) {
-                        if visited_traits.insert(sup) {
-                            queue.push_back(sup);
-                        }
-                    }
                 }
             }
         }
@@ -999,16 +988,15 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                         subst.insert("T".to_owned(), item.clone());
                         subst.insert("Item".to_owned(), item);
                     }
-                    return Some(crate::tier2::MethodProbeHit {
-                        method_def: GlobalDefId {
+                    return Some(crate::tier2::MethodProbeHit::verified(
+                        GlobalDefId {
                             crate_id: cid,
                             local_def: ldef,
                         },
-                        trait_def: None,
-                        receiver_step_ty: rty.clone(),
+                        None,
+                        rty.clone(),
                         subst,
-                        ambiguous_defs: Vec::new(),
-                    });
+                    ));
                 }
             }
         }
@@ -1059,13 +1047,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 candidate_traits.push((tn, tgid));
             }
         }
-        let mut visited: FxHashSet<GlobalDefId> = FxHashSet::default();
-        let mut queue: std::collections::VecDeque<GlobalDefId> = std::collections::VecDeque::new();
+        let mut seeds: Vec<GlobalDefId> = Vec::new();
         for dname in derives {
             let mut matched = false;
             for (tname, tgid) in &candidate_traits {
-                if tname == dname && visited.insert(*tgid) {
-                    queue.push_back(*tgid);
+                if tname == dname && !seeds.contains(tgid) {
+                    seeds.push(*tgid);
                     matched = true;
                 }
             }
@@ -1079,14 +1066,14 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                             crate_id: cid,
                             local_def: ldef,
                         };
-                        if visited.insert(gid) {
-                            queue.push_back(gid);
+                        if !seeds.contains(&gid) {
+                            seeds.push(gid);
                         }
                     }
                 }
             }
         }
-        while let Some(td) = queue.pop_front() {
+        for td in self.session.collect_super_traits_bfs(&seeds, true, 16) {
             for fdef in self.session.resolver.find_trait_assoc_item(
                 td,
                 method_name,
@@ -1101,20 +1088,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 {
                     let mut subst = FxHashMap::default();
                     subst.insert("Self".to_owned(), rty.clone());
-                    return Some(crate::tier2::MethodProbeHit {
-                        method_def: fdef,
-                        trait_def: Some(td),
-                        receiver_step_ty: rty.clone(),
+                    return Some(crate::tier2::MethodProbeHit::verified(
+                        fdef,
+                        Some(td),
+                        rty.clone(),
                         subst,
-                        ambiguous_defs: Vec::new(),
-                    });
-                }
-            }
-            if visited.len() < 16 {
-                for sup in self.session.super_traits_cached(td) {
-                    if visited.insert(sup) {
-                        queue.push_back(sup);
-                    }
+                    ));
                 }
             }
         }

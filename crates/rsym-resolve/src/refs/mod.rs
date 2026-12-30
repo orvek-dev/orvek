@@ -95,6 +95,23 @@ impl Stage2Sink {
             Self::IncomingCalls { .. } => false,
         }
     }
+
+    /// Output-formatting boundary: record a verified reference hit and return `true` if `limit`
+    /// was reached (signaling truncation to Stage 2).
+    fn push_ref_hit(&mut self, hit: RefHit, dedup_existing: bool) -> bool {
+        if let Self::Refs { hits, limit, .. } = self {
+            if dedup_existing
+                && hits
+                    .iter()
+                    .any(|h| h.file == hit.file && h.byte_start == hit.byte_start)
+            {
+                return false;
+            }
+            hits.push(hit);
+            return *limit > 0 && hits.len() >= *limit;
+        }
+        false
+    }
 }
 
 /// Resumable, zero-resident-arena Stage 2 cursor for cooperative chunked preemption.

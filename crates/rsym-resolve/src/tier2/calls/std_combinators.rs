@@ -257,6 +257,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
     ) -> bool {
         if is_opt_res_combinator(method) {
             let unref_owned = unref_ty(recv_ty);
+            // Never let `Option::as_mut`/`as_ref` hijack `Pin::as_mut`/`as_ref` on `Pin<&mut Option<T>>`!
+            if unref_owned.head_name() == Some("Pin")
+                && matches!(method, "as_ref" | "as_mut" | "as_deref" | "as_deref_mut")
+            {
+                return false;
+            }
             let peeled = unref_owned.peel_smart_ptr();
             if matches!(peeled.head_name(), Some("Option" | "Result")) && !peeled.args.is_empty() {
                 return self.is_canonical_std_adt(peeled);
@@ -368,13 +374,30 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         }
 
         let mut unref_owned = unref_ty(recv_ty);
-        if is_opt_res_comb && !matches!(unref_owned.head_name(), Some("Option" | "Result")) {
-            unref_owned = self.session.expand_type_alias_in_scope(
-                self.crate_id,
-                self.from_mod,
-                &self.inline_path,
-                unref_owned,
-            );
+        if is_opt_res_comb
+            && !(unref_owned.head_name() == Some("Option")
+                || (unref_owned.head_name() == Some("Result") && unref_owned.args.len() >= 2))
+        {
+            unref_owned = self.expand_type_alias_with_origin(unref_owned);
+        }
+
+        // --- Pin<P> methods MUST run BEFORE `peel_smart_ptr()` (so `Pin<&mut Option<T>>::as_mut()`
+        // stays `Pin<&mut Option<T>>` rather than being hijacked into `Option<&mut T>`!) ---
+        if unref_owned.head_name() == Some("Pin")
+            && !unref_owned.args.is_empty()
+            && matches!(method, "as_ref" | "as_mut")
+            && arg_nodes.is_empty()
+            && self.is_canonical_std_adt(&unref_owned)
+        {
+            let mut inner = unref_ty(&unref_owned.args[0]);
+            inner.push_outer_wrapper(if method == "as_mut" {
+                crate::sig::OuterWrapper::MutableRef
+            } else {
+                crate::sig::OuterWrapper::SharedRef
+            });
+            let mut pin = TypeExpr::simple("Pin");
+            pin.args = vec![inner];
+            return Some(pin);
         }
 
         // --- Cow<'a, B> methods MUST run BEFORE `peel_smart_ptr()` (which peels `Cow<B>` -> `B`!) ---
@@ -1313,24 +1336,10 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             "map" => {
                 if let Some(&a) = arg_nodes.first() {
                     let out = self.infer_callable_arg_expr(a, &[item_ty], expected_iter_item);
-                    let eff_out = match (out, expected_iter_item) {
-                        (Some(t), Some(exp)) if contains_wildcard(&t) => {
-                            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
-                            if merged.head_name() == Some("_") {
-                                exp.clone()
-                            } else {
-                                merged
-                            }
-                        }
-                        (Some(t), _) if t.head_name() != Some("_") => t,
-                        (_, Some(exp))
-                            if !contains_wildcard(exp) && exp.head_name() != Some("_") =>
-                        {
-                            exp.clone()
-                        }
-                        _ => TypeExpr::simple("_"),
-                    };
-                    return Some(wrap_impl_iterator(eff_out));
+                    return Some(wrap_impl_iterator(merge_iter_item_expected(
+                        out,
+                        expected_iter_item,
+                    )));
                 }
             }
             "filter" => {
@@ -1350,24 +1359,10 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     });
                     let out = self.infer_callable_arg_expr(a, &[item_ty], opt_exp.as_ref());
                     let peeled = out.as_ref().map(|t| t.peel_try().clone());
-                    let mapped = match (peeled, expected_iter_item) {
-                        (Some(t), Some(exp)) if contains_wildcard(&t) => {
-                            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
-                            if merged.head_name() == Some("_") {
-                                exp.clone()
-                            } else {
-                                merged
-                            }
-                        }
-                        (Some(t), _) if t.head_name() != Some("_") => t,
-                        (_, Some(exp))
-                            if !contains_wildcard(exp) && exp.head_name() != Some("_") =>
-                        {
-                            exp.clone()
-                        }
-                        _ => TypeExpr::simple("_"),
-                    };
-                    return Some(wrap_impl_iterator(mapped));
+                    return Some(wrap_impl_iterator(merge_iter_item_expected(
+                        peeled,
+                        expected_iter_item,
+                    )));
                 }
             }
             "flat_map" => {
@@ -1377,24 +1372,10 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     let item = out
                         .as_ref()
                         .and_then(|t| self.resolve_into_iterator_item(t));
-                    let flattened = match (item, expected_iter_item) {
-                        (Some(t), Some(exp)) if contains_wildcard(&t) => {
-                            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
-                            if merged.head_name() == Some("_") {
-                                exp.clone()
-                            } else {
-                                merged
-                            }
-                        }
-                        (Some(t), _) if t.head_name() != Some("_") => t,
-                        (_, Some(exp))
-                            if !contains_wildcard(exp) && exp.head_name() != Some("_") =>
-                        {
-                            exp.clone()
-                        }
-                        _ => TypeExpr::simple("_"),
-                    };
-                    return Some(wrap_impl_iterator(flattened));
+                    return Some(wrap_impl_iterator(merge_iter_item_expected(
+                        item,
+                        expected_iter_item,
+                    )));
                 }
             }
             "find" | "rfind" => {
@@ -1516,24 +1497,10 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     });
                     let out = self.infer_callable_arg_expr(a, &[item_ty], opt_exp.as_ref());
                     let peeled = out.as_ref().map(|t| t.peel_try().clone());
-                    let mapped = match (peeled, expected_iter_item) {
-                        (Some(t), Some(exp)) if contains_wildcard(&t) => {
-                            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
-                            if merged.head_name() == Some("_") {
-                                exp.clone()
-                            } else {
-                                merged
-                            }
-                        }
-                        (Some(t), _) if t.head_name() != Some("_") => t,
-                        (_, Some(exp))
-                            if !contains_wildcard(exp) && exp.head_name() != Some("_") =>
-                        {
-                            exp.clone()
-                        }
-                        _ => TypeExpr::simple("_"),
-                    };
-                    return Some(wrap_impl_iterator(mapped));
+                    return Some(wrap_impl_iterator(merge_iter_item_expected(
+                        peeled,
+                        expected_iter_item,
+                    )));
                 }
             }
             "take_while" | "skip_while" => {
@@ -1951,5 +1918,26 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             );
         }
         None
+    }
+}
+
+/// Merge an inferred iterator adapter element type with a backward-propagated expected item type
+/// (filling any remaining wildcards without losing concrete inner types).
+fn merge_iter_item_expected(
+    out: Option<TypeExpr>,
+    expected_iter_item: Option<&TypeExpr>,
+) -> TypeExpr {
+    match (out, expected_iter_item) {
+        (Some(t), Some(exp)) if contains_wildcard(&t) => {
+            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
+            if merged.head_name() == Some("_") {
+                exp.clone()
+            } else {
+                merged
+            }
+        }
+        (Some(t), _) if t.head_name() != Some("_") => t,
+        (_, Some(exp)) if !contains_wildcard(exp) && exp.head_name() != Some("_") => exp.clone(),
+        _ => TypeExpr::simple("_"),
     }
 }

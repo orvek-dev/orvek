@@ -1748,10 +1748,139 @@ impl<'a> FnEvalCtx<'a> {
                 format!("`.{member_name}` on generic param `{txt}`"),
             );
         }
+        let (root_nid, root_desc) = self.trace_unknown_root_cause(rn, snap);
+        let root_k = self.tree.nodes[root_nid as usize].kind;
+        // If tracing backward along the receiver/binding chain terminates directly at an unexpanded
+        // or feature-disabled macro (`command!().arg(...).get_matches()`), attribute the failure
+        // honestly to `MacroUnexpanded` while preserving the exact root-cause location in `detail`.
+        let root_is_macro = matches!(root_k, SyntaxKind::MACRO_EXPR | SyntaxKind::MACRO_CALL)
+            || (root_k == SyntaxKind::METHOD_CALL_EXPR
+                && self
+                    .tree
+                    .first_non_attr_child(root_nid)
+                    .is_some_and(|mc_r| {
+                        matches!(
+                            self.tree.nodes[mc_r as usize].kind,
+                            SyntaxKind::MACRO_EXPR | SyntaxKind::MACRO_CALL
+                        ) && snap
+                            .expr_types
+                            .get(&mc_r)
+                            .is_none_or(|t| matches!(t.head_name(), Some("!" | "_")))
+                    }));
+        if root_is_macro {
+            return (
+                FailureReason::MacroUnexpanded,
+                format!("`.{member_name}` chained on macro result; root-cause: {root_desc}"),
+            );
+        }
         (
             FailureReason::ChainedReceiverUnknown,
-            format!("`.{member_name}` receiver ({rk:?}) has unknown type"),
+            format!("`.{member_name}` receiver ({rk:?}) has unknown type; root-cause: {root_desc}"),
         )
+    }
+
+    /// Walk backward along a receiver chain and local `let` initializers (up to 12 hops)
+    /// to identify the originating AST node where Tier 2 type inference first became unknown.
+    fn trace_unknown_root_cause(&self, start_nid: u32, snap: &FnStatsSnapshot) -> (u32, String) {
+        let mut cur = start_nid;
+        let mut visited_locals: FxHashSet<&str> = FxHashSet::default();
+        for _ in 0..12 {
+            let k = self.tree.nodes[cur as usize].kind;
+            match k {
+                SyntaxKind::METHOD_CALL_EXPR
+                | SyntaxKind::FIELD_EXPR
+                | SyntaxKind::TRY_EXPR
+                | SyntaxKind::AWAIT_EXPR
+                | SyntaxKind::INDEX_EXPR
+                | SyntaxKind::PAREN_EXPR
+                | SyntaxKind::REF_EXPR
+                | SyntaxKind::PREFIX_EXPR => {
+                    if let Some(child) = self.tree.first_non_attr_child(cur)
+                        && snap
+                            .expr_types
+                            .get(&child)
+                            .is_none_or(|t| t.head_name() == Some("_"))
+                    {
+                        cur = child;
+                        continue;
+                    }
+                    break;
+                }
+                SyntaxKind::PATH_EXPR => {
+                    if let Some(vname) = self.simple_path_ident(cur)
+                        && visited_locals.insert(vname)
+                        && let Some(init_nid) = self.find_local_let_init_in_tree(cur, vname)
+                    {
+                        cur = init_nid;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let rk = self.tree.nodes[cur as usize].kind;
+        let off = self.tree.nodes[cur as usize].byte_start;
+        let (line, _) = self.line_idx.line_col(off);
+        let snippet = truncate_snippet(self.tree.node_text(self.src, cur).trim());
+        (cur, format!("{rk:?} at L{line} `{snippet}`"))
+    }
+
+    fn find_local_let_init_in_tree(&self, from_nid: u32, var_name: &str) -> Option<u32> {
+        let target_off = self.tree.nodes[from_nid as usize].byte_start;
+        let mut anc = self.tree.nodes[from_nid as usize].parent;
+        for _ in 0..16 {
+            if anc == u32::MAX || (anc as usize) >= self.tree.nodes.len() {
+                break;
+            }
+            let ak = self.tree.nodes[anc as usize].kind;
+            if ak == SyntaxKind::STMT_LIST {
+                let mut best: Option<u32> = None;
+                for ch in self.tree.child_nodes(anc) {
+                    let cn = &self.tree.nodes[ch as usize];
+                    if cn.kind != SyntaxKind::LET_STMT || cn.byte_start >= target_off {
+                        continue;
+                    }
+                    let mut seen_eq = false;
+                    let mut pat_nid = None;
+                    let mut init_nid = None;
+                    for &c in &cn.children {
+                        match c {
+                            Child::Tok(tid)
+                                if self.tree.tokens[tid as usize].kind == SyntaxKind::EQ =>
+                            {
+                                seen_eq = true;
+                            }
+                            Child::Node(cid) => {
+                                if !seen_eq && pat_nid.is_none() {
+                                    pat_nid = Some(cid);
+                                } else if seen_eq && init_nid.is_none() {
+                                    init_nid = Some(cid);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let (Some(pn), Some(inid)) = (pat_nid, init_nid)
+                        && self
+                            .tree
+                            .node_text(self.src, pn)
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .any(|tok| tok == var_name)
+                    {
+                        best = Some(inid);
+                    }
+                }
+                if best.is_some() {
+                    return best;
+                }
+            }
+            if ak == SyntaxKind::FN {
+                break;
+            }
+            anc = self.tree.nodes[anc as usize].parent;
+        }
+        None
     }
 
     // ========================================================================

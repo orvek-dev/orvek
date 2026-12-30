@@ -1,12 +1,14 @@
 //! Single-function bidirectional local type inference (`FnInferCtx`):
 //! scopes, patterns, statements, blocks, paths, `.await`, indexing, fields, records, binops.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ra_ap_rustc_ast_ir::UintTy;
 use rsym_parser::SyntaxKind;
 use rsym_store::DefKind;
 use rsym_ty::world::{WorldArg, WorldTy};
+use rsym_ty::{LocalTyVarOrigin, LocalTyVarTable, TyVid};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::sig::{
@@ -22,7 +24,7 @@ use super::helpers::{
     wrap_impl_future,
 };
 use super::session::Tier2Session;
-use super::{FnParamEnv, MethodProbeHit};
+use super::{FnParamEnv, InferCertainty, InferOrigin, MethodProbeHit};
 
 mod exprs;
 mod macros_and_fmt;
@@ -53,8 +55,18 @@ pub(super) const VEC_MACRO_ELEM_PLACEHOLDER: &str = "__RsymVecElem";
 pub(super) const UNINIT_LOCAL_PLACEHOLDER: &str = "__RsymUninit";
 
 /// Ephemeral sentinel placeholder for `let mut x = None;` refined by a later `x = Some(val);`;
-/// stripped cleanly back to bare `Option` at end of `walk_fn` if never refined (zero wildcards).
+/// replaced back with `"_"` (`Option<_>`) at end of `walk_fn` if never refined (honest uncertainty).
 pub(super) const NONE_ELEM_PLACEHOLDER: &str = "__RsymNoneElem";
+
+/// Hard per-function budget for dependent-expression re-evaluation in the local retry worklist.
+pub(super) const MAX_LOCAL_RETRY_STEPS: u8 = 48;
+
+/// Cached per-function `probe_method` entry preserving solver uncertainty across warm hits.
+#[derive(Clone, Debug)]
+pub(super) struct CachedMethodProbe {
+    pub(super) hit: Option<MethodProbeHit>,
+    pub(super) certainty: InferCertainty,
+}
 
 /// Internal expected-type wrapper propagated through `.unwrap()` / `.expect()` / `?` so generic
 /// `Result<T, E>` / `Option<T>` producers (e.g. `serde_json::from_str(&s).expect(...)`) unify `T`.
@@ -135,6 +147,9 @@ pub(super) struct FnInferCtx<'a, 'r> {
     /// Stack of nested local `struct` / `enum` declarations in active block scopes.
     /// Empty in 99% of blocks; zero resident memory.
     pub(super) local_adts: Vec<FxHashMap<String, LocalAdtInfo>>,
+    /// Stack of nested local inherent `impl LocalType { fn ... }` signatures (`(type_name, fn_name)`).
+    /// Empty in 99% of blocks; zero resident memory.
+    pub(super) local_impl_fns: Vec<FxHashMap<(String, String), crate::sig::ParsedFnSig>>,
     /// Symbolic array length labels (e.g. `nid -> "N"` for `[0; N]`) for inlay display.
     pub(super) array_len_labels: FxHashMap<u32, String>,
     /// Map local declaration `decl_start` -> symbolic array length label for inlay hints.
@@ -179,8 +194,9 @@ pub(super) struct FnInferCtx<'a, 'r> {
     /// When set (Stage 2 method Find-Refs without file-local aliases), only force `probe_method`
     /// on calls matching this exact method name; unrelated combinator calls stay on the O(1) path.
     pub(super) target_method_name: Option<&'a str>,
-    /// Per-function memoization for `Tier2Session::probe_method` (`(receiver_ty_disp, method_name)`).
-    pub(super) method_probe_cache: FxHashMap<(String, String), Option<MethodProbeHit>>,
+    /// Per-function memoization for `Tier2Session::probe_method` (`(receiver_ty_disp, method_name)`),
+    /// preserving solver uncertainty so warm cache hits never drop `InferCertainty::Uncertain`.
+    pub(super) method_probe_cache: FxHashMap<(String, String), CachedMethodProbe>,
     /// Per-function memoization for multi-segment callee path resolution (`FxHashMap::default`, `Vec::new`, etc.).
     pub(super) assoc_callee_cache: FxHashMap<(bool, Vec<String>), Vec<GlobalDefId>>,
     /// Optional cursor token `(tok_id, byte_offset)` for resolving locals inside macro `TOKEN_TREE`s!
@@ -217,13 +233,27 @@ pub(super) struct FnInferCtx<'a, 'r> {
     /// Bounded per-function method+field probe budget (`u64::MAX` for exact queries).
     pub(super) probe_budget: u64,
     /// Method/field byte offsets whose receiver or proof relied on `Certainty::Maybe` deep
-    /// normalization (still usable for display/ranking, rejected by strict rename/refs verify).
+    /// normalization or speculative fallback (usable for display/ranking, rejected by strict refs/rename).
     pub(super) uncertain_norm_offsets: FxHashSet<u32>,
     /// Expression nodes whose inferred type passed through an uncertain deep normalization.
     pub(super) uncertain_expr_nodes: FxHashSet<u32>,
     /// Local declaration byte offsets (`decl_start`) whose initializer passed through an
     /// uncertain deep normalization (`let x = ambig(); x.foo()`).
     pub(super) uncertain_local_decls: FxHashSet<u32>,
+    /// Sparse non-`Verified` certainty & origin tags keyed by AST expr node id.
+    pub(super) expr_certainty: FxHashMap<u32, (InferCertainty, InferOrigin)>,
+    /// Sparse non-`Verified` certainty tags keyed by local declaration `decl_start`.
+    pub(super) local_decl_certainty: FxHashMap<u32, InferCertainty>,
+    /// Ephemeral per-function local type-variable unification table (`TyVid` -> `TypeExpr`)
+    /// tracking dependent expression nodes to re-evaluate once a placeholder unifies.
+    pub(super) ty_vars: LocalTyVarTable<TypeExpr>,
+    /// Map placeholder name (e.g. `"__RsymVecElem"`, `"T"`, `"__RsymTyVid0"`) -> `TyVid`.
+    pub(super) ty_var_names: FxHashMap<String, TyVid>,
+    /// Lexically-scoped budgeted retry worklist stack (one queue per lexical block scope,
+    /// drained BEFORE `pop_scope` so re-evaluated nodes see their exact enclosing bindings).
+    pub(super) scope_retries: Vec<VecDeque<u32>>,
+    pub(super) retry_queued: FxHashSet<u32>,
+    pub(super) retry_steps: u8,
     /// Count of active locals in scope that still have unresolved generic placeholders.
     pub(super) unresolved_any_count: usize,
     /// Count of active unresolved locals overlapping `active_range` (requiring forward walk).
@@ -262,6 +292,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             scopes: vec![FxHashMap::default()],
             local_fns: vec![FxHashMap::default()],
             local_adts: vec![FxHashMap::default()],
+            local_impl_fns: vec![FxHashMap::default()],
             array_len_labels: FxHashMap::default(),
             decl_array_len_labels: FxHashMap::default(),
             expr_display_overrides: FxHashMap::default(),
@@ -303,10 +334,152 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             uncertain_norm_offsets: FxHashSet::default(),
             uncertain_expr_nodes: FxHashSet::default(),
             uncertain_local_decls: FxHashSet::default(),
+            expr_certainty: FxHashMap::default(),
+            local_decl_certainty: FxHashMap::default(),
+            ty_vars: LocalTyVarTable::new(),
+            ty_var_names: FxHashMap::default(),
+            scope_retries: vec![VecDeque::new()],
+            retry_queued: FxHashSet::default(),
+            retry_steps: 0,
             unresolved_any_count: 0,
             unresolved_tracked_count: 0,
             backprop_extra_budget: 16,
             ephemeral_macro_depth: 0,
+        }
+    }
+
+    /// Ensure a placeholder identifier (scoped to an optional `init_expr_nid` or local decl)
+    /// has an entry in `self.ty_vars` (`rsym_ty::LocalTyVarTable<TypeExpr>`).
+    pub(super) fn ensure_local_ty_var(&mut self, key: &str, origin: LocalTyVarOrigin) -> TyVid {
+        if let Some(&vid) = self.ty_var_names.get(key) {
+            return vid;
+        }
+        let vid = self.ty_vars.new_var(origin);
+        self.ty_var_names.insert(key.to_owned(), vid);
+        vid
+    }
+
+    /// Record that `expr_nid` depends on placeholder `key` so solving `key` schedules `expr_nid`
+    /// onto `self.retry_worklist` within the per-function retry budget.
+    pub(super) fn register_placeholder_dependent(&mut self, key: &str, expr_nid: u32) {
+        let origin = if key.ends_with(VEC_MACRO_ELEM_PLACEHOLDER) {
+            LocalTyVarOrigin::EmptyVecMacro
+        } else if key.ends_with(NONE_ELEM_PLACEHOLDER) {
+            LocalTyVarOrigin::OptionNone
+        } else if key.ends_with(UNINIT_LOCAL_PLACEHOLDER) {
+            LocalTyVarOrigin::UninitLocal
+        } else {
+            LocalTyVarOrigin::GenericParam
+        };
+        let vid = self.ensure_local_ty_var(key, origin);
+        self.ty_vars.register_dependent(vid, expr_nid);
+    }
+
+    #[inline]
+    pub(super) fn record_expr_certainty(
+        &mut self,
+        nid: u32,
+        certainty: InferCertainty,
+        origin: InferOrigin,
+    ) {
+        if certainty == InferCertainty::Verified {
+            return;
+        }
+        self.uncertain_expr_nodes.insert(nid);
+        self.expr_certainty
+            .entry(nid)
+            .and_modify(|(c, o)| {
+                let merged = c.join(certainty);
+                if merged != *c {
+                    *c = merged;
+                    *o = origin;
+                }
+            })
+            .or_insert((certainty, origin));
+    }
+
+    #[inline]
+    pub(super) fn expr_certainty_of(&self, nid: u32) -> InferCertainty {
+        if let Some(&(c, _)) = self.expr_certainty.get(&nid) {
+            c
+        } else if self.uncertain_expr_nodes.contains(&nid) {
+            InferCertainty::Uncertain
+        } else {
+            InferCertainty::Verified
+        }
+    }
+
+    #[inline]
+    pub(super) fn enqueue_retry_node(&mut self, nid: u32) {
+        if (nid as usize) >= self.tree.nodes.len() {
+            return;
+        }
+        // Only retry nodes that are still missing a concrete inferred type (never clobber
+        // already-resolved expressions or method/field hits!).
+        if self
+            .expr_types
+            .get(&nid)
+            .is_some_and(|t| t.head_name() != Some("_"))
+        {
+            return;
+        }
+        if let Some(q) = self.scope_retries.last_mut()
+            && q.len() < MAX_LOCAL_RETRY_STEPS as usize
+            && self.retry_queued.insert(nid)
+        {
+            q.push_back(nid);
+        }
+    }
+
+    /// Re-evaluate dependent expressions queued in the current lexical scope BEFORE that scope
+    /// pops (strictly bounded by `MAX_LOCAL_RETRY_STEPS` so pathological functions never loop).
+    pub(super) fn drain_current_scope_retries(&mut self) {
+        while let Some(nid) = self.scope_retries.last_mut().and_then(VecDeque::pop_front) {
+            if self.retry_steps >= MAX_LOCAL_RETRY_STEPS
+                || self.should_stop_infer()
+                || self.probe_budget_exhausted()
+            {
+                break;
+            }
+            if (nid as usize) >= self.tree.nodes.len() {
+                continue;
+            }
+            let kind = self.tree.nodes[nid as usize].kind;
+            if kind != SyntaxKind::LET_STMT
+                && self
+                    .expr_types
+                    .get(&nid)
+                    .is_some_and(|t| t.head_name() != Some("_"))
+            {
+                continue;
+            }
+            self.retry_steps = self.retry_steps.saturating_add(1);
+            if kind == SyntaxKind::LET_STMT {
+                self.infer_let_stmt(nid);
+            } else {
+                let new_ty = self.infer_expr(nid, None);
+                if new_ty.is_some() {
+                    let cert = self.expr_certainty_of(nid);
+                    self.expr_certainty
+                        .entry(nid)
+                        .or_insert((cert, InferOrigin::ConstraintSolved));
+                    let parent = self.tree.nodes[nid as usize].parent;
+                    if parent != u32::MAX && (parent as usize) < self.tree.nodes.len() {
+                        let pk = self.tree.nodes[parent as usize].kind;
+                        if matches!(
+                            pk,
+                            SyntaxKind::METHOD_CALL_EXPR
+                                | SyntaxKind::FIELD_EXPR
+                                | SyntaxKind::TRY_EXPR
+                                | SyntaxKind::AWAIT_EXPR
+                                | SyntaxKind::INDEX_EXPR
+                                | SyntaxKind::LET_STMT
+                        ) {
+                            self.enqueue_retry_node(parent);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -403,14 +576,23 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         self.scopes.push(FxHashMap::default());
         self.local_fns.push(FxHashMap::default());
         self.local_adts.push(FxHashMap::default());
+        self.local_impl_fns.push(FxHashMap::default());
+        self.scope_retries.push(VecDeque::new());
     }
 
     pub(super) fn pop_scope(&mut self) {
+        self.drain_current_scope_retries();
+        if self.scope_retries.len() > 1 {
+            self.scope_retries.pop();
+        }
         if self.local_fns.len() > 1 {
             self.local_fns.pop();
         }
         if self.local_adts.len() > 1 {
             self.local_adts.pop();
+        }
+        if self.local_impl_fns.len() > 1 {
+            self.local_impl_fns.pop();
         }
         if self.scopes.len() > 1
             && let Some(popped) = self.scopes.pop()
@@ -636,6 +818,22 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             rem_unres,
         } in updated
         {
+            // Assign solved placeholders in `self.ty_vars` (scoped strictly to this binding's
+            // `(init_expr_nid|decl_start, param)` key so unrelated locals never cross-trigger).
+            for (k, v) in &applied_filter {
+                let scoped_key = if let Some(inid) = init_expr_nid {
+                    format!("{inid}:{k}")
+                } else {
+                    format!("{ds}:{k}")
+                };
+                if let Some(&vid) = self.ty_var_names.get(&scoped_key)
+                    && let Some(deps) = self.ty_vars.assign(vid, v.clone())
+                {
+                    for dep_nid in deps {
+                        self.enqueue_retry_node(dep_nid);
+                    }
+                }
+            }
             if let Some(init_nid) = init_expr_nid {
                 if let Some(et) = self.expr_types.get_mut(&init_nid) {
                     *et = et.substitute_params(&applied_filter);
@@ -652,6 +850,9 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 }
             }
             for rnid in ref_expr_nids {
+                if (rnid as usize) >= self.tree.nodes.len() {
+                    continue;
+                }
                 if let Some(et) = self.expr_types.get_mut(&rnid) {
                     *et = new_ty.clone();
                 }
@@ -659,6 +860,24 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     self.expr_unresolved_params.remove(&rnid);
                 } else {
                     self.expr_unresolved_params.insert(rnid, rem_unres.clone());
+                }
+                // If an enclosing dependent expression (`rnid.method()`, `rnid.field`, `rnid?`,
+                // `rnid.await`) had no concrete type yet when `rnid` was first visited, schedule it
+                // for budgeted local retry in the current scope now that `rnid` has a refined type!
+                let parent = self.tree.nodes[rnid as usize].parent;
+                if parent != u32::MAX && (parent as usize) < self.tree.nodes.len() {
+                    let pk = self.tree.nodes[parent as usize].kind;
+                    if matches!(
+                        pk,
+                        SyntaxKind::METHOD_CALL_EXPR
+                            | SyntaxKind::FIELD_EXPR
+                            | SyntaxKind::TRY_EXPR
+                            | SyntaxKind::AWAIT_EXPR
+                            | SyntaxKind::INDEX_EXPR
+                    ) && !self.expr_types.contains_key(&parent)
+                    {
+                        self.enqueue_retry_node(parent);
+                    }
                 }
             }
             let mut updated_tids = Vec::new();
@@ -716,6 +935,57 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         None
     }
 
+    pub(super) fn lookup_local_impl_fn(
+        &self,
+        ty_name: &str,
+        fn_name: &str,
+    ) -> Option<crate::sig::ParsedFnSig> {
+        for scope in self.local_impl_fns.iter().rev() {
+            if let Some(sig) = scope.get(&(ty_name.to_owned(), fn_name.to_owned())) {
+                return Some(sig.clone());
+            }
+        }
+        None
+    }
+
+    /// Register inherent methods & associated functions inside a function-local `impl LocalType { ... }`
+    /// block (`fn test() { struct Foo; impl Foo { fn new() -> Self { ... } fn run(&mut self) { ... } } }`).
+    pub(super) fn register_local_impl_fns(&mut self, impl_nid: u32) {
+        let Some(assoc_list) = self.tree.find_child(impl_nid, SyntaxKind::ASSOC_ITEM_LIST) else {
+            return;
+        };
+        let impl_n = &self.tree.nodes[impl_nid as usize];
+        let hdr_end = self.tree.nodes[assoc_list as usize]
+            .byte_start
+            .min(impl_n.byte_end);
+        let Some(hdr_txt) = self.src.get(impl_n.byte_start as usize..hdr_end as usize) else {
+            return;
+        };
+        let parsed = crate::sig::parse_full_impl(hdr_txt);
+        if parsed.trait_ty.is_some() {
+            return;
+        }
+        let Some(ty_head) = parsed.self_ty.as_ref().and_then(TypeExpr::head_name) else {
+            return;
+        };
+        let ty_name = ty_head.to_owned();
+        for ch in self.tree.child_nodes(assoc_list) {
+            if self.tree.nodes[ch as usize].kind == SyntaxKind::FN
+                && let Some(name_node) = self.tree.find_child(ch, SyntaxKind::NAME)
+                && let Some(tid) = self.tree.first_ident_tok(name_node)
+            {
+                let fname = crate::sig::strip_raw_ident(self.tree.tok_text(self.src, tid));
+                if !fname.is_empty() {
+                    let hdr = extract_fn_header_text(self.tree, self.src, ch);
+                    let fsig = parse_fn_sig(&hdr);
+                    if let Some(top) = self.local_impl_fns.last_mut() {
+                        top.insert((ty_name.clone(), fname.to_owned()), fsig);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn set_local_closure_param_names(&mut self, name: &str, params: Vec<String>) {
         if params.is_empty() {
             return;
@@ -771,6 +1041,9 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                         {
                             top.insert(info.name.clone(), info);
                         }
+                    }
+                    SyntaxKind::IMPL => {
+                        self.register_local_impl_fns(c);
                     }
                     SyntaxKind::CONST | SyntaxKind::STATIC => {
                         self.register_local_const_or_static(c);
@@ -1140,6 +1413,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         if let Some(body) = self.tree.find_child(fn_node, SyntaxKind::BLOCK_EXPR) {
             self.infer_expr(body, expected_ret.as_ref());
         }
+        self.drain_current_scope_retries();
         self.fn_expected_ret = prev_fn_ret;
     }
 

@@ -1795,9 +1795,7 @@ impl NavEngine {
                 continue;
             }
             if let Stage2Sink::Refs {
-                hits,
-                limit,
-                include_snippets,
+                include_snippets, ..
             } = out.sink
             {
                 let idx = item_line_idx.get_or_insert_with(|| LineIndex::new(file_src));
@@ -1808,25 +1806,19 @@ impl NavEngine {
                     String::new()
                 };
                 let byte_len = ident_len_at_nonempty(file_src, m.byte_off as usize) as u32;
-                if !dedup_existing
-                    || !hits
-                        .iter()
-                        .any(|h| h.file == file_path && h.byte_start == m.byte_off)
-                {
-                    hits.push(RefHit {
-                        file: file_path.to_owned(),
-                        line,
-                        col,
-                        byte_start: m.byte_off,
-                        byte_len,
-                        enclosing_fn: String::new(),
-                        context: m.ctx.to_owned(),
-                        snippet,
-                    });
-                    if *limit > 0 && hits.len() >= *limit {
-                        *out.truncated = true;
-                        return true;
-                    }
+                let hit = RefHit {
+                    file: file_path.to_owned(),
+                    line,
+                    col,
+                    byte_start: m.byte_off,
+                    byte_len,
+                    enclosing_fn: String::new(),
+                    context: m.ctx.to_owned(),
+                    snippet,
+                };
+                if out.sink.push_ref_hit(hit, dedup_existing) {
+                    *out.truncated = true;
+                    return true;
                 }
             }
         }
@@ -3424,9 +3416,7 @@ impl NavEngine {
             let byte_len = ident_len_at_nonempty(body_str, rel_off) as u32;
             match out.sink {
                 Stage2Sink::Refs {
-                    hits,
-                    limit,
-                    include_snippets,
+                    include_snippets, ..
                 } => {
                     let enclosing_fn = enclosing_fn_cache.get_or_insert_with(|| {
                         self.lookup_enclosing_fn_name(fentry.crate_id, file_path, span.body_start)
@@ -3440,7 +3430,7 @@ impl NavEngine {
                     } else {
                         String::new()
                     };
-                    hits.push(RefHit {
+                    let hit = RefHit {
                         file: file_path.to_owned(),
                         line,
                         col,
@@ -3449,8 +3439,8 @@ impl NavEngine {
                         enclosing_fn: enclosing_fn.clone(),
                         context: m.ctx.to_owned(),
                         snippet,
-                    });
-                    if *limit > 0 && hits.len() >= *limit {
+                    };
+                    if out.sink.push_ref_hit(hit, false) {
                         *out.truncated = true;
                         return true;
                     }
@@ -3965,9 +3955,7 @@ impl NavEngine {
                         let byte_len = ident_len_at_nonempty(&of.src, byte_off as usize) as u32;
                         match &mut cursor.sink {
                             Stage2Sink::Refs {
-                                hits,
-                                limit,
-                                include_snippets,
+                                include_snippets, ..
                             } => {
                                 let (line, col) = line_idx.line_col(byte_off);
                                 let snippet = if *include_snippets {
@@ -3979,7 +3967,7 @@ impl NavEngine {
                                     .enclosing_fn_at(byte_off)
                                     .map(|f| f.name.clone())
                                     .unwrap_or_default();
-                                hits.push(RefHit {
+                                let hit = RefHit {
                                     file: file_path.clone(),
                                     line,
                                     col,
@@ -3988,8 +3976,8 @@ impl NavEngine {
                                     enclosing_fn,
                                     context: ctx.to_owned(),
                                     snippet,
-                                });
-                                if *limit > 0 && hits.len() >= *limit {
+                                };
+                                if cursor.sink.push_ref_hit(hit, false) {
                                     cursor.truncated = true;
                                     return true;
                                 }

@@ -2063,6 +2063,10 @@ pub(in crate::tier2) fn primitive_satisfies_std_trait(wty: &WorldTy, trait_name:
             trait_name,
             "Eq" | "PartialEq" | "Ord" | "PartialOrd" | "Hash" | "Debug" | "Display" | "ToString"
         ),
+        WorldTy::RawPtr(..) => matches!(
+            trait_name,
+            "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug"
+        ),
         WorldTy::Ref(_, inner, mutbl) => {
             if *mutbl == Mutability::Not && matches!(trait_name, "Clone" | "Copy") {
                 return true;

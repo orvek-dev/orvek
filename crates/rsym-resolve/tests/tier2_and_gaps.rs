@@ -11316,3 +11316,504 @@ pub fn collect_wildcard_and_try_backprop(xs: &[u32]) -> Result<Vec<Tag>, MyErr> 
         "deleting world.ridx on disk must fail closed on cross-file rename: {rn_deleted_world:?}"
     );
 }
+
+#[test]
+fn track3_certainty_constraints_supertraits_and_ast_patterns() {
+    let tmp = TempWs::new("track3");
+    let root = &tmp.0;
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "t3_demo"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .unwrap();
+
+    let lib_src = r#"
+pub struct Item {
+    pub id: u32,
+}
+impl Item {
+    pub fn value(&self) -> u32 { self.id }
+    pub fn ok_val(&self) -> u32 { self.id }
+}
+
+pub struct Payload {
+    pub tag: u32,
+}
+impl Payload {
+    pub fn read_tag(&self) -> u32 { self.tag }
+}
+
+pub struct Tx<T>(core::marker::PhantomData<T>);
+pub struct Rx<T>(core::marker::PhantomData<T>);
+impl<T> Tx<T> {
+    pub fn send(&self, _v: T) {}
+}
+impl<T> Rx<T> {
+    pub fn recv(&self) -> T { loop {} }
+}
+pub fn make_channel<T>() -> (Tx<T>, Rx<T>) {
+    (Tx(core::marker::PhantomData), Rx(core::marker::PhantomData))
+}
+
+// --- 1. Cold-vs-warm MethodProbeHit cache consistency under Certainty::Maybe deep normalization ---
+pub trait Assoc {
+    type Out;
+}
+pub trait AmbigMarker {}
+pub struct DeepWrap<T>(pub T);
+impl<T: AmbigMarker> Assoc for DeepWrap<T> {
+    type Out = TargetA;
+}
+pub struct TargetA;
+impl TargetA {
+    pub fn ambig_method(&self) -> u32 { 1 }
+}
+pub struct AmbigSeed;
+impl AmbigMarker for AmbigSeed {}
+pub struct OtherSeed;
+impl AmbigMarker for OtherSeed {}
+pub fn get_ambig_out<T: Assoc>() -> T::Out { loop {} }
+
+pub fn test_cold_vs_warm_probe_cache<T: Assoc>(x: <DeepWrap<T> as Assoc>::Out) -> u32 {
+    // Same receiver type + method probed TWICE in one function: both cold and warm hits must
+    // preserve non-strict certainty if normalization was `Certainty::Maybe`.
+    let a = x.ambig_method();
+    let b = x.ambig_method();
+    a + b
+}
+
+// --- 2. Speculative `.collect::<Vec<TargetSpec>>()` fallback separation ---
+pub struct TargetSpec;
+impl TargetSpec {
+    pub fn spec_ping(&self) -> u32 { 42 }
+}
+pub fn test_speculative_collect_fallback() -> u32 {
+    let items = unknown_stream_producer().collect::<Vec<TargetSpec>>();
+    // Hover may still see `Vec<TargetSpec>`, but strict find_refs on `TargetSpec::spec_ping`
+    // MUST NOT verify a call derived from a speculative unknown-receiver `.collect::<T>()`!
+    items[0].spec_ping()
+}
+
+// --- 3. Real Rust chains: Result<Vec<_>, _>?, future.await?.method(), stream.filter_map().next().await ---
+pub type MyResult<T> = Result<T, MyErr>;
+pub struct MyErr;
+impl MyErr {
+    pub fn code(&self) -> u32 { 9 }
+}
+
+pub trait Future {
+    type Output;
+}
+pub struct ReadyFut<T>(pub T);
+impl<T> Future for ReadyFut<T> {
+    type Output = T;
+}
+pub fn make_fut() -> ReadyFut<MyResult<Item>> {
+    ReadyFut(Ok(Item { id: 1 }))
+}
+pub async fn test_future_await_try_chain() -> MyResult<u32> {
+    let v = make_fut().await?.ok_val();
+    Ok(v)
+}
+
+pub trait Stream {
+    type Item;
+}
+pub struct FilterMapStream<S, F>(S, F);
+pub struct NextFut<S>(S);
+impl<S: Stream> Future for NextFut<S> {
+    type Output = Option<S::Item>;
+}
+pub trait StreamExt: Stream + Sized {
+    fn filter_map<B, F>(self, f: F) -> FilterMapStream<Self, F>
+    where
+        F: FnMut(Self::Item) -> Option<B>,
+    {
+        FilterMapStream(self, f)
+    }
+    fn next(&mut self) -> NextFut<&mut Self> {
+        NextFut(self)
+    }
+}
+impl<S: Stream> StreamExt for S {}
+impl<S: Stream, B, F: FnMut(S::Item) -> Option<B>> Stream for FilterMapStream<S, F> {
+    type Item = B;
+}
+pub struct ItemStream;
+impl Stream for ItemStream {
+    type Item = Item;
+}
+pub async fn test_stream_filter_map_next_await(s: ItemStream) -> Option<u32> {
+    let mut mapped = s.filter_map(|it| Some(Payload { tag: it.value() }));
+    let got = mapped.next().await;
+    got.map(|p| p.read_tag())
+}
+
+pub fn test_iter_map_collect_result_try(xs: Vec<Item>) -> MyResult<Vec<u32>> {
+    let out = xs
+        .iter()
+        .map(|it| -> MyResult<u32> { Ok(it.value()) })
+        .collect::<MyResult<Vec<_>>>()?;
+    let _len = out.len();
+    Ok(out)
+}
+
+pub fn test_deferred_channel_and_option_honesty() -> u32 {
+    let (tx, rx) = make_channel();
+    let _unconstrained_none = None;
+    let mut refined_opt = None;
+    refined_opt = Some(Payload { tag: 7 });
+    tx.send(Payload { tag: 5 });
+    let a = rx.recv().read_tag();
+    let b = refined_opt.unwrap().read_tag();
+    a + b
+}
+
+// --- 4. Warm Tier2Session generic-wrapper impl dependency consistency (`Wrapper<A>` then `Wrapper<B>`) ---
+pub trait InnerIo {
+    fn flush_inner(&self);
+}
+pub trait OuterIo {
+    fn do_outer(&self);
+}
+pub struct WrapperIo<W>(pub W);
+impl<W: InnerIo> OuterIo for WrapperIo<W> {
+    fn do_outer(&self) { self.0.flush_inner(); }
+}
+pub struct DevA;
+pub struct DevB;
+impl InnerIo for DevA { fn flush_inner(&self) {} }
+impl InnerIo for DevB { fn flush_inner(&self) {} }
+pub fn use_dev_a(w: WrapperIo<DevA>) { w.do_outer(); }
+pub fn use_dev_b(w: WrapperIo<DevB>) { w.do_outer(); }
+
+// --- 5. GlobalDefId supertrait identity vs cross-module short-name collision + fn-local alias + if let ---
+pub mod real_traits {
+    pub trait Base {
+        fn ping(&self);
+    }
+    pub trait Sub: Base {}
+}
+pub mod fake_traits {
+    pub trait Base {
+        fn ping(&self);
+    }
+    pub trait Sub: Base {}
+}
+pub fn call_real_sub<T: real_traits::Sub>(x: &T) {
+    use real_traits::Base;
+    x.ping();
+}
+pub fn call_fake_sub<T: fake_traits::Sub>(x: &T) {
+    use fake_traits::Base;
+    x.ping();
+}
+
+pub enum HandleKind {
+    Current(u32),
+    Multi(u32),
+}
+pub fn test_if_let_and_fn_local_alias(h: &HandleKind) -> u32 {
+    use HandleKind as HK;
+    let _k = HK::Multi(1);
+    if let HandleKind::Current(v) = h {
+        *v
+    } else {
+        0
+    }
+}
+
+// --- 6. AST-based irrefutable pattern checks in `fill_match_arms` ---
+pub enum AstPatEnum {
+    Unit,
+    Wrap(Option<u32>),
+    Pair((u32, u32)),
+    Struct { opt: Option<u32>, val: u32 },
+}
+pub fn match_refutable_payload(e: AstPatEnum) -> u32 {
+    match e {
+        // Refutable payload `Some(v)` does NOT cover `Wrap` (None is uncovered)!
+        AstPatEnum::Wrap(Some(v)) => v,
+        // Irrefutable tuple payload + comment + `@` binding covers `Pair` and `Unit`!
+        _u @ AstPatEnum::Unit /* inline comment */ | AstPatEnum::Pair((a, _)) => 0,
+        AstPatEnum::Struct { opt: Some(x), val } => x + val,
+    }
+}
+pub fn match_irrefutable_all(e: AstPatEnum) -> u32 {
+    match e {
+        AstPatEnum::Unit => 0,
+        AstPatEnum::Wrap(ref _w) => 1,
+        AstPatEnum::Pair((a, b)) => a + b,
+        AstPatEnum::Struct { opt: _, ref mut val } => *val,
+    }
+}
+
+// --- 7. Lifetime-universal trait impl assoc-type placeholder (`implement_missing_members`) ---
+pub trait MyVariantAccess<'de> {
+    fn unit_variant(self);
+}
+pub trait MyEnumAccess<'de> {
+    type Variant: MyVariantAccess<'de>;
+    fn next_variant(self) -> Self::Variant;
+}
+pub struct MyUnitVariant;
+impl<'de> MyVariantAccess<'de> for MyUnitVariant {
+    fn unit_variant(self) {}
+}
+pub struct MyEnumDe<'de>(pub &'de str);
+impl<'de> MyEnumAccess<'de> for MyEnumDe<'de> {}
+
+pub trait MyBorrowedBound {}
+pub struct MyBorrowedVal<'a>(pub &'a str);
+impl<'a> MyBorrowedBound for MyBorrowedVal<'a> {}
+pub trait MyNeedsBorrowed {
+    type Val: MyBorrowedBound;
+}
+pub struct MyOwnerNoLt;
+impl MyNeedsBorrowed for MyOwnerNoLt {}
+"#;
+    let lib_rs = root.join("src/lib.rs");
+    fs::write(&lib_rs, lib_src).unwrap();
+
+    let world_path = root.join("world.ridx");
+    index_workspace(&IndexOptions {
+        manifest_path: root.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: root.join("shards"),
+        include_std: true,
+        threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let eng = NavEngine::open(&world_path).unwrap();
+
+    // 1. Cold-vs-warm MethodProbeHit cache consistency:
+    // Both `let a = x.ambig_method()` and `let b = x.ambig_method()` in `test_cold_vs_warm_probe_cache`
+    // must be treated identically by strict find_refs (zero divergence between 1st and 2nd call!).
+    let ambig_def_off = byte_of_sub(lib_src, "pub fn ambig_method", "ambig_method");
+    let ambig_refs = eng
+        .find_refs_at_offset(&lib_rs, ambig_def_off, None, 0)
+        .unwrap();
+    let has_a = ambig_refs
+        .hits
+        .iter()
+        .any(|h| h.snippet.contains("let a = x.ambig_method()"));
+    let has_b = ambig_refs
+        .hits
+        .iter()
+        .any(|h| h.snippet.contains("let b = x.ambig_method()"));
+    assert_eq!(
+        has_a, has_b,
+        "cold (1st) and warm (2nd) MethodProbeHit cache entries MUST agree on certainty: {:?}",
+        ambig_refs.hits
+    );
+
+    // 2. Speculative `.collect::<Vec<TargetSpec>>()` fallback separation:
+    // Strict `find_refs` on `TargetSpec::spec_ping` MUST NOT include `items[0].spec_ping()`!
+    let spec_def_off = byte_of_sub(lib_src, "pub fn spec_ping", "spec_ping");
+    let spec_refs = eng
+        .find_refs_at_offset(&lib_rs, spec_def_off, None, 0)
+        .unwrap();
+    assert!(
+        !spec_refs
+            .hits
+            .iter()
+            .any(|h| h.snippet.contains("items[0].spec_ping()")),
+        "strict find_refs must reject speculative unknown-receiver `.collect::<T>()` call: {:?}",
+        spec_refs.hits
+    );
+    // Meanwhile Hover on `items` still surfaces the speculative `Vec<TargetSpec>` display hint.
+    let items_off = byte_of_sub(lib_src, "let items = unknown_stream_producer()", "items");
+    let items_hover = eng.hover_at_offset(&lib_rs, items_off, None).unwrap();
+    assert!(
+        items_hover
+            .as_ref()
+            .is_some_and(|h| h.def.signature.contains("TargetSpec")),
+        "hover should still surface speculative turbofish type: {items_hover:?}"
+    );
+
+    // 3. Real Rust chains:
+    // (a) `make_fut().await?.ok_val()` resolves to `Item::ok_val`.
+    let ok_val_call = byte_of_sub(lib_src, "make_fut().await?.ok_val()", "ok_val");
+    let ok_val_defs = eng.goto_def_at_offset(&lib_rs, ok_val_call, None).unwrap();
+    assert!(
+        ok_val_defs.iter().any(|d| d.name == "ok_val"),
+        "future.await?.ok_val() should resolve to Item::ok_val: {ok_val_defs:?}"
+    );
+    // (b) `s.filter_map(|it| Some(Payload { tag: it.value() })).next().await` -> `it: Item` & `p: Payload`.
+    let stream_val_call = byte_of_sub(lib_src, "tag: it.value()", "value");
+    let stream_val_defs = eng
+        .goto_def_at_offset(&lib_rs, stream_val_call, None)
+        .unwrap();
+    assert!(
+        stream_val_defs.iter().any(|d| d.name == "value"),
+        "stream.filter_map closure param `it.value()` should resolve via StreamExt supertrait Stream::Item: {stream_val_defs:?}"
+    );
+    // (c) Deferred channel unification (`let (tx, rx) = make_channel(); tx.send(Payload); rx.recv().read_tag()`).
+    let rx_read_off = byte_of_sub(lib_src, "rx.recv().read_tag()", "read_tag");
+    let rx_defs = eng.goto_def_at_offset(&lib_rs, rx_read_off, None).unwrap();
+    assert!(
+        rx_defs.iter().any(|d| d.name == "read_tag"),
+        "deferred channel unification must resolve rx.recv().read_tag(): {rx_defs:?}"
+    );
+    // (d) Honest unconstrained `Option`: `_unconstrained_none` stays `Option<_>` (NOT bare `Option`),
+    // while `refined_opt` refines to `Option<Payload>`!
+    let uncons_off = byte_of_sub(
+        lib_src,
+        "let _unconstrained_none = None;",
+        "_unconstrained_none",
+    );
+    let uncons_hover = eng.hover_at_offset(&lib_rs, uncons_off, None).unwrap();
+    assert!(
+        uncons_hover
+            .as_ref()
+            .is_some_and(|h| h.def.signature.contains("Option<_>")),
+        "unconstrained `None` must honestly remain `Option<_>` (not bare `Option`): {uncons_hover:?}"
+    );
+    let ref_opt_off = byte_of_sub(
+        lib_src,
+        "let b = refined_opt.unwrap().read_tag()",
+        "read_tag",
+    );
+    let ref_opt_defs = eng.goto_def_at_offset(&lib_rs, ref_opt_off, None).unwrap();
+    assert!(
+        ref_opt_defs.iter().any(|d| d.name == "read_tag"),
+        "refined `let mut refined_opt = None; refined_opt = Some(Payload)` must resolve read_tag(): {ref_opt_defs:?}"
+    );
+
+    // 4. Warm Tier2Session wrapper-impl consistency (`WrapperIo<DevA>` then `WrapperIo<DevB>`):
+    let outer_def_off = byte_of_sub(lib_src, "fn do_outer(&self);", "do_outer");
+    let outer_refs = eng
+        .find_refs_at_offset(&lib_rs, outer_def_off, None, 0)
+        .unwrap();
+    assert!(
+        outer_refs
+            .hits
+            .iter()
+            .any(|h| h.snippet.contains("use_dev_a")),
+        "missing use_dev_a hit: {:?}",
+        outer_refs.hits
+    );
+    assert!(
+        outer_refs
+            .hits
+            .iter()
+            .any(|h| h.snippet.contains("use_dev_b")),
+        "warm Tier2Session must also resolve WrapperIo<DevB>.do_outer(): {:?}",
+        outer_refs.hits
+    );
+
+    // 5. GlobalDefId supertrait identity (no cross-module short-name collision) + fn-local alias + if let:
+    let real_ping_off = byte_of_sub(
+        lib_src,
+        "pub mod real_traits {\n    pub trait Base {\n        fn ping(&self);",
+        "ping",
+    );
+    let real_ping_refs = eng
+        .find_refs_at_offset(&lib_rs, real_ping_off, None, 0)
+        .unwrap();
+    assert!(
+        real_ping_refs
+            .hits
+            .iter()
+            .any(|h| h.enclosing_fn == "call_real_sub"),
+        "real_traits::Base::ping must hit call_real_sub: {:?}",
+        real_ping_refs.hits
+    );
+    assert!(
+        !real_ping_refs
+            .hits
+            .iter()
+            .any(|h| h.enclosing_fn == "call_fake_sub"),
+        "real_traits::Base::ping MUST NOT falsely match fake_traits::Sub::Base: {:?}",
+        real_ping_refs.hits
+    );
+    let hk_def_off = byte_of_sub(lib_src, "pub enum HandleKind", "HandleKind");
+    let hk_refs = eng
+        .find_refs_at_offset(&lib_rs, hk_def_off, None, 0)
+        .unwrap();
+    assert!(
+        hk_refs
+            .hits
+            .iter()
+            .any(|h| h.snippet.contains("if let HandleKind::Current")),
+        "if let HandleKind::Current must not be skipped as local let binding: {:?}",
+        hk_refs.hits
+    );
+    assert!(
+        hk_refs.hits.iter().any(|h| h.snippet.contains("HK::Multi")),
+        "function-local `use HandleKind as HK` alias must be found in refs: {:?}",
+        hk_refs.hits
+    );
+
+    // 6. AST-based irrefutable pattern checks in `fill_match_arms`:
+    let refut_off = byte_of_sub(
+        lib_src,
+        "pub fn match_refutable_payload(e: AstPatEnum) -> u32 {\n    match e",
+        "match e",
+    );
+    let refut_actions = eng.structural_code_actions_at_offset(&lib_rs, refut_off, None, None);
+    let fill_act = refut_actions
+        .iter()
+        .find(|a| a.title == "Fill match arms")
+        .expect(
+            "refutable Wrap(Some(v)) and Struct { opt: Some(x), .. } must offer Fill match arms",
+        );
+    let inserted: String = fill_act.edits.iter().map(|e| e.new_text.as_str()).collect();
+    assert!(
+        inserted.contains("AstPatEnum::Wrap") && inserted.contains("AstPatEnum::Struct"),
+        "missing refutably-matched Wrap and Struct variants: {inserted:?}"
+    );
+    assert!(
+        !inserted.contains("AstPatEnum::Unit") && !inserted.contains("AstPatEnum::Pair"),
+        "irrefutably-covered Unit and Pair (with @ & comment) must NOT be re-added: {inserted:?}"
+    );
+
+    let irref_off = byte_of_sub(
+        lib_src,
+        "pub fn match_irrefutable_all(e: AstPatEnum) -> u32 {\n    match e",
+        "match e",
+    );
+    let irref_actions = eng.structural_code_actions_at_offset(&lib_rs, irref_off, None, None);
+    assert!(
+        !irref_actions.iter().any(|a| a.title == "Fill match arms"),
+        "fully irrefutably-covered match must NOT offer Fill match arms: {irref_actions:?}"
+    );
+
+    // 7. Lifetime-universal `impl<'de> MyVariantAccess<'de> for MyUnitVariant` is accepted,
+    //    whereas lifetime-carrying Self `impl<'a> MyBorrowedBound for MyBorrowedVal<'a>` is refused.
+    let enum_impl_off = byte_of_sub(
+        lib_src,
+        "impl<'de> MyEnumAccess<'de> for MyEnumDe<'de> {}",
+        "MyEnumAccess",
+    );
+    let enum_actions = eng.structural_code_actions_at_offset(&lib_rs, enum_impl_off, None, None);
+    let imm_act = enum_actions
+        .iter()
+        .find(|a| a.title == "Implement missing members")
+        .expect("lifetime-universal UnitVariant impl must allow Implement missing members");
+    let imm_text: String = imm_act.edits.iter().map(|e| e.new_text.as_str()).collect();
+    assert!(
+        imm_text.contains("type Variant = MyUnitVariant;"),
+        "expected `type Variant = MyUnitVariant;` in generated impl: {imm_text:?}"
+    );
+
+    let borrowed_impl_off = byte_of_sub(
+        lib_src,
+        "impl MyNeedsBorrowed for MyOwnerNoLt {}",
+        "MyNeedsBorrowed",
+    );
+    let borrowed_actions =
+        eng.structural_code_actions_at_offset(&lib_rs, borrowed_impl_off, None, None);
+    assert!(
+        !borrowed_actions
+            .iter()
+            .any(|a| a.title == "Implement missing members"),
+        "lifetime-carrying Self impl must NOT be blindly substituted into lifetime-free impl: {borrowed_actions:?}"
+    );
+}

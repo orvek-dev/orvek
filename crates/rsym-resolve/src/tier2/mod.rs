@@ -45,8 +45,53 @@ pub(super) const MAX_VIEWPORT_FN_INFER_STEPS: u32 = 5_000;
 pub(super) const MAX_VIEWPORT_FN_PROBES: u64 = 280;
 
 // ============================================================================
-// Public Query Results
+// Public Query Results & Inference Certainty / Origin
 // ============================================================================
+
+/// Epistemic certainty of a Tier 2 local inference or method probe result.
+///
+/// Strict semantic paths (rename, exact find-references verification) require
+/// `InferCertainty::Verified`; display/ranking paths (hover, inlay hints, completion)
+/// may still surface `Uncertain` or `Speculative` results without lying about certainty.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InferCertainty {
+    /// Proved via explicit annotations, verified inherent/trait lookup, or strict normalization.
+    #[default]
+    Verified,
+    /// Depended on `Certainty::Maybe` deep trait-solver normalization or an ambiguous proof.
+    Uncertain,
+    /// Produced by a heuristic / name-based fallback (e.g. `.collect::<T>()` with unknown
+    /// upstream receiver, or cursor-only field-as-method fallback).
+    Speculative,
+}
+
+impl InferCertainty {
+    #[inline]
+    pub(crate) const fn is_strict(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+
+    #[inline]
+    pub(crate) const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Speculative, _) | (_, Self::Speculative) => Self::Speculative,
+            (Self::Uncertain, _) | (_, Self::Uncertain) => Self::Uncertain,
+            (Self::Verified, Self::Verified) => Self::Verified,
+        }
+    }
+}
+
+/// Provenance tag explaining how a Tier 2 local type or method hit was derived.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InferOrigin {
+    #[default]
+    Explicit,
+    MethodProbe,
+    StdCombinator,
+    SolverNormalized,
+    ConstraintSolved,
+    SpeculativeFallback,
+}
 
 /// Result of strict Rust Autoderef + Inherent-vs-Trait-in-Scope Method Probe.
 #[derive(Clone, Debug)]
@@ -58,6 +103,48 @@ pub(crate) struct MethodProbeHit {
     /// Populated with all competing method defs when >= 2 distinct in-scope traits
     /// provide the same method on the same receiver step (`rustc E0034`).
     pub ambiguous_defs: Vec<GlobalDefId>,
+    pub certainty: InferCertainty,
+    pub origin: InferOrigin,
+}
+
+impl MethodProbeHit {
+    #[inline]
+    pub(crate) fn verified(
+        method_def: GlobalDefId,
+        trait_def: Option<GlobalDefId>,
+        receiver_step_ty: TypeExpr,
+        subst: FxHashMap<String, TypeExpr>,
+    ) -> Self {
+        Self {
+            method_def,
+            trait_def,
+            receiver_step_ty,
+            subst,
+            ambiguous_defs: Vec::new(),
+            certainty: InferCertainty::Verified,
+            origin: InferOrigin::MethodProbe,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_certainty(
+        method_def: GlobalDefId,
+        trait_def: Option<GlobalDefId>,
+        receiver_step_ty: TypeExpr,
+        subst: FxHashMap<String, TypeExpr>,
+        certainty: InferCertainty,
+        origin: InferOrigin,
+    ) -> Self {
+        Self {
+            method_def,
+            trait_def,
+            receiver_step_ty,
+            subst,
+            ambiguous_defs: Vec::new(),
+            certainty,
+            origin,
+        }
+    }
 }
 
 /// Complete ephemeral Tier 2 analysis result for the single function containing `cursor_offset`.
@@ -86,8 +173,13 @@ pub(crate) struct FnInferResult {
     /// All field accesses in this function: `field_name_byte_start -> (receiver_ty, resolved_field)`.
     pub field_accesses: FxHashMap<u32, (TypeExpr, Option<GlobalDefId>)>,
     /// Method/field byte offsets whose receiver or proof depended on `Certainty::Maybe` deep
-    /// normalization (still usable for display/ranking, treated as `Unresolved` by strict refs/rename).
+    /// normalization or speculative fallback (usable for display/ranking, rejected by strict refs/rename).
     pub uncertain_norm_offsets: FxHashSet<u32>,
+    /// Inference certainty & origin for the tightest expression / method under the cursor.
+    #[allow(dead_code)]
+    pub cursor_certainty: InferCertainty,
+    #[allow(dead_code)]
+    pub cursor_origin: InferOrigin,
 }
 
 /// Complete read-only per-function Tier 2 snapshot produced by [`analyze_fn_for_stats`].
@@ -657,12 +749,26 @@ pub(crate) fn analyze_fn_in_tree_with_session_opts<'r>(
         ));
     }
 
-    // Find tightest enclosing expression type for `goto_type_def`.
+    // Find tightest enclosing expression type (and certainty/origin) for `goto_type_def` & hover.
     let mut cursor_expr_ty = cursor_local.as_ref().map(|(_, ty, _, _)| ty.clone());
-    if cursor_expr_ty.is_none() {
+    let mut cursor_certainty = cursor_method
+        .as_ref()
+        .map_or(InferCertainty::Verified, |h| h.certainty);
+    let mut cursor_origin = cursor_method
+        .as_ref()
+        .map_or(InferOrigin::Explicit, |h| h.origin);
+    {
         let mut cur = cursor_parent;
         while cur != u32::MAX && (cur as usize) < tree.nodes.len() {
-            if let Some(t) = ctx.expr_types.get(&cur) {
+            if let Some(&(c, o)) = ctx.expr_certainty.get(&cur) {
+                cursor_certainty = cursor_certainty.join(c);
+                if cursor_origin == InferOrigin::Explicit {
+                    cursor_origin = o;
+                }
+            }
+            if cursor_expr_ty.is_none()
+                && let Some(t) = ctx.expr_types.get(&cur)
+            {
                 cursor_expr_ty = Some(t.clone());
                 break;
             }
@@ -698,6 +804,8 @@ pub(crate) fn analyze_fn_in_tree_with_session_opts<'r>(
         method_calls,
         field_accesses,
         uncertain_norm_offsets,
+        cursor_certainty,
+        cursor_origin,
     })
 }
 

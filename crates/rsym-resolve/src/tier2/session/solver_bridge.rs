@@ -142,21 +142,7 @@ impl<'r> Tier2Session<'r> {
         if !self.materialized_dyn_adts.insert(trait_gid) {
             return;
         }
-        let mut traits_to_impl = Vec::new();
-        let mut visited = FxHashSet::default();
-        let mut queue = std::collections::VecDeque::new();
-        visited.insert(trait_gid);
-        queue.push_back(trait_gid);
-        while let Some(cur) = queue.pop_front() {
-            traits_to_impl.push(cur);
-            if visited.len() < 16 {
-                for sup in self.super_traits_cached(cur) {
-                    if visited.insert(sup) {
-                        queue.push_back(sup);
-                    }
-                }
-            }
-        }
+        let traits_to_impl = self.collect_super_traits_bfs(&[trait_gid], true, 16);
         let adt_gen_len = self.world.adt(adt_id).generics.len();
         for tgid in traits_to_impl {
             let tid = self.intern_trait(tgid);
@@ -459,6 +445,7 @@ impl<'r> Tier2Session<'r> {
                     | "BuildHasher"
                     | "Hasher"
                     | "Allocator"
+                    | "AllocatorNightly"
                     | "Step"
                     | "Error"
             )
@@ -772,6 +759,13 @@ impl<'r> Tier2Session<'r> {
                 } else {
                     (Some(unwrapped), None)
                 }
+            } else if !ty.is_global
+                && ty.path.len() == 1
+                && ty.path[0] == "Global"
+                && ty.args.is_empty()
+                && let Some(global_gid) = self.resolver.find_std_alloc_global_fast(from_crate)
+            {
+                (Some(global_gid), None)
             } else if let Some(raw) = self.resolve_type_fallback_fst(from_crate, ty) {
                 let unwrapped = self
                     .resolver
@@ -927,15 +921,7 @@ impl<'r> Tier2Session<'r> {
                         );
                     }
                     // Also materialize transitive super-traits (`impl<P...> SuperTrait for SynthOpaque<P...>`).
-                    let mut visited = FxHashSet::default();
-                    let mut queue = std::collections::VecDeque::new();
-                    visited.insert(concrete);
-                    for sup in self.super_traits_cached(concrete) {
-                        if visited.insert(sup) {
-                            queue.push_back(sup);
-                        }
-                    }
-                    while let Some(sup_gid) = queue.pop_front() {
+                    for sup_gid in self.collect_super_traits_bfs(&[concrete], false, 16) {
                         let stid = self.intern_trait(sup_gid);
                         let sexpected = self.world.trait_rec(stid).generics.len();
                         let mut sargs = Vec::with_capacity(sexpected.max(1));
@@ -951,13 +937,6 @@ impl<'r> Tier2Session<'r> {
                             Vec::new(),
                             ImplPolarity::Positive,
                         );
-                        if visited.len() < 16 {
-                            for next in self.super_traits_cached(sup_gid) {
-                                if visited.insert(next) {
-                                    queue.push_back(next);
-                                }
-                            }
-                        }
                     }
                 }
                 let use_args: Vec<WorldArg> = used_params
@@ -1502,18 +1481,43 @@ impl<'r> Tier2Session<'r> {
             loaded_count += 1;
         }
 
-        // Propagate cached blanket-impl dependency traits (`ToString -> Display`,
-        // `AsyncWriteExt -> AsyncWrite`, `ToOwned -> Clone`, `StreamExt -> Stream`) for newly
-        // requested `target_heads` at depth 0 ONLY (single hop, bounded memory)!
+        // Propagate cached blanket-impl (`""`) and already-loaded generic-wrapper (`h`) dependency
+        // traits (`ToString -> Display`, `AsyncWriteExt -> AsyncWrite`, `Blocking<T: Write>`,
+        // `Range<A: Step>`) for newly requested `target_heads` at depth 0 ONLY (bounded memory)!
         let new_heads: Vec<String> = heads_to_load
             .into_iter()
             .filter(|h| !h.is_empty())
             .collect();
-        if depth == 0
-            && !new_heads.is_empty()
-            && let Some(deps) = self.trait_dep_traits.get(&trait_id).cloned()
-        {
-            for (dep_tid, dep_name) in deps {
+        if depth == 0 && !new_heads.is_empty() {
+            let mut dep_list: Vec<(TyDefId, String)> = Vec::new();
+            if let Some(deps) = self.trait_dep_traits.get(&(trait_id, String::new())) {
+                dep_list.extend(deps.iter().cloned());
+            }
+            for h in target_heads {
+                if !h.is_empty()
+                    && let Some(deps) = self.trait_dep_traits.get(&(trait_id, h.clone()))
+                {
+                    for d in deps {
+                        if !dep_list.iter().any(|(t, _)| *t == d.0) {
+                            dep_list.push(d.clone());
+                        }
+                    }
+                }
+            }
+            // Also propagate direct super-traits of `trait_id` (e.g. `Copy: Clone`, `Eq: PartialEq`,
+            // `Ord: PartialOrd + Eq`) so `rustc_next_trait_solver` can satisfy super-predicates
+            // on newly loaded heads (e.g. `impl<T: Copy> Cell<T>` for `#[derive(Copy, Clone)]`).
+            if let Some(&tg) = self.trait_rev.get(&trait_id) {
+                for sup_gid in self.super_traits_cached(tg) {
+                    if let Some(sinfo) = self.resolver.def_info(sup_gid, self.overlay) {
+                        let stid = self.intern_trait(sup_gid);
+                        if stid != trait_id && !dep_list.iter().any(|(t, _)| *t == stid) {
+                            dep_list.push((stid, sinfo.name));
+                        }
+                    }
+                }
+            }
+            for (dep_tid, dep_name) in dep_list {
                 if dep_tid != trait_id {
                     self.ensure_impls_loaded(dep_tid, &dep_name, &new_heads, 1);
                 }
@@ -1712,14 +1716,30 @@ impl<'r> Tier2Session<'r> {
             }
         }
 
-        // Record single-hop blanket-impl base traits (`impl<T: Display + ?Sized> ToString for T`,
-        // `impl<T: AsyncWrite + ?Sized> AsyncWriteExt for T`) while excluding ubiquitous marker /
-        // conversion hub traits so `MockWorld` memory stays tightly bounded (<= 15 MiB)!
+        // Record single-hop blanket-impl (`""`) and generic-wrapper (`self_head`) base traits
+        // (`ToString -> Display`, `AsyncWriteExt -> AsyncWrite`, `Blocking<T: Write>`,
+        // `Range<A: Step>`) while excluding ubiquitous marker/conversion hub traits so
+        // `MockWorld` memory stays tightly bounded (<= 15 MiB)!
         let is_blanket_impl = self_ty_expr.path.len() == 1
             && !self_ty_expr.is_global
             && param_map.contains_key(&self_ty_expr.path[0]);
-        if is_blanket_impl && !dep_traits.is_empty() {
-            let entry = self.trait_dep_traits.entry(trait_id).or_default();
+        let dep_head_key: Option<String> = if is_blanket_impl {
+            Some(String::new())
+        } else if !param_map.is_empty() {
+            self_ty_expr
+                .head_name()
+                .filter(|h| !h.is_empty() && !param_map.contains_key(*h))
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(head_key) = dep_head_key
+            && !dep_traits.is_empty()
+        {
+            let entry = self
+                .trait_dep_traits
+                .entry((trait_id, head_key))
+                .or_default();
             for (dtid, dname) in &dep_traits {
                 if entry.len() >= 4 {
                     break;
@@ -3087,6 +3107,216 @@ mod certainty_tests {
         );
         assert_eq!(res_maybe.ty.head_name(), Some("Wrap"));
         assert!(session.had_uncertain_norm());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_vs_warm_method_probe_cache_preserves_uncertain_certainty() {
+        use std::fs;
+
+        let dir =
+            std::env::temp_dir().join(format!("rsym_cold_warm_probe_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"cw_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let src = r#"
+pub trait Deref {
+    type Target;
+}
+pub trait Inner {
+    type Val;
+}
+pub struct Amb;
+pub struct Wrap<T>(pub T);
+impl<T> Wrap<T> {
+    pub fn ping(&self) -> u32 { 1 }
+}
+pub struct Holder;
+impl Deref for Holder {
+    type Target = Wrap<Amb>;
+}
+pub fn two_calls(h: Holder) -> u32 {
+    let a = h.ping();
+    let b = h.ping();
+    a + b
+}
+pub fn second_fn_call(h: Holder) -> u32 {
+    h.ping()
+}
+"#;
+        let lib_rs = dir.join("src/lib.rs");
+        fs::write(&lib_rs, src).unwrap();
+        let world_path = dir.join("world.ridx");
+        rsym_index::index_workspace(&rsym_index::IndexOptions {
+            manifest_path: dir.join("Cargo.toml"),
+            world_path: world_path.clone(),
+            shards_dir: dir.join("shards"),
+            include_std: false,
+            threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let eng = NavEngine::open(&world_path).unwrap();
+        let mut session = Tier2Session::new(&eng.resolver, None);
+        // Wire `impl Deref for Holder { type Target = Wrap<<Amb as Inner>::Val>; }` with two
+        // overlapping `impl Inner for Amb` in `session.world` so `Deref::Target` yields a genuine
+        // `NormCertainty::Maybe` deep normalization!
+        let resolve_gid = |name: &str| {
+            eng.resolver.resolve_path_with_overlay(
+                0,
+                crate::module_tree::MOD_ROOT,
+                &[],
+                None,
+                &[name],
+                false,
+                0,
+                None,
+            )[0]
+        };
+        let adt_holder = session.intern_adt(resolve_gid("Holder"));
+        let adt_amb = session.intern_adt(resolve_gid("Amb"));
+        let adt_wrap = session.intern_adt(resolve_gid("Wrap"));
+        let tr_deref = session.get_or_create_lang_trait(
+            0,
+            crate::module_tree::MOD_ROOT,
+            "Deref",
+            Some("Target"),
+        );
+        let assoc_target = session.ensure_trait_assoc(tr_deref, "Target");
+        let tr_inner = session.intern_trait(resolve_gid("Inner"));
+        let assoc_val = session.ensure_trait_assoc(tr_inner, "Val");
+
+        let w_amb = WorldTy::Adt(adt_amb, vec![]);
+        for out_wty in [WorldTy::Bool, WorldTy::Char] {
+            let imp = session.world.add_impl(
+                tr_inner,
+                vec![],
+                WorldTraitRef {
+                    trait_id: tr_inner,
+                    args: vec![WorldArg::Ty(w_amb.clone())],
+                },
+                vec![],
+                ImplPolarity::Positive,
+            );
+            session
+                .world
+                .add_impl_assoc_ty(imp, assoc_val, "Val", vec![], out_wty);
+        }
+        let nested_proj = WorldTy::Projection {
+            assoc_def_id: assoc_val,
+            args: vec![WorldArg::Ty(w_amb)],
+        };
+        let imp_deref = session.world.add_impl(
+            tr_deref,
+            vec![],
+            WorldTraitRef {
+                trait_id: tr_deref,
+                args: vec![WorldArg::Ty(WorldTy::Adt(adt_holder, vec![]))],
+            },
+            vec![],
+            ImplPolarity::Positive,
+        );
+        session.world.add_impl_assoc_ty(
+            imp_deref,
+            assoc_target,
+            "Target",
+            vec![],
+            WorldTy::Adt(adt_wrap, vec![WorldArg::Ty(nested_proj)]),
+        );
+        session
+            .loaded_trait_heads
+            .insert((tr_deref, "Holder".to_owned()));
+        session
+            .loaded_trait_heads
+            .insert((tr_inner, "Amb".to_owned()));
+
+        let mut in_scope = None;
+        let off1 = (src.find("let a = h.ping()").unwrap() + "let a = h.".len()) as u32;
+        let off2 = (src.find("let b = h.ping()").unwrap() + "let b = h.".len()) as u32;
+        let off3 = (src.find("    h.ping()").unwrap() + "    h.".len()) as u32;
+        let tree = crate::syntax_tree::SyntaxTree::build_for_range(src, off1, off3, 2);
+        let scope = crate::tier2::Tier2Scope {
+            crate_id: 0,
+            from_mod: crate::module_tree::MOD_ROOT,
+            inline_path: &[],
+            enclosing_item: None,
+            src,
+        };
+        // 1. Intra-function cold (off1) vs warm `method_probe_cache` (off2):
+        let res = crate::tier2::analyze_fn_in_tree_with_session_opts(
+            &tree,
+            &mut session,
+            &mut in_scope,
+            scope,
+            off1,
+            (off1, off2),
+            true,
+            None,
+        )
+        .expect("analyze two_calls");
+
+        let hit1 = res
+            .method_calls
+            .get(&off1)
+            .and_then(|(_, h)| h.as_ref())
+            .expect("cold hit1 must resolve Wrap::ping");
+        let hit2 = res
+            .method_calls
+            .get(&off2)
+            .and_then(|(_, h)| h.as_ref())
+            .expect("warm hit2 must resolve Wrap::ping");
+        assert_eq!(hit1.method_def, hit2.method_def);
+        assert_eq!(
+            hit1.certainty,
+            crate::tier2::InferCertainty::Uncertain,
+            "cold hit1 must preserve InferCertainty::Uncertain"
+        );
+        assert_eq!(
+            hit2.certainty,
+            crate::tier2::InferCertainty::Uncertain,
+            "warm cached hit2 MUST preserve InferCertainty::Uncertain (not drop it!)"
+        );
+        assert!(
+            res.uncertain_norm_offsets.contains(&off1),
+            "cold off1 must be recorded in uncertain_norm_offsets"
+        );
+        assert!(
+            res.uncertain_norm_offsets.contains(&off2),
+            "warm cached off2 MUST be recorded in uncertain_norm_offsets"
+        );
+
+        // 2. Cross-function warm `deref_chain_cache` (off3 in `second_fn_call`):
+        let res2 = crate::tier2::analyze_fn_in_tree_with_session_opts(
+            &tree,
+            &mut session,
+            &mut in_scope,
+            scope,
+            off3,
+            (off3, off3),
+            true,
+            None,
+        )
+        .expect("analyze second_fn_call");
+        let hit3 = res2
+            .method_calls
+            .get(&off3)
+            .and_then(|(_, h)| h.as_ref())
+            .expect("cross-fn warm deref hit3 must resolve Wrap::ping");
+        assert_eq!(
+            hit3.certainty,
+            crate::tier2::InferCertainty::Uncertain,
+            "cross-fn warm deref_chain_cache hit MUST preserve InferCertainty::Uncertain"
+        );
+        assert!(
+            res2.uncertain_norm_offsets.contains(&off3),
+            "cross-fn warm deref_chain_cache off3 MUST be recorded in uncertain_norm_offsets"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

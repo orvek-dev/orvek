@@ -14,7 +14,7 @@ use crate::engine::{EphemeralLineCache, NavEngine};
 use crate::module_tree::MOD_ROOT;
 use crate::overlay::{DirtyOverlay, is_overlay_def};
 use crate::sig::{parse_impl_header, strip_raw_ident};
-use crate::syntax_tree::SyntaxTree;
+use crate::syntax_tree::{Child, SyntaxTree};
 use crate::types::{GlobalDefId, ResolutionConfidence, ResolvedDef};
 
 use super::{ExternalDocsTarget, QuickActionEdit, StructuralAction};
@@ -1423,39 +1423,24 @@ impl NavEngine {
             if has_guard {
                 continue;
             }
-            let arm_text = src.get(arm_n.byte_start as usize..arm_n.byte_end as usize)?;
-            let pat_text = arm_text.split("=>").next()?.trim();
-            for branch in split_top_level_or_patterns(pat_text) {
-                let mut b = branch.trim();
-                if b.is_empty() {
-                    continue;
-                }
-                // Handle `@` subpatterns (`x @ Color::Red`): inspect the RHS pattern.
-                if let Some((_, rhs)) = b.split_once('@') {
-                    b = rhs.trim();
-                }
-                if is_catchall_match_pattern(b) {
-                    return None;
-                }
-                let irrefutable = variant_payload_is_irrefutable(b);
-                let head = b.split(['(', '{', ' ']).next().unwrap_or("").trim();
-                if let Some((prefix, vname)) = head.rsplit_once("::") {
-                    if !vname.is_empty() {
-                        if irrefutable {
-                            covered.insert(vname.to_owned());
-                        }
-                        if arm_enum_prefix.is_none() {
-                            arm_enum_prefix = Some(prefix.to_owned());
-                        }
-                    }
-                } else if !head.is_empty() && head.chars().next().is_some_and(|c| c.is_uppercase())
-                {
-                    seen_bare_variants.insert(head.to_owned());
-                    if irrefutable {
-                        covered.insert(head.to_owned());
-                    }
-                    has_bare_variant_arm = true;
-                }
+            // Classify the arm's pattern directly on the parsed `SyntaxTree` AST (`OR_PAT`,
+            // `IDENT_PAT`, `WILDCARD_PAT`, `PATH_PAT`, `TUPLE_STRUCT_PAT`, `RECORD_PAT`, etc.).
+            let Some(pat_idx) = arm_n.children.iter().find_map(|&ac| match ac {
+                Child::Node(c) if tree.nodes[c as usize].kind != SyntaxKind::ATTR => Some(c),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if collect_match_arm_pattern_branches(
+                &tree,
+                src,
+                pat_idx,
+                &mut covered,
+                &mut seen_bare_variants,
+                &mut arm_enum_prefix,
+                &mut has_bare_variant_arm,
+            ) {
+                return None;
             }
         }
 
@@ -3080,41 +3065,6 @@ fn extract_type_alias_impl_header(sig: &str, fallback_name: &str) -> String {
     format!("type {fallback_name}")
 }
 
-/// Returns `true` iff a single `match` pattern branch is an irrefutable wildcard (`_`) or
-/// catch-all variable binding (`other`, `_x`, `mut other`, `ref mut other`).
-fn is_catchall_match_pattern(branch: &str) -> bool {
-    let lexed = rsym_parser::LexedStr::new(rsym_parser::Edition::Edition2024, branch);
-    let mut toks: Vec<(SyntaxKind, &str)> = Vec::new();
-    for i in 0..lexed.len() {
-        let k = lexed.kind(i);
-        if matches!(k, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT) {
-            continue;
-        }
-        toks.push((k, lexed.text(i)));
-    }
-    if toks.len() == 1 && toks[0].0 == SyntaxKind::UNDERSCORE {
-        return true;
-    }
-    let mut idx = 0usize;
-    if idx < toks.len() && toks[idx].0 == SyntaxKind::REF_KW {
-        idx += 1;
-    }
-    if idx < toks.len() && toks[idx].0 == SyntaxKind::MUT_KW {
-        idx += 1;
-    }
-    if idx + 1 == toks.len() && toks[idx].0 == SyntaxKind::IDENT {
-        let name = toks[idx].1.strip_prefix("r#").unwrap_or(toks[idx].1);
-        if name
-            .chars()
-            .next()
-            .is_some_and(|c| c == '_' || c.is_lowercase())
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Choose a compile-sound placeholder type for an unimplemented associated type in
 /// `implement_missing_members`:
 /// 1. Parse top-level trait bounds on `type Assoc: Bound1 + Bound2;` and resolve each bound in
@@ -3579,7 +3529,8 @@ impl NavEngine {
                     }
                     if parsed.generics.type_params.is_empty()
                         && sty.args.is_empty()
-                        && !hdr_src.contains('\'')
+                        && (!hdr_src.contains('\'')
+                            || impl_header_self_is_lifetime_universal(hdr_src))
                     {
                         let disp = sty.display_string();
                         if !disp.is_empty() && !impl_candidates.contains(&disp) {
@@ -3823,6 +3774,90 @@ fn extract_struct_field_or_phantom_inner_types(
         out.push(ty_str.to_owned());
     }
     out
+}
+
+/// Returns `true` iff a lifetime-parameterized trait impl header like
+/// `impl<'de> VariantAccess<'de> for UnitVariant` universally implements the trait for a
+/// concrete, lifetime-free `Self` type (`for<'de> UnitVariant: VariantAccess<'de>`), with no
+/// type/const parameters, no `where` clause, no lifetime bounds (`'a: 'b`), no `'static`
+/// pinning, and no repeated lifetime equality constraints (`Trait<'a, 'a>`).
+fn impl_header_self_is_lifetime_universal(hdr_src: &str) -> bool {
+    let lexed = rsym_parser::LexedStr::new(rsym_parser::Edition::Edition2024, hdr_src);
+    let toks: Vec<(SyntaxKind, &str)> = (0..lexed.len())
+        .filter_map(|i| {
+            let k = lexed.kind(i);
+            (!matches!(k, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT))
+                .then_some((k, lexed.text(i)))
+        })
+        .collect();
+    let Some(impl_pos) = toks.iter().position(|(k, _)| *k == SyntaxKind::IMPL_KW) else {
+        return false;
+    };
+    let mut i = impl_pos + 1;
+    let mut declared_lts: Vec<&str> = Vec::new();
+    if toks.get(i).is_some_and(|(k, _)| *k == SyntaxKind::L_ANGLE) {
+        i += 1;
+        while i < toks.len() && toks[i].0 != SyntaxKind::R_ANGLE {
+            match toks[i].0 {
+                SyntaxKind::LIFETIME_IDENT => {
+                    let lt = toks[i].1;
+                    if lt == "'static" || lt == "'_" || declared_lts.contains(&lt) {
+                        return false;
+                    }
+                    declared_lts.push(lt);
+                    i += 1;
+                }
+                SyntaxKind::COMMA => i += 1,
+                _ => return false,
+            }
+        }
+        if toks.get(i).is_none_or(|(k, _)| *k != SyntaxKind::R_ANGLE) {
+            return false;
+        }
+        i += 1;
+    }
+    if declared_lts.is_empty() {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut for_pos = None;
+    for (j, (k, _)) in toks.iter().enumerate().skip(i) {
+        match k {
+            SyntaxKind::L_ANGLE | SyntaxKind::L_PAREN | SyntaxKind::L_BRACK => depth += 1,
+            SyntaxKind::R_ANGLE | SyntaxKind::R_PAREN | SyntaxKind::R_BRACK => depth -= 1,
+            SyntaxKind::WHERE_KW if depth == 0 => return false,
+            SyntaxKind::FOR_KW if depth == 0 && for_pos.is_none() => for_pos = Some(j),
+            _ => {}
+        }
+    }
+    let Some(for_pos) = for_pos else {
+        return false;
+    };
+    let trait_toks = &toks[i..for_pos];
+    let self_toks = &toks[for_pos + 1..];
+    if trait_toks.is_empty() || self_toks.is_empty() {
+        return false;
+    }
+    let mut used_lts: Vec<&str> = Vec::new();
+    for &(k, txt) in trait_toks {
+        if k == SyntaxKind::LIFETIME_IDENT {
+            if !declared_lts.contains(&txt) || used_lts.contains(&txt) {
+                return false;
+            }
+            used_lts.push(txt);
+        }
+    }
+    self_toks.iter().all(|(k, _)| {
+        matches!(
+            k,
+            SyntaxKind::IDENT
+                | SyntaxKind::COLON
+                | SyntaxKind::COLON2
+                | SyntaxKind::SELF_TYPE_KW
+                | SyntaxKind::CRATE_KW
+                | SyntaxKind::SUPER_KW
+        )
+    })
 }
 
 fn strip_leading_field_attrs(mut s: &str) -> &str {
@@ -4119,11 +4154,6 @@ fn default_assoc_type_placeholder(trait_member_sig: &str) -> &'static str {
     }
 }
 
-/// Split a match pattern on top-level `|` tokens (outside `()`, `{}`, `[]`).
-fn split_top_level_or_patterns(pat: &str) -> Vec<&str> {
-    crate::text_scan::split_top_level_byte(pat, b'|', crate::text_scan::TopLevelScanOpts::default())
-}
-
 /// Split a delimiter inner slice on top-level `,` tokens (outside nested `()`, `{}`, `[]`).
 fn split_top_level_commas_str(s: &str) -> Vec<&str> {
     crate::text_scan::split_top_level_byte(
@@ -4136,79 +4166,274 @@ fn split_top_level_commas_str(s: &str) -> Vec<&str> {
     )
 }
 
-/// Returns `true` when `subpat` is an irrefutable sub-pattern (`_`, `..`, `[ref] [mut] x`,
-/// `&[mut] <irrefutable>`, `(<irrefutable>, ...)`, `x @ <irrefutable>`). Rejects constructors
-/// (`Some(...)`, `None`, `Err(...)`), literals (`0`, `true`, `"a"`), ranges, and slice patterns.
-fn subpat_is_irrefutable(subpat: &str) -> bool {
-    let mut p = subpat.trim();
-    if p.is_empty() || p == "_" || p == ".." {
+/// Returns `true` when `IDENT_PAT` is an irrefutable variable binding (`x`, `_x`, `mut x`, `ref y`)
+/// rather than a bare uppercase unit-variant/const path (`None`, `Red`).
+fn ast_ident_pat_is_binding(
+    tree: &crate::syntax_tree::SyntaxTree,
+    src: &str,
+    pat_idx: u32,
+) -> bool {
+    let n = &tree.nodes[pat_idx as usize];
+    let has_binding_kw = n.children.iter().any(|&c| {
+        matches!(
+            c,
+            Child::Tok(t) if matches!(tree.tokens[t as usize].kind, SyntaxKind::REF_KW | SyntaxKind::MUT_KW)
+        )
+    });
+    if has_binding_kw {
         return true;
     }
-    // Strip leading `&` / `&mut`
-    while let Some(rest) = p.strip_prefix('&') {
-        p = rest.trim_start();
-        if let Some(after_mut) = p.strip_prefix("mut")
-            && after_mut
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
-        {
-            p = after_mut.trim_start();
-        }
-    }
-    // Handle `ident @ inner`
-    if let Some((lhs, rhs)) = p.split_once('@') {
-        let lhs_t = lhs.trim();
-        if is_catchall_match_pattern(lhs_t) {
-            return subpat_is_irrefutable(rhs);
-        }
+    let Some(name_node) = tree.find_child(pat_idx, SyntaxKind::NAME) else {
         return false;
-    }
-    if p.starts_with('(') && p.ends_with(')') {
-        let inner = &p[1..p.len() - 1];
-        return split_top_level_commas_str(inner)
-            .into_iter()
-            .all(subpat_is_irrefutable);
-    }
-    is_catchall_match_pattern(p)
+    };
+    let Some(tid) = tree.first_ident_tok(name_node) else {
+        return false;
+    };
+    let ident = crate::sig::strip_raw_ident(tree.tok_text(src, tid));
+    ident
+        .chars()
+        .next()
+        .is_some_and(|c| c == '_' || c.is_lowercase())
 }
 
-/// Returns `true` when an enum-variant arm pattern (`Foo::Bar`, `Foo::Bar(a, _)`,
-/// `Foo::Bar { x, ref y }`, `Foo::Bar { .. }`) covers ALL values of that variant
-/// (i.e. contains no refutable sub-patterns like `Error::Glob { glob: Some(ref g), ref err }`).
-fn variant_payload_is_irrefutable(branch: &str) -> bool {
-    let b = branch.trim();
-    let Some(delim_pos) = b.find(['(', '{']) else {
-        return true;
-    };
-    let open = b.as_bytes()[delim_pos];
-    let close = if open == b'(' { b')' } else { b'}' };
-    if b.as_bytes().last() != Some(&close) {
-        return false;
-    }
-    let inner = b[delim_pos + 1..b.len() - 1].trim();
-    if inner.is_empty() || inner == ".." {
-        return true;
-    }
-    if open == b'(' {
-        return split_top_level_commas_str(inner)
-            .into_iter()
-            .all(subpat_is_irrefutable);
-    }
-    // Struct variant `{ field: pat, shorthand, ref mut x, .. }`
-    for field in split_top_level_commas_str(inner) {
-        if field == ".." {
-            continue;
-        }
-        if let Some((_, subpat)) = field.split_once(':') {
-            if !subpat_is_irrefutable(subpat) {
-                return false;
+/// Syntax-tree irrefutability check for sub-patterns inside enum variant payloads (`_`, `..`,
+/// `[ref] [mut] x`, `&[mut] <irrefutable>`, `(<irrefutable>, ...)`, `x @ <irrefutable>`).
+/// Conservatively returns `false` for nominal constructors (`Some(...)`, `None`, `Err(...)`),
+/// literals, ranges, slice patterns, and macros so `fill_match_arms` never drops required arms.
+fn ast_pat_is_irrefutable(tree: &crate::syntax_tree::SyntaxTree, src: &str, pat_idx: u32) -> bool {
+    let n = &tree.nodes[pat_idx as usize];
+    match n.kind {
+        SyntaxKind::WILDCARD_PAT | SyntaxKind::REST_PAT => true,
+        SyntaxKind::PAREN_PAT | SyntaxKind::REF_PAT | SyntaxKind::BOX_PAT => n
+            .children
+            .iter()
+            .find_map(|&c| match c {
+                Child::Node(cid) if tree.nodes[cid as usize].kind != SyntaxKind::ATTR => Some(cid),
+                _ => None,
+            })
+            .is_some_and(|inner| ast_pat_is_irrefutable(tree, src, inner)),
+        SyntaxKind::IDENT_PAT => {
+            if let Some(sub) = n.children.iter().find_map(|&c| match c {
+                Child::Node(cid)
+                    if !matches!(
+                        tree.nodes[cid as usize].kind,
+                        SyntaxKind::NAME | SyntaxKind::ATTR
+                    ) =>
+                {
+                    Some(cid)
+                }
+                _ => None,
+            }) {
+                ast_pat_is_irrefutable(tree, src, sub)
+            } else {
+                ast_ident_pat_is_binding(tree, src, pat_idx)
             }
-        } else if !is_catchall_match_pattern(field) {
-            return false;
         }
+        SyntaxKind::TUPLE_PAT => n
+            .children
+            .iter()
+            .filter_map(|&c| match c {
+                Child::Node(cid) if tree.nodes[cid as usize].kind != SyntaxKind::ATTR => Some(cid),
+                _ => None,
+            })
+            .all(|el| ast_pat_is_irrefutable(tree, src, el)),
+        SyntaxKind::OR_PAT => n
+            .children
+            .iter()
+            .filter_map(|&c| match c {
+                Child::Node(cid) if tree.nodes[cid as usize].kind != SyntaxKind::ATTR => Some(cid),
+                _ => None,
+            })
+            .any(|br| ast_pat_is_irrefutable(tree, src, br)),
+        _ => false,
     }
-    true
+}
+
+/// Extract `(optional_prefix, variant_name)` from a `PATH` AST node inside a match arm pattern.
+fn extract_pat_path_prefix_and_variant(
+    tree: &crate::syntax_tree::SyntaxTree,
+    src: &str,
+    path_idx: u32,
+) -> Option<(Option<String>, String)> {
+    let raw = tree.node_text(src, path_idx);
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    if let Some((prefix, vname)) = compact.rsplit_once("::") {
+        if !vname.is_empty() {
+            return Some((Some(prefix.to_owned()), vname.to_owned()));
+        }
+        return None;
+    }
+    Some((None, compact))
+}
+
+/// Walk a `MATCH_ARM` pattern AST node (`OR_PAT`, `@` bindings, `PATH_PAT`, `TUPLE_STRUCT_PAT`,
+/// `RECORD_PAT`, etc.), recording irrefutably-covered enum variants. Returns `true` if any branch
+/// is an irrefutable catch-all (`_`, `other`, `&x`, `..`) so `fill_match_arms` should bail out.
+fn collect_match_arm_pattern_branches(
+    tree: &crate::syntax_tree::SyntaxTree,
+    src: &str,
+    pat_idx: u32,
+    covered: &mut FxHashSet<String>,
+    seen_bare_variants: &mut FxHashSet<String>,
+    arm_enum_prefix: &mut Option<String>,
+    has_bare_variant_arm: &mut bool,
+) -> bool {
+    let n = &tree.nodes[pat_idx as usize];
+    match n.kind {
+        SyntaxKind::WILDCARD_PAT | SyntaxKind::REST_PAT => true,
+        SyntaxKind::OR_PAT => n.children.iter().any(|&c| match c {
+            Child::Node(cid) if tree.nodes[cid as usize].kind != SyntaxKind::ATTR => {
+                collect_match_arm_pattern_branches(
+                    tree,
+                    src,
+                    cid,
+                    covered,
+                    seen_bare_variants,
+                    arm_enum_prefix,
+                    has_bare_variant_arm,
+                )
+            }
+            _ => false,
+        }),
+        SyntaxKind::PAREN_PAT | SyntaxKind::REF_PAT | SyntaxKind::BOX_PAT => n
+            .children
+            .iter()
+            .find_map(|&c| match c {
+                Child::Node(cid) if tree.nodes[cid as usize].kind != SyntaxKind::ATTR => Some(cid),
+                _ => None,
+            })
+            .is_some_and(|inner| {
+                collect_match_arm_pattern_branches(
+                    tree,
+                    src,
+                    inner,
+                    covered,
+                    seen_bare_variants,
+                    arm_enum_prefix,
+                    has_bare_variant_arm,
+                )
+            }),
+        SyntaxKind::IDENT_PAT => {
+            if let Some(sub) = n.children.iter().find_map(|&c| match c {
+                Child::Node(cid)
+                    if !matches!(
+                        tree.nodes[cid as usize].kind,
+                        SyntaxKind::NAME | SyntaxKind::ATTR
+                    ) =>
+                {
+                    Some(cid)
+                }
+                _ => None,
+            }) {
+                return collect_match_arm_pattern_branches(
+                    tree,
+                    src,
+                    sub,
+                    covered,
+                    seen_bare_variants,
+                    arm_enum_prefix,
+                    has_bare_variant_arm,
+                );
+            }
+            if ast_ident_pat_is_binding(tree, src, pat_idx) {
+                return true;
+            }
+            if let Some(name_node) = tree.find_child(pat_idx, SyntaxKind::NAME)
+                && let Some(tid) = tree.first_ident_tok(name_node)
+            {
+                let vname = tree.tok_text(src, tid);
+                if vname.chars().next().is_some_and(|c| c.is_uppercase()) {
+                    seen_bare_variants.insert(vname.to_owned());
+                    covered.insert(vname.to_owned());
+                    *has_bare_variant_arm = true;
+                }
+            }
+            false
+        }
+        SyntaxKind::PATH_PAT | SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::RECORD_PAT => {
+            let Some(path_node) = tree.find_child(pat_idx, SyntaxKind::PATH) else {
+                return false;
+            };
+            let Some((prefix_opt, vname)) =
+                extract_pat_path_prefix_and_variant(tree, src, path_node)
+            else {
+                return false;
+            };
+            let irrefutable = match n.kind {
+                SyntaxKind::PATH_PAT => true,
+                SyntaxKind::TUPLE_STRUCT_PAT => n
+                    .children
+                    .iter()
+                    .filter_map(|&c| match c {
+                        Child::Node(cid)
+                            if !matches!(
+                                tree.nodes[cid as usize].kind,
+                                SyntaxKind::PATH | SyntaxKind::ATTR
+                            ) =>
+                        {
+                            Some(cid)
+                        }
+                        _ => None,
+                    })
+                    .all(|arg| ast_pat_is_irrefutable(tree, src, arg)),
+                SyntaxKind::RECORD_PAT => tree
+                    .find_child(pat_idx, SyntaxKind::RECORD_PAT_FIELD_LIST)
+                    .is_none_or(|fl| {
+                        tree.nodes[fl as usize]
+                            .children
+                            .iter()
+                            .filter_map(|&c| match c {
+                                Child::Node(cid) => Some(cid),
+                                _ => None,
+                            })
+                            .all(|field_or_rest| {
+                                let fk = tree.nodes[field_or_rest as usize].kind;
+                                if matches!(fk, SyntaxKind::REST_PAT | SyntaxKind::ATTR) {
+                                    return true;
+                                }
+                                if fk != SyntaxKind::RECORD_PAT_FIELD {
+                                    return ast_pat_is_irrefutable(tree, src, field_or_rest);
+                                }
+                                // `RECORD_PAT_FIELD` contains either `NAME_REF : <pat>` or shorthand `IDENT_PAT`.
+                                let mut saw_pat = false;
+                                for &fc in &tree.nodes[field_or_rest as usize].children {
+                                    if let Child::Node(fcid) = fc {
+                                        let fck = tree.nodes[fcid as usize].kind;
+                                        if matches!(fck, SyntaxKind::NAME_REF | SyntaxKind::ATTR) {
+                                            continue;
+                                        }
+                                        saw_pat = true;
+                                        if !ast_pat_is_irrefutable(tree, src, fcid) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                saw_pat
+                            })
+                    }),
+                _ => false,
+            };
+            if let Some(prefix) = prefix_opt {
+                if irrefutable {
+                    covered.insert(vname);
+                }
+                if arm_enum_prefix.is_none() {
+                    *arm_enum_prefix = Some(prefix);
+                }
+            } else if vname.chars().next().is_some_and(|c| c.is_uppercase()) {
+                seen_bare_variants.insert(vname.clone());
+                if irrefutable {
+                    covered.insert(vname);
+                }
+                *has_bare_variant_arm = true;
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Compute the semantic byte offset to query `goto_type_def` for a `match` scrutinee expression,

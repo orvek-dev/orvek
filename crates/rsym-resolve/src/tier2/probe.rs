@@ -132,11 +132,16 @@ impl<'r> Tier2Session<'r> {
         let cache_key =
             can_cache.then(|| (from_crate, from_mod, enclosing_item, start_ty.cache_key()));
         if let Some(ref k) = cache_key
-            && let Some(cached) = self.deref_chain_cache.get(k)
+            && let Some((cached, cached_uncertain)) = self.deref_chain_cache.get(k)
         {
+            if *cached_uncertain {
+                self.set_uncertain_norm(true);
+            }
             return cached.clone();
         }
 
+        let prev_uncertain = self.had_uncertain_norm();
+        self.set_uncertain_norm(false);
         let mut chain = Vec::new();
         let mut seen: FxHashSet<(String, Option<(u16, u32)>)> = FxHashSet::default();
         let mut cur = start_ty.clone();
@@ -354,8 +359,11 @@ impl<'r> Tier2Session<'r> {
 
             break;
         }
+        let chain_uncertain = self.had_uncertain_norm();
+        self.set_uncertain_norm(prev_uncertain || chain_uncertain);
         if let Some(k) = cache_key {
-            self.deref_chain_cache.insert(k, chain.clone());
+            self.deref_chain_cache
+                .insert(k, (chain.clone(), chain_uncertain));
         }
         chain
     }
@@ -495,13 +503,12 @@ impl<'r> Tier2Session<'r> {
                         for (k, v) in &unref_step.assoc_bindings {
                             subst.insert(format!("Self::{k}"), v.clone());
                         }
-                        return Some(MethodProbeHit {
-                            method_def: mdef,
-                            trait_def: Some(td),
-                            receiver_step_ty: step_ty.clone(),
+                        return Some(MethodProbeHit::verified(
+                            mdef,
+                            Some(td),
+                            step_ty.clone(),
                             subst,
-                            ambiguous_defs: Vec::new(),
-                        });
+                        ));
                     }
                     if visited_t.len() < 16 {
                         for sup in self.super_traits_cached(td) {
@@ -790,13 +797,12 @@ impl<'r> Tier2Session<'r> {
                                                             mapped,
                                                         );
                                                     }
-                                                    return Some(MethodProbeHit {
-                                                        method_def: mdef,
-                                                        trait_def: Some(btd),
-                                                        receiver_step_ty: step_ty.clone(),
+                                                    return Some(MethodProbeHit::verified(
+                                                        mdef,
+                                                        Some(btd),
+                                                        step_ty.clone(),
                                                         subst,
-                                                        ambiguous_defs: Vec::new(),
-                                                    });
+                                                    ));
                                                 }
                                             }
                                             extra.push(sb);
@@ -845,13 +851,12 @@ impl<'r> Tier2Session<'r> {
                                     subst.insert(gp.name.clone(), arg.clone());
                                 }
                             }
-                            bound_hits.push(MethodProbeHit {
-                                method_def: mdef,
-                                trait_def: Some(td),
-                                receiver_step_ty: step_ty.clone(),
+                            bound_hits.push(MethodProbeHit::verified(
+                                mdef,
+                                Some(td),
+                                step_ty.clone(),
                                 subst,
-                                ambiguous_defs: Vec::new(),
-                            });
+                            ));
                         }
                     }
                 }
@@ -1422,13 +1427,12 @@ impl<'r> Tier2Session<'r> {
                     unresolved_placeholders,
                 ) {
                     subst.insert("Self".to_owned(), unref_step.clone());
-                    return Some(MethodProbeHit {
-                        method_def: mgid,
-                        trait_def: None,
-                        receiver_step_ty: unref_step.clone(),
+                    return Some(MethodProbeHit::verified(
+                        mgid,
+                        None,
+                        unref_step.clone(),
                         subst,
-                        ambiguous_defs: Vec::new(),
-                    });
+                    ));
                 }
             }
         }
@@ -1630,13 +1634,12 @@ impl<'r> Tier2Session<'r> {
                 unresolved_placeholders,
             ) {
                 subst.insert("Self".to_owned(), unref_step.clone());
-                return Some(MethodProbeHit {
-                    method_def: *mgid,
-                    trait_def: None,
-                    receiver_step_ty: unref_step.clone(),
+                return Some(MethodProbeHit::verified(
+                    *mgid,
+                    None,
+                    unref_step.clone(),
                     subst,
-                    ambiguous_defs: Vec::new(),
-                });
+                ));
             }
         }
 
@@ -1665,13 +1668,12 @@ impl<'r> Tier2Session<'r> {
             if !has_bounds && self_args_all_params {
                 let mut subst = FxHashMap::default();
                 subst.insert("Self".to_owned(), unref_step.clone());
-                return Some(MethodProbeHit {
-                    method_def: mgid,
-                    trait_def: None,
-                    receiver_step_ty: unref_step.clone(),
+                return Some(MethodProbeHit::verified(
+                    mgid,
+                    None,
+                    unref_step.clone(),
                     subst,
-                    ambiguous_defs: Vec::new(),
-                });
+                ));
             }
         }
 
@@ -1753,16 +1755,15 @@ impl<'r> Tier2Session<'r> {
             let mut subst = FxHashMap::default();
             subst.insert("Self".to_owned(), step_ty.clone());
             subst.insert("T".to_owned(), pointee);
-            return Some(MethodProbeHit {
-                method_def: GlobalDefId {
+            return Some(MethodProbeHit::verified(
+                GlobalDefId {
                     crate_id: icid,
                     local_def: cidx,
                 },
-                trait_def: None,
-                receiver_step_ty: step_ty.clone(),
+                None,
+                step_ty.clone(),
                 subst,
-                ambiguous_defs: Vec::new(),
-            });
+            ));
         }
         None
     }
@@ -1925,6 +1926,41 @@ impl<'r> Tier2Session<'r> {
         let supers = self.resolver.trait_super_traits(trait_gid, self.overlay);
         self.super_traits_cache.insert(trait_gid, supers.clone());
         supers
+    }
+
+    /// Bounded BFS over transitive `GlobalDefId` super-traits starting from `seeds`.
+    /// When `include_seeds` is true, the seed traits themselves appear first in BFS order.
+    pub(super) fn collect_super_traits_bfs(
+        &mut self,
+        seeds: &[GlobalDefId],
+        include_seeds: bool,
+        max_visited: usize,
+    ) -> Vec<GlobalDefId> {
+        let mut out = Vec::new();
+        let mut visited: FxHashSet<GlobalDefId> = FxHashSet::default();
+        let mut queue: VecDeque<GlobalDefId> = VecDeque::new();
+        for &s in seeds {
+            if visited.insert(s) {
+                if include_seeds {
+                    out.push(s);
+                }
+                queue.push_back(s);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if visited.len() >= max_visited {
+                break;
+            }
+            for sup in self.super_traits_cached(cur) {
+                if visited.insert(sup) {
+                    out.push(sup);
+                    if visited.len() < max_visited {
+                        queue.push_back(sup);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Zero-allocation fast pre-check: returns `true` iff `root_trait` (or its transitive
@@ -2451,6 +2487,7 @@ impl<'r> Tier2Session<'r> {
                 "Step",
                 "Pattern",
                 "Allocator",
+                "AllocatorNightly",
                 "GlobalAlloc",
                 "ToSocketAddrs",
                 "AsFd",
@@ -2651,27 +2688,9 @@ impl<'r> Tier2Session<'r> {
         for (_, trait_gid_opt) in in_scope_traits {
             if let Some(tgid) = *trait_gid_opt {
                 allowed_crates.insert(tgid.crate_id);
-                let mut supers = Vec::new();
-                let mut visited = FxHashSet::default();
-                let mut queue = VecDeque::new();
-                visited.insert(tgid);
-                for sup in self.super_traits_cached(tgid) {
-                    if visited.insert(sup) {
-                        allowed_crates.insert(sup.crate_id);
-                        supers.push(sup);
-                        queue.push_back(sup);
-                    }
-                }
-                while let Some(cur) = queue.pop_front() {
-                    if visited.len() < 16 {
-                        for sup in self.super_traits_cached(cur) {
-                            if visited.insert(sup) {
-                                allowed_crates.insert(sup.crate_id);
-                                supers.push(sup);
-                                queue.push_back(sup);
-                            }
-                        }
-                    }
+                let supers = self.collect_super_traits_bfs(&[tgid], false, 16);
+                for &sup in &supers {
+                    allowed_crates.insert(sup.crate_id);
                 }
                 expanded_supers.push(supers);
             } else {
@@ -2952,8 +2971,9 @@ impl<'r> Tier2Session<'r> {
 
             // Try proving `unref_step: Trait`, `&unref_step: Trait`, `&mut unref_step: Trait`!
             let mut proved_maybe = false;
+            let mut proved_cand_idx: Option<usize> = None;
             if !proved_yes {
-                for w in &candidates_wty {
+                for (ci, w) in candidates_wty.iter().enumerate() {
                     match self.prove_trait_goal_existential(
                         &param_env.world_clauses,
                         w,
@@ -2961,6 +2981,7 @@ impl<'r> Tier2Session<'r> {
                     ) {
                         Some(Certainty::Yes) => {
                             proved_yes = true;
+                            proved_cand_idx = Some(ci);
                             break;
                         }
                         Some(Certainty::Maybe(_)) => {
@@ -3161,13 +3182,8 @@ impl<'r> Tier2Session<'r> {
                 clean_method,
             ) {
                 subst.insert("Self".to_owned(), eff_unref.clone());
-                let hit = MethodProbeHit {
-                    method_def: override_gid,
-                    trait_def: Some(trait_gid),
-                    receiver_step_ty: step_ty.clone(),
-                    subst,
-                    ambiguous_defs: Vec::new(),
-                };
+                let hit =
+                    MethodProbeHit::verified(override_gid, Some(trait_gid), step_ty.clone(), subst);
                 if !self.check_trait_ambiguity {
                     return Some(hit);
                 }
@@ -3184,18 +3200,34 @@ impl<'r> Tier2Session<'r> {
             }
 
             let mut subst = FxHashMap::default();
-            subst.insert("Self".to_owned(), unref_step.clone());
+            // When `&unref_step` (`ci == 1`) or `&mut unref_step` (`ci == 2`) proved the trait
+            // while `unref_step` itself did NOT (e.g. `impl AsyncBufRead for &[u8]`), preserve that
+            // reference layer on `Self` so methods returning `Lines<Self>` / `Take<Self>` produce
+            // `Lines<&[u8]>` / `Take<&[u8]>` instead of un-reified `Lines<[u8]>`!
+            let effective_self_ty = match proved_cand_idx {
+                Some(1) => {
+                    let mut s = unref_step.clone();
+                    s.push_outer_wrapper(crate::sig::OuterWrapper::SharedRef);
+                    s
+                }
+                Some(2) => {
+                    let mut s = unref_step.clone();
+                    s.push_outer_wrapper(crate::sig::OuterWrapper::MutableRef);
+                    s
+                }
+                _ => unref_step.clone(),
+            };
+            subst.insert("Self".to_owned(), effective_self_ty);
             self.bind_generic_trait_default_args(
                 from_crate, from_mod, param_env, trait_name, trait_gid, unref_step, ty_def,
                 ty_head, &mut subst,
             );
-            let hit = MethodProbeHit {
-                method_def: default_method_gid,
-                trait_def: Some(trait_gid),
-                receiver_step_ty: step_ty.clone(),
+            let hit = MethodProbeHit::verified(
+                default_method_gid,
+                Some(trait_gid),
+                step_ty.clone(),
                 subst,
-                ambiguous_defs: Vec::new(),
-            };
+            );
             if !self.check_trait_ambiguity {
                 return Some(hit);
             }

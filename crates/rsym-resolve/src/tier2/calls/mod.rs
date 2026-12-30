@@ -473,6 +473,25 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             }) = parsed_callee
             {
                 let segs: Vec<&str> = seg_owned.iter().map(String::as_str).collect();
+                // Function-local inherent associated function (`MyActorHandle::new()`):
+                if !is_global
+                    && segs.len() == 2
+                    && let Some(fsig) = self.lookup_local_impl_fn(segs[0], segs[1])
+                {
+                    let mut self_ty = TypeExpr::simple(segs[0]);
+                    self_ty.args = qual_type_args.clone();
+                    let mut call_subst = FxHashMap::default();
+                    call_subst.insert("Self".to_owned(), self_ty);
+                    return self.infer_fn_call_return_with_subst(
+                        &fsig,
+                        &[],
+                        &mut call_subst,
+                        &turbo_args,
+                        &arg_nodes,
+                        expected,
+                        None,
+                    );
+                }
                 // Function-local enum tuple-variant constructor (`Opt::Command1(c1)`):
                 if !is_global
                     && segs.len() == 2
@@ -1014,16 +1033,21 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                                 if matches!(impl_cname, "core" | "alloc" | "std" | "hashbrown") {
                                     for gp in &fimpl.generics.type_params {
                                         let is_alloc_param =
-                                            gp.bounds
-                                                .iter()
-                                                .any(|b| b.head_name() == Some("Allocator"))
-                                                || fimpl.generics.where_preds.iter().any(|wp| {
-                                                    wp.bounded_ty.path.len() == 1
-                                                        && wp.bounded_ty.path[0] == gp.name
-                                                        && wp.bounds.iter().any(|b| {
-                                                            b.head_name() == Some("Allocator")
-                                                        })
-                                                });
+                                            gp.bounds.iter().any(|b| {
+                                                matches!(
+                                                    b.head_name(),
+                                                    Some("Allocator" | "AllocatorNightly")
+                                                )
+                                            }) || fimpl.generics.where_preds.iter().any(|wp| {
+                                                wp.bounded_ty.path.len() == 1
+                                                    && wp.bounded_ty.path[0] == gp.name
+                                                    && wp.bounds.iter().any(|b| {
+                                                        matches!(
+                                                            b.head_name(),
+                                                            Some("Allocator" | "AllocatorNightly")
+                                                        )
+                                                    })
+                                            });
                                         if is_alloc_param {
                                             let already_concrete =
                                                 call_subst.get(&gp.name).is_some_and(|v| {
@@ -2693,9 +2717,10 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             for &a in &arg_nodes {
                 self.infer_expr(a, None);
             }
-            // Explicit turbofish `.collect::<RetTy>()` (e.g. `par_iter().map(...).collect::<io::Result<Vec<_>>>()`)
-            // pins the output type even when the upstream third-party iterator chain was unresolved,
-            // unblocking downstream `.map_err(|e| ...)` / `?` / method chains!
+            // Speculative name-based fallback: explicit turbofish `.collect::<RetTy>()` with an
+            // unresolved upstream receiver pins a display/ranking type for hover/inlays, but is
+            // tagged `InferCertainty::Speculative` so strict paths (rename / exact refs) never
+            // treat downstream calls on it as verified!
             if method_name == "collect"
                 && let Some(ta) = turbo_args.first()
                 && ta.head_name() != Some("_")
@@ -2705,6 +2730,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     self.from_mod,
                     &self.inline_path,
                     ta.clone(),
+                );
+                self.uncertain_norm_offsets.insert(method_start);
+                self.record_expr_certainty(
+                    nid,
+                    super::InferCertainty::Speculative,
+                    super::InferOrigin::SpeculativeFallback,
                 );
                 return Some(expanded);
             }
@@ -2832,19 +2863,20 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             return Some(chain_ret);
         }
 
-        // Run strict Rust Autoderef + Inherent vs Trait-in-Scope Method Probe (memoized per function)!
+        // Run strict Rust Autoderef + Inherent vs Trait-in-Scope Method Probe (memoized per function,
+        // preserving solver certainty so warm cache hits NEVER drop `InferCertainty::Uncertain`)!
         if self.is_canceled() || self.probe_budget_exhausted() {
             return None;
         }
-        let recv_was_uncertain = self.uncertain_expr_nodes.contains(&recv_node);
+        let recv_cert = self.expr_certainty_of(recv_node);
         let prev_probe_unc = self.session.had_uncertain_norm();
         self.session.set_uncertain_norm(false);
         self.method_probe_count += 1;
-        let mut probe_hit = if !self.collect_inlays
+        let (mut probe_hit, probe_cert) = if !self.collect_inlays
             && method_name == "next"
             && let Some(hit) = self.try_resolve_vec_into_iter_next(recv_node, &rty)
         {
-            Some(hit)
+            (Some(hit), super::InferCertainty::Verified)
         } else if !placeholders_slice.is_empty() {
             let scope = super::ModScope {
                 crate_id: self.crate_id,
@@ -2852,18 +2884,24 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 inline_path: &self.inline_path,
                 enclosing_item: self.enclosing_item,
             };
-            self.session.probe_method_with_placeholders(
+            let hit = self.session.probe_method_with_placeholders(
                 scope,
                 &self.param_env,
                 &rty,
                 &method_name,
                 self.in_scope_traits,
                 placeholders_slice,
-            )
+            );
+            let pcert = if self.session.had_uncertain_norm() {
+                super::InferCertainty::Uncertain
+            } else {
+                super::InferCertainty::Verified
+            };
+            (hit, pcert)
         } else {
             let probe_key = (rty.cache_key(), method_name.clone());
             if let Some(cached) = self.method_probe_cache.get(&probe_key) {
-                cached.clone()
+                (cached.hit.clone(), cached.certainty)
             } else {
                 let scope = super::ModScope {
                     crate_id: self.crate_id,
@@ -2871,35 +2909,76 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     inline_path: &self.inline_path,
                     enclosing_item: self.enclosing_item,
                 };
-                let hit = self.session.probe_method(
+                let mut hit = self.session.probe_method(
                     scope,
                     &self.param_env,
                     &rty,
                     &method_name,
                     self.in_scope_traits,
                 );
-                self.method_probe_cache.insert(probe_key, hit.clone());
-                hit
+                let pcert = if self.session.had_uncertain_norm() {
+                    super::InferCertainty::Uncertain
+                } else {
+                    super::InferCertainty::Verified
+                };
+                if let Some(ref mut h) = hit {
+                    h.certainty = h.certainty.join(pcert);
+                    if pcert == super::InferCertainty::Uncertain {
+                        h.origin = super::InferOrigin::SolverNormalized;
+                    }
+                }
+                self.method_probe_cache.insert(
+                    probe_key,
+                    super::infer::CachedMethodProbe {
+                        hit: hit.clone(),
+                        certainty: pcert,
+                    },
+                );
+                (hit, pcert)
             }
         };
-        let probe_uncertain = self.session.had_uncertain_norm();
-        if recv_was_uncertain || probe_uncertain {
+        let combined_cert = recv_cert.join(probe_cert);
+        if let Some(ref mut h) = probe_hit {
+            h.certainty = h.certainty.join(combined_cert);
+        }
+        if combined_cert != super::InferCertainty::Verified {
             self.uncertain_norm_offsets.insert(method_start);
+            let origin = if combined_cert == super::InferCertainty::Speculative {
+                super::InferOrigin::SpeculativeFallback
+            } else {
+                super::InferOrigin::SolverNormalized
+            };
+            self.record_expr_certainty(nid, combined_cert, origin);
         }
         self.session.set_uncertain_norm(prev_probe_unc);
 
-        // Fallback for function-local ADTs carrying `#[derive(Trait)]` (e.g. `#[derive(Parser)]
-        // struct Opt` inside `#[test] fn` calling `opt.try_update_from(...)` or `opt.clone()`):
-        // resolve methods directly from the derived traits and their transitive super-traits!
+        // Fallback for function-local ADTs: inherent `impl LocalType { fn ... }` methods AND
+        // `#[derive(Trait)]` methods (e.g. `#[derive(Parser)] struct Opt` calling `opt.try_update_from(...)`).
         if probe_hit.is_none() {
             let unref_r = unref_ty(&rty);
-            if !unref_r.is_global
-                && unref_r.path.len() == 1
-                && let Some(ladt) = self.lookup_local_adt(&unref_r.path[0])
-                && !ladt.derives.is_empty()
-            {
-                probe_hit =
-                    self.probe_local_adt_derived_method(&unref_r, &ladt.derives, &method_name);
+            if !unref_r.is_global && unref_r.path.len() == 1 {
+                if let Some(fsig) = self.lookup_local_impl_fn(&unref_r.path[0], &method_name) {
+                    let mut call_subst = FxHashMap::default();
+                    call_subst.insert("Self".to_owned(), unref_r.clone());
+                    let ret = self.infer_fn_call_return_with_subst(
+                        &fsig,
+                        &[],
+                        &mut call_subst,
+                        &turbo_args,
+                        &arg_nodes,
+                        expected,
+                        None,
+                    );
+                    self.method_hits
+                        .insert(method_start, (rty, None, ret.clone()));
+                    return ret;
+                }
+                if let Some(ladt) = self.lookup_local_adt(&unref_r.path[0])
+                    && !ladt.derives.is_empty()
+                {
+                    probe_hit =
+                        self.probe_local_adt_derived_method(&unref_r, &ladt.derives, &method_name);
+                }
             }
         }
 
@@ -2923,6 +3002,9 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 expected,
             )
         {
+            self.expr_certainty
+                .entry(nid)
+                .or_insert((combined_cert, super::InferOrigin::StdCombinator));
             self.method_hits
                 .insert(method_start, (rty, probe_hit, Some(chain_ret.clone())));
             return Some(chain_ret);
@@ -3350,13 +3432,14 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                         .into_iter()
                         .next()
                     {
-                        probe_hit = Some(super::MethodProbeHit {
-                            method_def: field_def,
-                            trait_def: None,
-                            receiver_step_ty: step.clone(),
-                            subst: FxHashMap::default(),
-                            ambiguous_defs: Vec::new(),
-                        });
+                        probe_hit = Some(super::MethodProbeHit::with_certainty(
+                            field_def,
+                            None,
+                            step.clone(),
+                            FxHashMap::default(),
+                            super::InferCertainty::Speculative,
+                            super::InferOrigin::SpeculativeFallback,
+                        ));
                         break;
                     }
                 }
@@ -3812,103 +3895,131 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 }
 
                 // Path C: Ephemeral `ra-ap-rustc_next_trait_solver` `<Self as Trait>::Assoc` normalization
-                // (covers trait default methods & blanket impls whose impl block wasn't directly `impl_parent`).
-                if let (Some(tr_def), Some(st)) = (trait_def, self_ty)
-                    && let Some(tr_info) =
-                        self.session.resolver.def_info(tr_def, self.session.overlay)
-                {
-                    let tid = self.session.intern_trait(tr_def);
-                    if !self.session.world.trait_forbids_assoc_types(tid) {
-                        self.session.ensure_trait_assoc(tid, assoc);
-                        let mut heads = Vec::new();
-                        collect_type_heads(st, &mut heads);
-                        self.session
-                            .ensure_impls_loaded(tid, &tr_info.name, &heads, 0);
-                        let wty = self.session.lower_type_expr(
-                            self.crate_id,
-                            self.from_mod,
-                            &self.inline_path,
-                            self.enclosing_item,
-                            st,
-                            &self.param_env.type_params,
-                        );
-                        if let Some(mut out) = self.session.normalize_assoc_ty(
-                            &self.param_env.world_clauses,
-                            &wty,
-                            tid,
-                            assoc,
-                            &[],
-                            &self.param_env.param_names,
-                        ) {
-                            out.is_ref = ty.is_ref || out.is_ref;
-                            out.is_mut_ref = ty.is_mut_ref || out.is_mut_ref;
-                            return out;
-                        }
-                        // Fallback for `<Pin<&mut F> as Future>::Output` / `<&mut F as Future>::Output`:
-                        // peel `Pin` + `&`/`&mut`/`Box` and check `ParamEnv` bounds or normalize `F::Output`.
-                        if assoc == "Output"
-                            && matches!(tr_info.name.as_str(), "Future" | "IntoFuture")
-                        {
-                            let unref_st = unref_ty(st);
-                            let peeled_owned = if unref_st.head_name() == Some("Pin")
-                                && let Some(pin_arg) = unref_st.args.first()
-                            {
-                                unref_ty(pin_arg).peel_smart_ptr().clone()
-                            } else {
-                                unref_st.peel_smart_ptr().clone()
-                            };
-                            if peeled_owned != *st {
-                                let peeled_owned = self.session.expand_type_alias_in_scope(
-                                    self.crate_id,
-                                    self.from_mod,
-                                    &self.inline_path,
-                                    peeled_owned,
-                                );
-                                if let Some(mut out) = extract_future_output_binding(&peeled_owned)
-                                {
-                                    out.is_ref = ty.is_ref || out.is_ref;
-                                    out.is_mut_ref = ty.is_mut_ref || out.is_mut_ref;
-                                    return out;
-                                }
-                                if peeled_owned.path.len() == 1
-                                    && !peeled_owned.is_global
-                                    && let Some(bounds) =
-                                        self.param_env.bounds_by_param.get(&peeled_owned.path[0])
-                                    && let Some(rhs) = bounds.iter().find_map(|b| {
-                                        b.assoc_bindings
-                                            .iter()
-                                            .find(|(k, _)| k == "Output")
-                                            .map(|(_, v)| v.clone())
-                                    })
-                                {
-                                    let mut out = rhs.substitute_params(subst);
-                                    out.is_ref = ty.is_ref || out.is_ref;
-                                    out.is_mut_ref = ty.is_mut_ref || out.is_mut_ref;
-                                    return out;
-                                }
-                                let mut pheads = Vec::new();
-                                collect_type_heads(&peeled_owned, &mut pheads);
-                                self.session
-                                    .ensure_impls_loaded(tid, &tr_info.name, &pheads, 0);
-                                let pwty = self.session.lower_type_expr(
-                                    self.crate_id,
-                                    self.from_mod,
-                                    &self.inline_path,
-                                    self.enclosing_item,
-                                    &peeled_owned,
-                                    &self.param_env.type_params,
-                                );
-                                if let Some(mut out) = self.session.normalize_assoc_ty(
-                                    &self.param_env.world_clauses,
-                                    &pwty,
-                                    tid,
+                // (covers trait default methods, blanket impls, AND extension supertraits such as
+                // `StreamExt: Stream` -> `Self::Item` or `FutureExt: Future` -> `Self::Output`).
+                if let (Some(tr_def), Some(st)) = (trait_def, self_ty) {
+                    let owner_tr_def = self
+                        .session
+                        .collect_super_traits_bfs(&[tr_def], true, 16)
+                        .into_iter()
+                        .find(|&td| {
+                            !self
+                                .session
+                                .resolver
+                                .find_trait_assoc_item_by_kind(
+                                    td,
                                     assoc,
-                                    &[],
-                                    &self.param_env.param_names,
-                                ) {
-                                    out.is_ref = ty.is_ref || out.is_ref;
-                                    out.is_mut_ref = ty.is_mut_ref || out.is_mut_ref;
-                                    return out;
+                                    |k| k == DefKind::TypeAlias,
+                                    self.session.overlay,
+                                )
+                                .is_empty()
+                        })
+                        .unwrap_or(tr_def);
+                    if let Some(tr_info) = self
+                        .session
+                        .resolver
+                        .def_info(owner_tr_def, self.session.overlay)
+                    {
+                        let tid = self.session.intern_trait(owner_tr_def);
+                        if !self.session.world.trait_forbids_assoc_types(tid) {
+                            self.session.ensure_trait_assoc(tid, assoc);
+                            let mut heads = Vec::new();
+                            collect_type_heads(st, &mut heads);
+                            self.session
+                                .ensure_impls_loaded(tid, &tr_info.name, &heads, 0);
+                            let wty = self.session.lower_type_expr(
+                                self.crate_id,
+                                self.from_mod,
+                                &self.inline_path,
+                                self.enclosing_item,
+                                st,
+                                &self.param_env.type_params,
+                            );
+                            if let Some(mut out) = self.session.normalize_assoc_ty(
+                                &self.param_env.world_clauses,
+                                &wty,
+                                tid,
+                                assoc,
+                                &[],
+                                &self.param_env.param_names,
+                            ) {
+                                out.is_ref = ty.is_ref || out.is_ref;
+                                out.is_mut_ref = ty.is_mut_ref || out.is_mut_ref;
+                                return out;
+                            }
+                            // Fallback for `<Pin<&mut F> as Future>::Output` / `<&mut F as Future>::Output`:
+                            // peel `Pin` + `&`/`&mut`/`Box` and check `ParamEnv` bounds or normalize `F::Output`.
+                            if assoc == "Output"
+                                && matches!(tr_info.name.as_str(), "Future" | "IntoFuture")
+                            {
+                                let unref_st = unref_ty(st);
+                                let peeled_owned = if unref_st.head_name() == Some("Pin")
+                                    && let Some(pin_arg) = unref_st.args.first()
+                                {
+                                    unref_ty(pin_arg).peel_smart_ptr().clone()
+                                } else {
+                                    unref_st.peel_smart_ptr().clone()
+                                };
+                                if peeled_owned != *st {
+                                    let peeled_owned = self.session.expand_type_alias_in_scope(
+                                        self.crate_id,
+                                        self.from_mod,
+                                        &self.inline_path,
+                                        peeled_owned,
+                                    );
+                                    if let Some(mut out) =
+                                        extract_future_output_binding(&peeled_owned)
+                                    {
+                                        out.is_ref = ty.is_ref || out.is_ref;
+                                        out.is_mut_ref = ty.is_mut_ref || out.is_mut_ref;
+                                        return out;
+                                    }
+                                    if peeled_owned.path.len() == 1
+                                        && !peeled_owned.is_global
+                                        && let Some(bounds) = self
+                                            .param_env
+                                            .bounds_by_param
+                                            .get(&peeled_owned.path[0])
+                                        && let Some(rhs) = bounds.iter().find_map(|b| {
+                                            b.assoc_bindings
+                                                .iter()
+                                                .find(|(k, _)| k == "Output")
+                                                .map(|(_, v)| v.clone())
+                                        })
+                                    {
+                                        let mut out = rhs.substitute_params(subst);
+                                        out.is_ref = ty.is_ref || out.is_ref;
+                                        out.is_mut_ref = ty.is_mut_ref || out.is_mut_ref;
+                                        return out;
+                                    }
+                                    let mut pheads = Vec::new();
+                                    collect_type_heads(&peeled_owned, &mut pheads);
+                                    self.session.ensure_impls_loaded(
+                                        tid,
+                                        &tr_info.name,
+                                        &pheads,
+                                        0,
+                                    );
+                                    let pwty = self.session.lower_type_expr(
+                                        self.crate_id,
+                                        self.from_mod,
+                                        &self.inline_path,
+                                        self.enclosing_item,
+                                        &peeled_owned,
+                                        &self.param_env.type_params,
+                                    );
+                                    if let Some(mut out) = self.session.normalize_assoc_ty(
+                                        &self.param_env.world_clauses,
+                                        &pwty,
+                                        tid,
+                                        assoc,
+                                        &[],
+                                        &self.param_env.param_names,
+                                    ) {
+                                        out.is_ref = ty.is_ref || out.is_ref;
+                                        out.is_mut_ref = ty.is_mut_ref || out.is_mut_ref;
+                                        return out;
+                                    }
                                 }
                             }
                         }

@@ -266,6 +266,7 @@ pub(super) enum BoundResult {
 }
 
 pub(super) type FnLocalUsesMap = FxHashMap<String, Vec<(Vec<String>, bool)>>;
+pub(super) type DerefChainCacheKey = (u16, u32, Option<u32>, String);
 
 /// Verified canonical standard library trait identity for special lightweight bound checks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -345,11 +346,12 @@ pub(crate) struct Tier2Session<'r> {
     pub(super) synth_traits: FxHashMap<String, TyDefId>,
     /// `(trait_ty_id, head_key)` pairs already materialized in `SolverWorld` (head_key `""` = blanket loaded).
     pub(super) loaded_trait_heads: FxHashSet<(TyDefId, String)>,
-    /// Dependency traits discovered when materializing blanket impls of `trait_id`
-    /// (e.g. `ToString -> [Display]`, `AsyncWriteExt -> [AsyncWrite]`, `Into -> [From]`) so
-    /// subsequent `ensure_impls_loaded(trait_id, ..., new_heads)` calls ALSO load the dep traits
-    /// for `new_heads` even when `want_blanket == false`!
-    pub(super) trait_dep_traits: FxHashMap<TyDefId, Vec<(TyDefId, String)>>,
+    /// Dependency traits discovered when materializing blanket (`self_head == ""`) or generic
+    /// wrapper (`self_head == "Blocking" | "Range" | ...`) impls of `trait_id` so subsequent
+    /// `ensure_impls_loaded(trait_id, ..., target_heads)` calls ALSO load dep traits for newly
+    /// introduced inner type heads (e.g. `Blocking<Stdout>` after `Blocking<Stderr>`, or
+    /// `Range<u16>` after `Range<usize>`) on a warm `Tier2Session`!
+    pub(super) trait_dep_traits: FxHashMap<(TyDefId, String), Vec<(TyDefId, String)>>,
     /// `(trait_id, impl_or_derived_adt_gid)` so multiple `#[derive(A, B)]` on the same ADT
     /// each materialize into `SolverWorld` independently!
     pub(super) loaded_impl_defs: FxHashSet<(TyDefId, GlobalDefId)>,
@@ -363,8 +365,9 @@ pub(crate) struct Tier2Session<'r> {
     /// Ephemeral per-query unified cache of `resolve_path_with_overlay` (hits + negative empty
     /// results + lazily computed alias unwrap), bucketed by zero-alloc `u64` hash.
     pub(super) path_resolve_cache: FxHashMap<u64, Vec<PathResolveEntry>>,
-    /// Ephemeral per-query cache of concrete `deref_chain` results.
-    pub(super) deref_chain_cache: FxHashMap<(u16, u32, Option<u32>, String), Vec<TypeExpr>>,
+    /// Ephemeral per-query cache of concrete `deref_chain` results alongside whether any step
+    /// depended on `Certainty::Maybe` deep normalization (so warm hits never drop uncertainty!).
+    pub(super) deref_chain_cache: FxHashMap<DerefChainCacheKey, (Vec<TypeExpr>, bool)>,
     /// Ephemeral per-query cache of concrete 0-extra-arg trait goals (e.g. `Global: Allocator`)
     /// so repeated `Vec`/`Arc`/`Box` method probes inside one function don't re-run the solver.
     pub(super) concrete_trait_goal_cache: FxHashMap<(TyDefId, TyDefId), bool>,
@@ -899,7 +902,14 @@ impl<'r> Tier2Session<'r> {
                     continue;
                 }
                 for imp in crate::overlay::parse_use_statement_text(text, false) {
-                    if imp.is_glob || imp.path.is_empty() || imp.alias == "_" {
+                    if imp.path.is_empty() || imp.alias == "_" {
+                        continue;
+                    }
+                    if imp.is_glob {
+                        active_map
+                            .entry("*".to_owned())
+                            .or_default()
+                            .push((imp.path, imp.is_global));
                         continue;
                     }
                     let Some(local_name) = imp.local_name() else {
@@ -919,32 +929,63 @@ impl<'r> Tier2Session<'r> {
             }
             self.parsed_fn_local_uses = Some(active_map);
         }
-        let Some(targets) = self
+        let exact_targets = self
             .parsed_fn_local_uses
             .as_ref()
             .and_then(|m| m.get(segments[0]))
-            .cloned()
-        else {
+            .cloned();
+        let glob_targets = self
+            .parsed_fn_local_uses
+            .as_ref()
+            .and_then(|m| m.get("*"))
+            .cloned();
+        if exact_targets.is_none() && glob_targets.is_none() {
             return Vec::new();
-        };
+        }
         let mut out = Vec::new();
-        for (base_path, is_global) in targets {
-            let mut full: Vec<&str> = base_path.iter().map(String::as_str).collect();
-            full.extend_from_slice(&segments[1..]);
-            let defs = resolve_path_with_cache(
-                self.resolver,
-                self.overlay,
-                &mut self.path_resolve_cache,
-                from_crate,
-                from_mod,
-                inline_path,
-                None,
-                &full,
-                is_global,
-            );
-            for d in defs {
-                if !out.contains(&d) {
-                    out.push(d);
+        if let Some(targets) = exact_targets {
+            for (base_path, is_global) in targets {
+                let mut full: Vec<&str> = base_path.iter().map(String::as_str).collect();
+                full.extend_from_slice(&segments[1..]);
+                let defs = resolve_path_with_cache(
+                    self.resolver,
+                    self.overlay,
+                    &mut self.path_resolve_cache,
+                    from_crate,
+                    from_mod,
+                    inline_path,
+                    None,
+                    &full,
+                    is_global,
+                );
+                for d in defs {
+                    if !out.contains(&d) {
+                        out.push(d);
+                    }
+                }
+            }
+        }
+        if out.is_empty()
+            && let Some(globs) = glob_targets
+        {
+            for (base_path, is_global) in globs {
+                let mut full: Vec<&str> = base_path.iter().map(String::as_str).collect();
+                full.extend_from_slice(segments);
+                let defs = resolve_path_with_cache(
+                    self.resolver,
+                    self.overlay,
+                    &mut self.path_resolve_cache,
+                    from_crate,
+                    from_mod,
+                    inline_path,
+                    None,
+                    &full,
+                    is_global,
+                );
+                for d in defs {
+                    if !out.contains(&d) {
+                        out.push(d);
+                    }
                 }
             }
         }

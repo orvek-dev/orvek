@@ -393,12 +393,10 @@ impl<'r> Tier2Session<'r> {
             // Also check transitive supertraits of `param_env` bounds (e.g. `T: AsyncBufRead`
             // satisfies `AsyncRead`, `T: FusedStream` satisfies `Stream`).
             if let Some(bt_gid) = resolved_bound_trait {
-                let mut vis: FxHashSet<GlobalDefId> = FxHashSet::default();
-                let mut q: std::collections::VecDeque<GlobalDefId> =
-                    std::collections::VecDeque::new();
+                let mut seeds = Vec::new();
                 for pb in bs {
                     let psegs: Vec<&str> = pb.trait_path.iter().map(String::as_str).collect();
-                    let hits = resolve_path_with_cache(
+                    for g in resolve_path_with_cache(
                         self.resolver,
                         self.overlay,
                         &mut self.path_resolve_cache,
@@ -408,25 +406,18 @@ impl<'r> Tier2Session<'r> {
                         None,
                         &psegs,
                         pb.is_global,
-                    );
-                    for g in hits {
+                    ) {
                         if g == bt_gid {
                             return true;
                         }
-                        if vis.insert(g) {
-                            q.push_back(g);
-                        }
+                        seeds.push(g);
                     }
                 }
-                while let Some(cur) = q.pop_front() {
-                    for sup in self.super_traits_cached(cur) {
-                        if sup == bt_gid {
-                            return true;
-                        }
-                        if vis.len() < 16 && vis.insert(sup) {
-                            q.push_back(sup);
-                        }
-                    }
+                if self
+                    .collect_super_traits_bfs(&seeds, false, 16)
+                    .contains(&bt_gid)
+                {
+                    return true;
                 }
             }
         }

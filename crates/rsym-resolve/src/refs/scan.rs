@@ -1111,6 +1111,48 @@ pub(super) fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> io
     }
 }
 
+/// Extract function-local alias names introduced by `use ... <target> as <Alias>;` statements
+/// inside `body_str` (e.g. `use TryCurrentErrorKind as E;` inside a method body).
+fn collect_body_local_use_aliases(
+    lexed: &LexedStr<'_>,
+    tok_map: &[u32],
+    target_ident: &str,
+    existing: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let n = tok_map.len();
+    let mut i = 0usize;
+    while i < n {
+        if lexed.kind(tok_map[i] as usize) != SyntaxKind::USE_KW {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < n && lexed.kind(tok_map[i] as usize) != SyntaxKind::SEMICOLON {
+            if lexed.kind(tok_map[i] as usize) == SyntaxKind::AS_KW
+                && i > 0
+                && i + 1 < n
+                && lexed.kind(tok_map[i - 1] as usize) == SyntaxKind::IDENT
+                && lexed.kind(tok_map[i + 1] as usize) == SyntaxKind::IDENT
+            {
+                let src_ident = strip_raw_ident(lexed.text(tok_map[i - 1] as usize));
+                let alias_ident = strip_raw_ident(lexed.text(tok_map[i + 1] as usize));
+                if src_ident == target_ident
+                    && !alias_ident.is_empty()
+                    && alias_ident != "_"
+                    && alias_ident != target_ident
+                    && !existing.iter().any(|a| strip_raw_ident(a) == alias_ident)
+                    && !out.iter().any(|a| a == alias_ident)
+                {
+                    out.push(alias_ident.to_owned());
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Stage 2 single-function `Block` parse verifying exact reference sites and syntax contexts.
 pub(super) fn scan_fn_body_refs(
     body_str: &str,
@@ -1121,13 +1163,27 @@ pub(super) fn scan_fn_body_refs(
     let lexed = LexedStr::new(Edition::Edition2024, body_str);
     let (input, tok_map) = lexed.to_input_with_map(Edition::Edition2024);
     let output = PrefixEntryPoint::Block.parse(&input);
+    let mut merged_aliases: Vec<String>;
+    let eff_aliases: &[String] = if body_str.contains("use ") && body_str.contains(" as ") {
+        let local_aliases =
+            collect_body_local_use_aliases(&lexed, &tok_map, &meta.ident, file_aliases);
+        if local_aliases.is_empty() {
+            file_aliases
+        } else {
+            merged_aliases = file_aliases.to_vec();
+            merged_aliases.extend(local_aliases);
+            &merged_aliases
+        }
+    } else {
+        file_aliases
+    };
     collect_verified_tokens(
         &lexed,
         &tok_map,
         &output,
         body_start,
         meta,
-        file_aliases,
+        eff_aliases,
         false,
         false,
     )
@@ -2238,7 +2294,17 @@ pub(super) fn is_preceded_by_def_kw(
                     SyntaxKind::STATIC_KW | SyntaxKind::LET_KW
                 )
         }
-        SyntaxKind::LET_KW => true,
+        SyntaxKind::LET_KW => {
+            // `if let Enum::Variant(x) = ...`, `let Struct { a } = ...`, `let Tuple(x) = ...`
+            // begin with a type/variant path, NOT a local variable binding!
+            if is_followed_by_colon2(lexed, tok_map, ident_tok_idx) {
+                return false;
+            }
+            let next_k = tok_map
+                .get(ident_tok_idx + 1)
+                .map(|&li| lexed.kind(li as usize));
+            !matches!(next_k, Some(SyntaxKind::L_CURLY | SyntaxKind::L_PAREN))
+        }
         _ => false,
     }
 }

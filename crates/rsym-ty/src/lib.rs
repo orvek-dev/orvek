@@ -15,7 +15,9 @@ pub mod world;
 pub mod tests_suite;
 
 pub use def_id::DefId;
+pub use infer::{LocalTyVarOrigin, LocalTyVarTable};
 pub use interner::{ArenaInterner, QueryArena};
+pub use ra_ap_rustc_type_ir::TyVid;
 pub use solver::SolverContext;
 pub use world::SolverWorld;
 
@@ -151,5 +153,37 @@ mod tests {
                 Err(NoSolution)
             );
         });
+    }
+
+    #[test]
+    fn local_ty_var_table_unifies_and_drains_dependents() {
+        let mut tbl: LocalTyVarTable<String> = LocalTyVarTable::new();
+        let v0 = tbl.new_var(LocalTyVarOrigin::GenericParam);
+        let v1 = tbl.new_var(LocalTyVarOrigin::OptionNone);
+        let v2 = tbl.new_var(LocalTyVarOrigin::DeferredExpr);
+
+        assert_eq!(tbl.origin(v0), Some(LocalTyVarOrigin::GenericParam));
+        assert_eq!(tbl.probe(v0), None);
+        tbl.register_dependent(v0, 10);
+        tbl.register_dependent(v1, 20);
+        tbl.register_dependent(v1, 20); // deduped
+
+        // Unifying two unknown vars merges their dependents without firing yet.
+        assert!(tbl.unify_vars(v0, v1).is_empty());
+        assert_eq!(tbl.root(v0), tbl.root(v1));
+
+        // Assigning v0 wakes dependents of BOTH v0 and v1.
+        let woken = tbl.assign(v0, "String".to_owned()).expect("newly known");
+        assert_eq!(woken, vec![10, 20]);
+        assert_eq!(tbl.probe(v1).map(String::as_str), Some("String"));
+
+        // Second assign is a no-op (already known).
+        assert!(tbl.assign(v1, "i32".to_owned()).is_none());
+
+        // Unifying an unknown var with an already-known var immediately wakes its dependents.
+        tbl.register_dependent(v2, 30);
+        let woken2 = tbl.unify_vars(v2, v1);
+        assert_eq!(woken2, vec![30]);
+        assert_eq!(tbl.probe(v2).map(String::as_str), Some("String"));
     }
 }

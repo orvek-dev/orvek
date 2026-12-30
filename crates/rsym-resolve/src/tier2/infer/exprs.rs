@@ -327,16 +327,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     })
                     .map(wrap_unwrap_expected);
                 let mut inner_ty = self.infer_expr(inner_node, wrapped_exp.as_ref())?;
-                if !matches!(
+                if !(matches!(
                     inner_ty.head_name(),
-                    Some("Result" | "Option" | "ControlFlow" | "Poll")
-                ) {
-                    inner_ty = self.session.expand_type_alias_in_scope(
-                        self.crate_id,
-                        self.from_mod,
-                        &self.inline_path,
-                        inner_ty,
-                    );
+                    Some("Option" | "ControlFlow" | "Poll")
+                ) || (inner_ty.head_name() == Some("Result") && inner_ty.args.len() >= 2))
+                {
+                    inner_ty = self.expand_type_alias_with_origin(inner_ty);
                 }
                 // `core::ops::ControlFlow<B, C>` tries into its Continue type `C` (`args[1]` or `()`),
                 // and `Poll<Result<T, E>>?` produces `Poll<T>`.
@@ -731,22 +727,35 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         };
 
         let mut this_uncertain = self.session.had_uncertain_norm();
-        if !this_uncertain
-            && matches!(
-                kind,
-                SyntaxKind::PAREN_EXPR
-                    | SyntaxKind::REF_EXPR
-                    | SyntaxKind::PREFIX_EXPR
-                    | SyntaxKind::TRY_EXPR
-                    | SyntaxKind::AWAIT_EXPR
-            )
-            && let Some(inner_child) = self.tree.first_non_attr_child(nid)
-            && self.uncertain_expr_nodes.contains(&inner_child)
+        let mut inherited_cert = if this_uncertain {
+            crate::tier2::InferCertainty::Uncertain
+        } else {
+            crate::tier2::InferCertainty::Verified
+        };
+        if matches!(
+            kind,
+            SyntaxKind::PAREN_EXPR
+                | SyntaxKind::REF_EXPR
+                | SyntaxKind::PREFIX_EXPR
+                | SyntaxKind::TRY_EXPR
+                | SyntaxKind::AWAIT_EXPR
+                | SyntaxKind::INDEX_EXPR
+                | SyntaxKind::FIELD_EXPR
+        ) && let Some(inner_child) = self.tree.first_non_attr_child(nid)
         {
-            this_uncertain = true;
+            let ic = self.expr_certainty_of(inner_child);
+            if ic != crate::tier2::InferCertainty::Verified {
+                this_uncertain = true;
+                inherited_cert = inherited_cert.join(ic);
+            }
         }
         if this_uncertain {
-            self.uncertain_expr_nodes.insert(nid);
+            let origin = if inherited_cert == crate::tier2::InferCertainty::Speculative {
+                crate::tier2::InferOrigin::SpeculativeFallback
+            } else {
+                crate::tier2::InferOrigin::SolverNormalized
+            };
+            self.record_expr_certainty(nid, inherited_cert, origin);
         }
         // Restore `prev_uncertain` without leaking this subexpression's uncertainty into
         // unrelated sibling statements or expressions.
@@ -847,6 +856,9 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     {
                         top.insert(info.name.clone(), info);
                     }
+                }
+                SyntaxKind::IMPL => {
+                    self.register_local_impl_fns(c);
                 }
                 SyntaxKind::CONST | SyntaxKind::STATIC => {
                     self.register_local_const_or_static(c);
@@ -1121,17 +1133,24 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     false,
                 );
             }
-            // Propagate solver uncertainty (`Certainty::Maybe`) from an unannotated RHS through
-            // the bound local so subsequent `x.field` / `x.method()` uses know `x` is uncertain.
+            // Propagate solver uncertainty / speculative fallback from an unannotated RHS through
+            // the bound local so subsequent `x.field` / `x.method()` uses know `x` is non-strict.
             if !has_complete_annotation
-                && rhs.is_some_and(|r| self.uncertain_expr_nodes.contains(&r))
+                && let Some(r_nid) = rhs
+                && self.expr_certainty_of(r_nid) != crate::tier2::InferCertainty::Verified
                 && self.tree.nodes[p as usize].kind == SyntaxKind::IDENT_PAT
                 && let Some(name_node) = self.tree.find_child(p, SyntaxKind::NAME)
                 && let Some(tid) = self.tree.first_ident_tok(name_node)
             {
                 let vname = self.tree.tok_text(self.src, tid);
+                let r_cert = self.expr_certainty_of(r_nid);
                 if let Some(e) = self.lookup_var(vname) {
-                    self.uncertain_local_decls.insert(e.decl_start);
+                    let ds = e.decl_start;
+                    self.uncertain_local_decls.insert(ds);
+                    self.local_decl_certainty
+                        .entry(ds)
+                        .and_modify(|c| *c = c.join(r_cert))
+                        .or_insert(r_cert);
                 }
             }
             // Capture closure parameter names for call-site parameter inlay hints (`let clo = |a, b| ...; clo(1, 2);`).
@@ -1725,17 +1744,55 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     .unwrap_or(entry.ty);
                 // Record this `PATH_EXPR` node id on the local while it still has unresolved
                 // generic placeholders so a subsequent `.push(...)`/`.insert(...)` updates this
-                // expression's recorded type in `expr_types` too!
+                // expression's recorded type in `expr_types` AND unblocks dependent parents!
+                let mut reg_keys: Vec<String> = Vec::new();
                 for scope in self.scopes.iter_mut().rev() {
                     if let Some(e) = scope.get_mut(&name) {
-                        if !e.unresolved_params.is_empty() && e.ref_expr_nids.len() < 32 {
-                            e.ref_expr_nids.push(nid);
+                        if !e.unresolved_params.is_empty() {
+                            if e.ref_expr_nids.len() < 32 {
+                                e.ref_expr_nids.push(nid);
+                            }
+                            let prefix = e.init_expr_nid.unwrap_or(e.decl_start);
+                            for up in &e.unresolved_params {
+                                reg_keys.push(format!("{prefix}:{up}"));
+                            }
                         }
                         break;
                     }
                 }
-                if self.uncertain_local_decls.contains(&entry.decl_start) {
-                    self.uncertain_expr_nodes.insert(nid);
+                if !reg_keys.is_empty() {
+                    let parent = self.tree.nodes[nid as usize].parent;
+                    let dep_nid = if parent != u32::MAX
+                        && (parent as usize) < self.tree.nodes.len()
+                        && matches!(
+                            self.tree.nodes[parent as usize].kind,
+                            SyntaxKind::METHOD_CALL_EXPR
+                                | SyntaxKind::FIELD_EXPR
+                                | SyntaxKind::TRY_EXPR
+                                | SyntaxKind::AWAIT_EXPR
+                                | SyntaxKind::INDEX_EXPR
+                        ) {
+                        parent
+                    } else {
+                        nid
+                    };
+                    for rk in &reg_keys {
+                        self.register_placeholder_dependent(rk, dep_nid);
+                    }
+                }
+                if let Some(&dc) = self.local_decl_certainty.get(&entry.decl_start) {
+                    let origin = if dc == crate::tier2::InferCertainty::Speculative {
+                        crate::tier2::InferOrigin::SpeculativeFallback
+                    } else {
+                        crate::tier2::InferOrigin::SolverNormalized
+                    };
+                    self.record_expr_certainty(nid, dc, origin);
+                } else if self.uncertain_local_decls.contains(&entry.decl_start) {
+                    self.record_expr_certainty(
+                        nid,
+                        crate::tier2::InferCertainty::Uncertain,
+                        crate::tier2::InferOrigin::SolverNormalized,
+                    );
                 }
                 self.tok_locals.insert(
                     tid,
@@ -2118,6 +2175,22 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         }
     }
 
+    /// Expand a type alias using its stamped definition `origin` when present (e.g. `io::Result<T>`
+    /// returned from a foreign crate/module where `Result` is a 1-arg alias for `Result<T, io::Error>`),
+    /// falling back to the current function's module scope.
+    pub(in crate::tier2) fn expand_type_alias_with_origin(&mut self, ty: TypeExpr) -> TypeExpr {
+        if let Some((oc, om)) = ty.origin {
+            let expanded = self
+                .session
+                .expand_type_alias_in_origin(oc, om, &[], ty.clone());
+            if expanded != ty {
+                return expanded;
+            }
+        }
+        self.session
+            .expand_type_alias_in_scope(self.crate_id, self.from_mod, &self.inline_path, ty)
+    }
+
     pub(in crate::tier2) fn infer_await_expr(&mut self, nid: u32) -> Option<TypeExpr> {
         let base_node = self.tree.first_non_attr_child(nid)?;
         let base_ty = self.infer_expr(base_node, None)?;
@@ -2125,17 +2198,19 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         // 1. Direct `Future<Output = T>` / `impl Future<Output = T>` / `Pin<Box<dyn Future<Output = T>>>`
         let peeled = unref.peel_smart_ptr();
         if let Some(out) = extract_future_output_binding(peeled) {
-            return Some(out);
+            return Some(self.expand_type_alias_with_origin(out));
         }
         // 1b. `core::future::PollFn<F>` (`poll_fn(|cx| ...).await`): `F`'s return type is `Poll<T>`!
         if peeled.head_name() == Some("PollFn")
             && let Some(f_arg) = peeled.args.first()
             && let Some(ret) = f_arg.callable_output()
         {
-            if ret.head_name() == Some("Poll") && !ret.args.is_empty() {
-                return Some(ret.args[0].clone());
-            }
-            return Some(ret.clone());
+            let out = if ret.head_name() == Some("Poll") && !ret.args.is_empty() {
+                ret.args[0].clone()
+            } else {
+                ret.clone()
+            };
+            return Some(self.expand_type_alias_with_origin(out));
         }
         // 2. Generic param `F: Future<Output = T>` or `F: IntoFuture<Output = T>` in `ParamEnv`
         if peeled.path.len() == 1
@@ -2145,7 +2220,60 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 if matches!(b.head_name(), Some("Future" | "IntoFuture"))
                     && let Some((_, out)) = b.assoc_bindings.iter().find(|(k, _)| k == "Output")
                 {
-                    return Some(out.clone());
+                    return Some(self.expand_type_alias_with_origin(out.clone()));
+                }
+            }
+        }
+        // 2b. Associated future on a bounded generic param (`A::Future` where `A: ToSocketAddrs`
+        //     and `trait ToSocketAddrs { type Future: Future<Output = io::Result<Self::Iter>>; }`).
+        if peeled.path.len() == 2
+            && !peeled.is_global
+            && let Some(bounds) = self.param_env.bounds_by_param.get(&peeled.path[0]).cloned()
+        {
+            let assoc_name = peeled.path[1].as_str();
+            let param_ty = TypeExpr::simple(peeled.path[0].clone());
+            for b in &bounds {
+                let segs: Vec<&str> = b.trait_path.iter().map(String::as_str).collect();
+                let tdefs = self.session.resolve_path_cached(
+                    self.crate_id,
+                    self.from_mod,
+                    &self.inline_path,
+                    self.enclosing_item,
+                    &segs,
+                    b.is_global,
+                );
+                for td in tdefs {
+                    for assoc_gid in self.session.resolver.find_trait_assoc_item_by_kind(
+                        td,
+                        assoc_name,
+                        |k| k == DefKind::TypeAlias,
+                        self.session.overlay,
+                    ) {
+                        if let Some(ainfo) = self
+                            .session
+                            .resolver
+                            .def_info(assoc_gid, self.session.overlay)
+                        {
+                            for ab in crate::sig::parse_assoc_type_bounds(&ainfo.signature) {
+                                if matches!(ab.head_name(), Some("Future" | "IntoFuture"))
+                                    && let Some((_, out)) =
+                                        ab.assoc_bindings.iter().find(|(k, _)| k == "Output")
+                                {
+                                    let mut inst = out.substitute_self(&param_ty);
+                                    if (assoc_gid.crate_id, ainfo.owner_mod)
+                                        != (self.crate_id, self.from_mod)
+                                    {
+                                        inst.stamp_origin_with(
+                                            assoc_gid.crate_id,
+                                            ainfo.owner_mod,
+                                            &|n| n == "Self" || self.param_env.is_type_param(n),
+                                        );
+                                    }
+                                    return Some(self.expand_type_alias_with_origin(inst));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2182,13 +2310,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 if norm.head_name() == Some("Output") && norm.args.is_empty() {
                     continue;
                 }
-                let expanded = self.session.expand_type_alias_in_scope(
-                    self.crate_id,
-                    self.from_mod,
-                    &self.inline_path,
-                    norm,
-                );
-                return Some(expanded);
+                return Some(self.expand_type_alias_with_origin(norm));
             }
         }
         // 4. Unique concrete `impl Future` / `impl IntoFuture` fallback when `normalize_assoc_ty`
@@ -2562,11 +2684,17 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         }
         self.session.set_uncertain_norm(prev_deref_unc);
 
-        // Tuple index `.0`, `.1`, ...
+        // Tuple index `.0`, `.1`, ... (also expanding tuple type aliases like `type Pair = (A, B)`).
         if let Ok(idx) = field_name.parse::<usize>() {
             let mut private_fallback: Option<(GlobalDefId, TypeExpr)> = None;
             for step in &ladder {
-                let unref = unref_ty(step);
+                let mut unref = unref_ty(step);
+                if !unref.is_tuple() && !unref.path.is_empty() {
+                    let expanded = self.expand_type_alias_with_origin(unref.clone());
+                    if expanded.is_tuple() {
+                        unref = expanded;
+                    }
+                }
                 if unref.is_tuple()
                     && let Some(et) = unref.args.get(idx)
                 {
@@ -2814,12 +2942,30 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         {
             struct_ty = st.clone();
         }
-        // Check function-local struct/enum definitions first (`fn main() { struct InnerStruct {} }`)!
-        let local_adt = if !struct_ty.is_global && struct_ty.path.len() == 1 {
-            self.lookup_local_adt(&struct_ty.path[0])
-        } else {
-            None
-        };
+        // Check function-local struct/enum definitions first (`fn main() { struct InnerStruct {} }`
+        // AND 2-segment local enum struct variants `CallsOutcome::In { report, .. }`)!
+        let (local_adt, local_variant_name): (Option<LocalAdtInfo>, Option<String>) =
+            if !struct_ty.is_global && struct_ty.path.len() == 1 {
+                (self.lookup_local_adt(&struct_ty.path[0]), None)
+            } else if !struct_ty.is_global && struct_ty.path.len() == 2 {
+                if let Some(ladt) = self.lookup_local_adt(&struct_ty.path[0])
+                    && ladt.is_enum
+                    && ladt
+                        .variants
+                        .iter()
+                        .any(|(vn, _, _)| vn == &struct_ty.path[1])
+                {
+                    let vname = struct_ty.path[1].clone();
+                    let mut enum_ty = TypeExpr::simple(ladt.name.clone());
+                    enum_ty.args = struct_ty.args.clone();
+                    struct_ty = enum_ty;
+                    (Some(ladt), Some(vname))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
         let adt_def = if local_adt.is_some() {
             None
         } else {
@@ -2987,10 +3133,22 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 });
                 let declared_fty = if let Some(ref ladt) = local_adt {
                     effective_fname.as_deref().and_then(|fnm| {
-                        ladt.named_fields
-                            .iter()
-                            .find(|(n, _)| n == fnm)
-                            .map(|(_, t)| t.clone())
+                        if let Some(ref vname) = local_variant_name {
+                            ladt.variants
+                                .iter()
+                                .find(|(vn, _, _)| vn == vname)
+                                .and_then(|(_, _, nfields)| {
+                                    nfields
+                                        .iter()
+                                        .find(|(n, _)| n == fnm)
+                                        .map(|(_, t)| t.clone())
+                                })
+                        } else {
+                            ladt.named_fields
+                                .iter()
+                                .find(|(n, _)| n == fnm)
+                                .map(|(_, t)| t.clone())
+                        }
                     })
                 } else {
                     adt_def

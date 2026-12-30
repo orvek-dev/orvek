@@ -26,9 +26,8 @@ use super::scan::{
     extract_head_path_from_type_str, extract_macro_record_path_before,
     extract_param_trait_bound_paths_from_sig, extract_param_trait_bounds_from_sig,
     find_enclosing_fn_header_in_src, find_enclosing_impl_or_trait_header_in_src,
-    find_local_binding_decl_in_body, find_whole_ident_in_slice, is_rust_primitive_type,
-    macro_tt_is_non_evaluating, prev_non_trivia_ends_with, private_ws_file_visible,
-    src_explicitly_imports_from_std,
+    find_local_binding_decl_in_body, is_rust_primitive_type, macro_tt_is_non_evaluating,
+    prev_non_trivia_ends_with, private_ws_file_visible, src_explicitly_imports_from_std,
 };
 
 pub(super) type InScopeTraitsCache =
@@ -109,7 +108,7 @@ impl NavEngine {
             if let Some(hit) = hit_opt
                 && let Some(tid) = target_id
             {
-                if hit.ambiguous_defs.len() >= 2 {
+                if hit.ambiguous_defs.len() >= 2 || !hit.certainty.is_strict() {
                     return ReceiverVerify::Unresolved;
                 }
                 if self.def_matches_target(hit.method_def, tid, overlay) {
@@ -138,50 +137,7 @@ impl NavEngine {
                 // Resolved cleanly to a DIFFERENT method (e.g. `OtherType::len` != `MyType::len`)!
                 return ReceiverVerify::Mismatched;
             }
-            // Receiver type was inferred but `probe_method` returned `None`:
-            // - If receiver type is unknown (`_`), `Self`, a single-uppercase generic param (`T`),
-            //   or an un-normalized associated-type projection (`Self::Item`, `T::Output`), mark
-            //   `Unresolved` (NEVER silently claim `Matched` without positive semantic proof!).
-            // - If receiver type is a KNOWN different concrete type, mark `Mismatched`.
-            let peeled = recv_ty.peel_smart_ptr();
-            let rhead_opt = peeled.head_name();
-            let is_unnormalized_assoc = !peeled.is_global
-                && peeled.path.len() >= 2
-                && peeled.path[0]
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_uppercase);
-            if rhead_opt.is_none_or(|h| h.is_empty() || h == "_") || is_unnormalized_assoc {
-                return ReceiverVerify::Unresolved;
-            }
-            let rhead = rhead_opt.unwrap();
-            let is_single_upper_generic =
-                rhead.len() == 1 && rhead.chars().all(|c| c.is_ascii_uppercase());
-            if rhead == "Self" || is_single_upper_generic {
-                return ReceiverVerify::Unresolved;
-            }
-            if meta.is_inherent_assoc && rhead != meta.qual {
-                return ReceiverVerify::Mismatched;
-            }
-            if (meta.is_inherent_assoc || (meta.is_trait_method && !meta.target_is_trait_decl))
-                && !meta.qual.is_empty()
-                && rhead == meta.qual
-            {
-                return match self
-                    .verify_receiver_origin_against_target(peeled, meta, target_id, overlay)
-                {
-                    ReceiverVerify::Mismatched => ReceiverVerify::Mismatched,
-                    ReceiverVerify::Matched => ReceiverVerify::Matched,
-                    ReceiverVerify::Unresolved => {
-                        if target_id.is_some() {
-                            ReceiverVerify::Unresolved
-                        } else {
-                            ReceiverVerify::Matched
-                        }
-                    }
-                };
-            }
-            return ReceiverVerify::Unresolved;
+            return self.verify_unprobed_receiver(recv_ty, true, meta, target_id, overlay);
         }
 
         if ctx == "field" {
@@ -194,45 +150,63 @@ impl NavEngine {
                 }
                 return ReceiverVerify::Mismatched;
             }
-            let peeled = recv_ty.peel_smart_ptr();
-            let rhead_opt = peeled.head_name();
-            let is_unnormalized_assoc = !peeled.is_global
-                && peeled.path.len() >= 2
-                && peeled.path[0]
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_uppercase);
-            if rhead_opt.is_none_or(|h| h.is_empty() || h == "_") || is_unnormalized_assoc {
-                return ReceiverVerify::Unresolved;
-            }
-            let rhead = rhead_opt.unwrap();
-            let is_single_upper_generic =
-                rhead.len() == 1 && rhead.chars().all(|c| c.is_ascii_uppercase());
-            // Require positive semantic proof (`field_def_opt == Some(...)` or verified owner origin)
-            // for `Self`, generic receivers, and unproved concrete-name receivers — never blindly
-            // fall through to `Matched`!
-            if rhead == "Self" || is_single_upper_generic || meta.qual.is_empty() {
-                return ReceiverVerify::Unresolved;
-            }
-            if rhead != meta.qual {
-                return ReceiverVerify::Mismatched;
-            }
-            return match self
-                .verify_receiver_origin_against_target(peeled, meta, target_id, overlay)
-            {
-                ReceiverVerify::Mismatched => ReceiverVerify::Mismatched,
-                ReceiverVerify::Matched => ReceiverVerify::Matched,
-                ReceiverVerify::Unresolved => {
-                    if target_id.is_some() {
-                        ReceiverVerify::Unresolved
-                    } else {
-                        ReceiverVerify::Matched
-                    }
-                }
-            };
+            return self.verify_unprobed_receiver(recv_ty, false, meta, target_id, overlay);
         }
 
         ReceiverVerify::Matched
+    }
+
+    /// Fallback semantic verification when a receiver's concrete type was inferred but no direct
+    /// method/field `GlobalDefId` probe hit was recorded: distinguishes known different types
+    /// (`Mismatched`), unresolved generics/projections (`Unresolved`), and origin-verified matches.
+    fn verify_unprobed_receiver(
+        &self,
+        recv_ty: &TypeExpr,
+        is_method: bool,
+        meta: &RefMeta,
+        target_id: Option<GlobalDefId>,
+        overlay: Option<&DirtyOverlay>,
+    ) -> ReceiverVerify {
+        let peeled = recv_ty.peel_smart_ptr();
+        let rhead_opt = peeled.head_name();
+        let is_unnormalized_assoc = !peeled.is_global
+            && peeled.path.len() >= 2
+            && peeled.path[0]
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_uppercase);
+        if rhead_opt.is_none_or(|h| h.is_empty() || h == "_") || is_unnormalized_assoc {
+            return ReceiverVerify::Unresolved;
+        }
+        let rhead = rhead_opt.unwrap();
+        let is_single_upper_generic =
+            rhead.len() == 1 && rhead.chars().all(|c| c.is_ascii_uppercase());
+        if rhead == "Self" || is_single_upper_generic || (!is_method && meta.qual.is_empty()) {
+            return ReceiverVerify::Unresolved;
+        }
+        if (is_method && meta.is_inherent_assoc && rhead != meta.qual)
+            || (!is_method && rhead != meta.qual)
+        {
+            return ReceiverVerify::Mismatched;
+        }
+        let check_origin = !is_method
+            || ((meta.is_inherent_assoc || (meta.is_trait_method && !meta.target_is_trait_decl))
+                && !meta.qual.is_empty()
+                && rhead == meta.qual);
+        if !check_origin {
+            return ReceiverVerify::Unresolved;
+        }
+        match self.verify_receiver_origin_against_target(peeled, meta, target_id, overlay) {
+            ReceiverVerify::Mismatched => ReceiverVerify::Mismatched,
+            ReceiverVerify::Matched => ReceiverVerify::Matched,
+            ReceiverVerify::Unresolved => {
+                if target_id.is_some() {
+                    ReceiverVerify::Unresolved
+                } else {
+                    ReceiverVerify::Matched
+                }
+            }
+        }
     }
 
     /// Check whether a concrete receiver `TypeExpr` resolves to the target owner type
@@ -631,22 +605,27 @@ impl NavEngine {
             if self.def_matches_target(candidate, target_tr, overlay) {
                 return true;
             }
-            // Allow subtraits whose supertrait bounds (strictly after `:`, before `{`/`where`)
-            // reference the target trait (e.g. `trait Sub: TargetTrait`, NEVER matching `trait SameName`
-            // in another crate like `futures_io::AsyncWrite` against its own name!).
-            if let Some(cinfo) = self.resolver.def_info(candidate, overlay)
-                && cinfo.kind == DefKind::Trait
-                && !meta.qual.is_empty()
+            // Walk transitive supertraits via canonical `GlobalDefId` resolution
+            // (`resolver/traits_assoc.rs::trait_super_traits`), never matching unrelated
+            // cross-crate traits that merely share a short name!
+            if self
+                .resolver
+                .def_info(candidate, overlay)
+                .is_some_and(|i| i.kind == DefKind::Trait)
             {
-                let hdr = cinfo
-                    .signature
-                    .split_once('{')
-                    .map_or(cinfo.signature.as_str(), |(h, _)| h);
-                let hdr = hdr.split_once("where").map_or(hdr, |(h, _)| h);
-                if let Some((_, super_part)) = hdr.split_once(':')
-                    && find_whole_ident_in_slice(super_part, &meta.qual).is_some()
-                {
-                    return true;
+                let mut visited: FxHashSet<GlobalDefId> = FxHashSet::default();
+                let mut queue = std::collections::VecDeque::new();
+                visited.insert(candidate);
+                queue.push_back(candidate);
+                while let Some(cur) = queue.pop_front() {
+                    for sup in self.resolver.trait_super_traits(cur, overlay) {
+                        if self.def_matches_target(sup, target_tr, overlay) {
+                            return true;
+                        }
+                        if visited.len() < 32 && visited.insert(sup) {
+                            queue.push_back(sup);
+                        }
+                    }
                 }
             }
             return false;

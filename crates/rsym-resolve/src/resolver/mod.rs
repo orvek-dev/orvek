@@ -369,7 +369,7 @@ impl Resolver {
             "Default" => "default",
             "AsRef" | "AsMut" | "From" | "Into" | "TryFrom" | "TryInto" => "convert",
             "Borrow" | "BorrowMut" | "ToOwned" => "borrow",
-            "Allocator" => "alloc",
+            "Allocator" | "AllocatorNightly" => "alloc",
             "Error" => "error",
             "Any" => "any",
             _ => return None,
@@ -383,6 +383,27 @@ impl Resolver {
                 continue;
             };
             if let Some(gid) = self.lookup_sysroot_symbol_fast(tc, name, DefKind::Trait, mod_hint) {
+                return Some(gid);
+            }
+        }
+        None
+    }
+
+    /// Zero-`CrateModTree` lookup of `alloc::alloc::Global` so sysroot container allocator
+    /// defaults (`Vec<T, Global>`, `Drain<T, Global>`, `Arc<T, Global>`, `IntoValues<K, V, Global>`)
+    /// lower to the real sysroot ADT even in user crates that never import `alloc::alloc::Global`.
+    pub(crate) fn find_std_alloc_global_fast(&self, from_crate: u16) -> Option<GlobalDefId> {
+        let world = self.world();
+        for crate_name in ["alloc", "std"] {
+            let Some(tc) = self
+                .sysroot_crate_id(crate_name)
+                .or_else(|| world.resolve_extern_crate(from_crate, crate_name))
+            else {
+                continue;
+            };
+            if let Some(gid) =
+                self.lookup_sysroot_symbol_fast(tc, "Global", DefKind::Struct, "alloc")
+            {
                 return Some(gid);
             }
         }

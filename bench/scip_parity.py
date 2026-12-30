@@ -1223,6 +1223,28 @@ def build_ground_truth(
     )
 
 
+_INTEGRATION_TEST_FILE_RE = re.compile(r"(?:^|/)tests/[^/]+\.rs$")
+_SRC_FILE_RE = re.compile(r"(?:^|/)src/")
+
+
+def _is_scip_test_target_moniker_collision(
+    defs: list[ResolvedOcc],
+    refs: list[ResolvedOcc],
+) -> bool:
+    """
+    Detect RA SCIP cross-target package moniker collisions where every SCIP definition lies
+    inside a top-level Cargo integration-test binary (`<pkg>/tests/<name>.rs`) while references
+    come from library/binary `src/` code (which cannot depend on an integration test target —
+    e.g. `tokio/src/lib.rs`'s macro-wrapped `pub mod fs;` elided in SCIP while
+    `tokio/tests/async_send_sync.rs`'s private `mod fs` inherited `tokio 1.54.2 fs/`).
+    """
+    if not defs or not refs:
+        return False
+    if not all(_INTEGRATION_TEST_FILE_RE.search(d.rel_path) for d in defs):
+        return False
+    return any(_SRC_FILE_RE.search(r.rel_path) for r in refs)
+
+
 def sample_goto_def_sites(
     gt: RepoGroundTruth,
     n_samples: int,
@@ -1248,6 +1270,8 @@ def sample_goto_def_sites(
         if len(def_files) > 1:
             continue
         refs = gt.refs_by_symbol.get(sym, [])
+        if _is_scip_test_target_moniker_collision(valid_defs, refs):
+            continue
         for r in refs:
             if r.token_text in SKIP_QUERY_KEYWORDS:
                 continue
@@ -1341,6 +1365,8 @@ def sample_find_refs_symbols(
         if not include_examples and is_non_indexed_target_relpath(d.rel_path):
             continue
         refs = gt.refs_by_symbol.get(sym, [])
+        if _is_scip_test_target_moniker_collision(defs, refs):
+            continue
         # Filter refs to those inside indexed scope for fanout bucketing (we still pass all ws refs!)
         in_scope_refs = [
             r for r in refs if include_examples or not is_non_indexed_target_relpath(r.rel_path)
@@ -1676,87 +1702,257 @@ def run_goto_def_bench(
     }
 
 
-def _build_trait_impl_lookup(gt: RepoGroundTruth) -> tuple[dict[tuple[str, str], set[tuple[str, int]]], set[str]]:
-    """
-    Map `(trait_name, member_suffix)` -> workspace SCIP `(realpath, line_0)` definitions of
-    `impl#[...][Trait]member` items, plus the set of trait short names that are unambiguous
-    within the workspace.
-    """
-    trait_symbols_by_name: dict[str, set[str]] = defaultdict(set)
-    for sym, info in gt.sym_info.items():
-        if SCIP_KIND_NAMES.get(info.kind) == "Trait":
-            # Extract trailing `<TraitName>#`
-            m = re.search(r"(?:^|/)([A-Za-z_][A-Za-z0-9_]*)#$", sym)
-            if m:
-                trait_symbols_by_name[m.group(1)].add(sym)
-    unique_trait_names = {nm for nm, syms in trait_symbols_by_name.items() if len(syms) == 1}
+_TRAIT_SHORT_NAME_RE = re.compile(r"(?:^|[/ ])([A-Za-z_][A-Za-z0-9_]*)#$")
+_IMPL_KW_RE = re.compile(r"\bimpl\b")
+_FOR_KW_RE = re.compile(r"\bfor\b")
 
-    impl_defs: dict[tuple[str, str], set[tuple[str, int]]] = defaultdict(set)
-    for sym, defs in gt.defs_by_symbol.items():
-        m = IMPL_TRAIT_MEMBER_RE.search(sym)
-        if not m:
+
+def _strip_line_comment_and_strings(line: str) -> str:
+    """Mask string/char literals and `//` comments with spaces, preserving byte indices."""
+    out = list(line)
+    n = len(out)
+    i = 0
+    while i < n:
+        ch = out[i]
+        if ch == "/" and i + 1 < n and out[i + 1] == "/":
+            for j in range(i, n):
+                out[j] = " "
+            break
+        if ch == '"':
+            out[i] = " "
+            i += 1
+            while i < n:
+                if out[i] == "\\" and i + 1 < n:
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                    continue
+                if out[i] == '"':
+                    out[i] = " "
+                    i += 1
+                    break
+                out[i] = " "
+                i += 1
             continue
-        trait_name = (m.group(1) or m.group(2) or "").split("::")[-1].strip()
-        member_suffix = m.group(3)
-        if not trait_name or not member_suffix:
-            continue
-        for d in defs:
-            impl_defs[(trait_name, member_suffix)].add((d.realpath, d.line_0))
-    return dict(impl_defs), unique_trait_names
+        i += 1
+    return "".join(out)
 
 
-def _trait_impl_defs_for_symbol(
-    sym: str,
+def _find_top_level_for_offset(header: str) -> int | None:
+    """Find byte offset of top-level `for` keyword in an `impl ... for ...` header."""
+    angle = paren = brack = 0
+    n = len(header)
+    i = 0
+    while i < n:
+        ch = header[i]
+        if ch == "<":
+            angle += 1
+        elif ch == ">":
+            if angle > 0:
+                angle -= 1
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren > 0:
+                paren -= 1
+        elif ch == "[":
+            brack += 1
+        elif ch == "]":
+            if brack > 0:
+                brack -= 1
+        elif angle == 0 and paren == 0 and brack == 0 and header[i : i + 3] == "for":
+            prev_ok = i == 0 or not (header[i - 1].isalnum() or header[i - 1] == "_")
+            next_ok = i + 3 >= n or not (header[i + 3].isalnum() or header[i + 3] == "_")
+            if prev_ok and next_ok:
+                return i
+        i += 1
+    return None
+
+
+def _resolve_impl_enclosing_trait_syms(
     gt: RepoGroundTruth,
-    impl_lookup: dict[tuple[str, str], set[tuple[str, int]]],
-    unique_trait_names: set[str],
-) -> set[tuple[str, int]]:
-    """If `sym` is a workspace trait member (`Trait#member`), return its SCIP `impl` def sites."""
-    if "impl#[" in sym:
+    def_occ: ResolvedOcc,
+    trait_short_name: str,
+    file_trait_refs_by_line: dict[tuple[str, int], list[tuple[int, str, str]]],
+) -> set[str]:
+    """
+    Resolve the full SCIP trait symbol(s) implemented by the `impl ... Trait for ... {` block
+    enclosing `def_occ`, using SCIP's own trait reference occurrences strictly between `impl`
+    and `for` (immune to short-name collisions like `fake_serde::Serialize` vs `serde_core::Serialize`
+    and cross-crate collisions like `futures_io::AsyncRead` vs `tokio::io::AsyncRead`).
+    """
+    lines = gt.line_table.get_lines(def_occ.realpath)
+    if def_occ.line_0 >= len(lines):
         return set()
-    si = gt.sym_info.get(sym)
-    kind_name = infer_symbol_kind_from_scip(sym, si)
-    if kind_name not in ("TraitMethod", "AbstractMethod", "Method", "AssociatedType", "Constant"):
+
+    # Walk backward from `def_occ` to find the opening `{` of the immediately enclosing `impl` block.
+    depth = 0
+    brace_pos: tuple[int, int] | None = None
+    min_scan_line = max(0, def_occ.line_0 - 400)
+    for lno in range(def_occ.line_0, min_scan_line - 1, -1):
+        raw_line = lines[lno].decode("utf-8", errors="replace")
+        masked = _strip_line_comment_and_strings(raw_line)
+        col_lim = min(def_occ.byte_col_0, len(masked)) if lno == def_occ.line_0 else len(masked)
+        for col in range(col_lim - 1, -1, -1):
+            ch = masked[col]
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                depth -= 1
+                if depth == -1:
+                    brace_pos = (lno, col)
+                    break
+        if brace_pos is not None:
+            break
+
+    if brace_pos is None:
         return set()
-    m = TRAIT_MEMBER_RE.search(sym)
-    if not m:
+
+    brace_line, brace_col = brace_pos
+    hdr_min_line = max(0, brace_line - 16)
+    # Build header text from `impl` up to `brace_pos` while tracking exact (line, col) spans.
+    impl_pos: tuple[int, int] | None = None
+    for lno in range(brace_line, hdr_min_line - 1, -1):
+        raw_line = lines[lno].decode("utf-8", errors="replace")
+        masked = _strip_line_comment_and_strings(raw_line)
+        lim = brace_col if lno == brace_line else len(masked)
+        seg = masked[:lim]
+        # Stop scanning past a preceding item terminator `;` or `}` on an earlier line.
+        last_impl = None
+        for m in _IMPL_KW_RE.finditer(seg):
+            last_impl = m.start()
+        if last_impl is not None:
+            impl_pos = (lno, last_impl)
+            break
+        if lno < brace_line and (";" in seg or "}" in seg):
+            break
+
+    if impl_pos is None:
         return set()
-    trait_name, member_suffix = m.group(1), m.group(2)
-    # Verify enclosing symbol (or derived trait symbol) is genuinely a Trait
-    encl = si.enclosing_symbol if si else ""
-    encl_info = gt.sym_info.get(encl) if encl else None
-    is_trait_member = (
-        kind_name in ("TraitMethod", "AbstractMethod", "AssociatedType")
-        or (encl_info is not None and SCIP_KIND_NAMES.get(encl_info.kind) == "Trait")
-    )
-    if not is_trait_member or trait_name not in unique_trait_names:
+
+    impl_line, impl_col = impl_pos
+    # Assemble header slice `[impl_pos, brace_pos)` and locate top-level `for` position.
+    hdr_parts: list[str] = []
+    line_base_offsets: dict[int, tuple[int, int]] = {}
+    acc = 0
+    for lno in range(impl_line, brace_line + 1):
+        raw_line = lines[lno].decode("utf-8", errors="replace")
+        masked = _strip_line_comment_and_strings(raw_line)
+        c_start = impl_col if lno == impl_line else 0
+        c_end = brace_col if lno == brace_line else len(masked)
+        piece = masked[c_start:c_end]
+        line_base_offsets[lno] = (acc, c_start)
+        hdr_parts.append(piece)
+        acc += len(piece)
+    header_str = "".join(hdr_parts)
+    for_off = _find_top_level_for_offset(header_str)
+    if for_off is None:
         return set()
-    return impl_lookup.get((trait_name, member_suffix), set())
+
+    matched_traits: set[str] = set()
+    for lno in range(impl_line, brace_line + 1):
+        occ_list = file_trait_refs_by_line.get((def_occ.realpath, lno))
+        if not occ_list:
+            continue
+        base_off, c_start = line_base_offsets[lno]
+        for byte_col_0, sym, short_name in occ_list:
+            if short_name != trait_short_name:
+                continue
+            if lno == impl_line and byte_col_0 < c_start:
+                continue
+            rel_off = base_off + (byte_col_0 - c_start)
+            if 0 <= rel_off < for_off:
+                matched_traits.add(sym)
+    return matched_traits
+
+
+_SCIP_PKG_PREFIX_RE = re.compile(r"^(rust-analyzer\s+cargo\s+\S+\s+\S+\s+)")
+
+
+def _scip_pkg_prefix(sym: str) -> str:
+    m = _SCIP_PKG_PREFIX_RE.match(sym)
+    return m.group(1) if m else ""
 
 
 def _build_trait_impl_members_lookup(
     gt: RepoGroundTruth,
 ) -> tuple[
-    dict[tuple[str, str], set[str]],
+    dict[tuple[str, str], tuple[set[tuple[str, int]], set[tuple[str, int]], set[str]]],
     dict[str, set[str]],
-    set[str],
+    dict[str, int],
 ]:
     """
-    Build verified `impl#[T][Trait]member` symbol indices for workspace trait members:
-      1. `by_name[(trait_name, member_suffix)] -> set[impl_sym]` (for unambiguous workspace trait names)
-      2. `by_trait_sym[trait_member_sym] -> set[impl_sym]` (exact SCIP `is_implementation` relationships)
-      3. `unique_trait_names`: workspace trait short names with a unique workspace definition.
+    Build verified `impl#[T][Trait]member` indices using **full SCIP trait identity**:
+      1. `by_full_trait[(full_trait_sym, member_suffix)] -> (def_sites, def_idx_sites, unique_impl_syms)`
+         where each `impl` definition occurrence `d` is attributed individually via SCIP's own trait
+         reference occurrence strictly between `impl` and `for` in its enclosing `impl` header
+         (so dual impls of colliding traits on the same struct like `impl tokio::io::AsyncWrite for Compat<T>`
+         and `impl futures_io::AsyncWrite for Compat<T>` NEVER cross-contaminate, even when SCIP
+         assigns both the same `impl#[Compat<T>][AsyncWrite]poll_write().` symbol!).
+         Macro-generated impls (`defs == []`) fall back cleanly to same-SCIP-package trait identity
+         (e.g. `serde_core 1.0.228 ... impl#[Vec<T>][Serialize]` -> `serde_core 1.0.228 ser/Serialize#`),
+         then per-file unique trait ref, then globally-unique trait symbol.
+      2. `by_trait_member_sym[trait_member_sym] -> set[impl_sym]` (exact SCIP `is_implementation`).
+      3. `stats`: diagnostic counts.
     """
-    trait_symbols_by_name: dict[str, set[str]] = defaultdict(set)
-    for sym, info in gt.sym_info.items():
-        if SCIP_KIND_NAMES.get(info.kind) == "Trait":
-            m = re.search(r"(?:^|[/ ])([A-Za-z_][A-Za-z0-9_]*)#$", sym)
-            if m:
-                trait_symbols_by_name[m.group(1)].add(sym)
-    unique_trait_names = {nm for nm, syms in trait_symbols_by_name.items() if len(syms) == 1}
+    file_trait_refs_by_line: dict[tuple[str, int], list[tuple[int, str, str]]] = defaultdict(list)
+    file_trait_syms_by_name: dict[tuple[str, str], set[str]] = defaultdict(set)
+    pkg_trait_syms_by_name: dict[tuple[str, str], set[str]] = defaultdict(set)
+    all_trait_syms_by_name: dict[str, set[str]] = defaultdict(set)
 
-    by_name: dict[tuple[str, str], set[str]] = defaultdict(set)
-    by_trait_sym: dict[str, set[str]] = defaultdict(set)
+    # Index ALL trait symbols (both workspace AND external crates!) so external traits like
+    # `futures_io::AsyncRead#` are recognized on `impl` headers and never conflated with
+    # same-named workspace traits like `tokio::io::AsyncRead#`.
+    for sym, info in gt.sym_info.items():
+        if "impl#[" in sym:
+            continue
+        if SCIP_KIND_NAMES.get(info.kind) == "Trait":
+            m = _TRAIT_SHORT_NAME_RE.search(sym)
+            if m:
+                short_name = m.group(1)
+                all_trait_syms_by_name[short_name].add(sym)
+                pkg = _scip_pkg_prefix(sym)
+                if pkg:
+                    pkg_trait_syms_by_name[(pkg, short_name)].add(sym)
+
+    for sym, refs in gt.refs_by_symbol.items():
+        if "impl#[" in sym or not sym.endswith("#"):
+            continue
+        m = _TRAIT_SHORT_NAME_RE.search(sym)
+        if not m:
+            continue
+        short_name = m.group(1)
+        si = gt.sym_info.get(sym)
+        # Skip workspace symbols positively known to be non-Trait (Struct/Enum/etc.)
+        if si is not None and SCIP_KIND_NAMES.get(si.kind) not in ("Trait", "UnspecifiedKind", "Unknown", None):
+            continue
+        all_trait_syms_by_name[short_name].add(sym)
+        pkg = _scip_pkg_prefix(sym)
+        if pkg:
+            pkg_trait_syms_by_name[(pkg, short_name)].add(sym)
+        for r in refs:
+            file_trait_refs_by_line[(r.realpath, r.line_0)].append((r.byte_col_0, sym, short_name))
+            file_trait_syms_by_name[(r.realpath, short_name)].add(sym)
+
+    # `(full_trait_sym, member_suffix) -> [def_sites, def_idx_sites, call_impl_syms]`
+    by_full_trait: dict[tuple[str, str], tuple[set[tuple[str, int]], set[tuple[str, int]], set[str]]] = {}
+    by_trait_member_sym: dict[str, set[str]] = defaultdict(set)
+    stats = {
+        "by_relationship": 0,
+        "by_impl_header": 0,
+        "by_pkg_unique": 0,
+        "by_file_unique": 0,
+        "by_global_unique": 0,
+        "skipped_ambiguous": 0,
+    }
+
+    def _entry(tr_sym: str, member_suffix: str) -> tuple[set[tuple[str, int]], set[tuple[str, int]], set[str]]:
+        k = (tr_sym, member_suffix)
+        ent = by_full_trait.get(k)
+        if ent is None:
+            ent = (set(), set(), set())
+            by_full_trait[k] = ent
+        return ent
 
     all_impl_syms: set[str] = set()
     for sym in gt.defs_by_symbol.keys():
@@ -1766,40 +1962,127 @@ def _build_trait_impl_members_lookup(
         if "impl#[" in sym:
             all_impl_syms.add(sym)
 
-    for sym in all_impl_syms:
-        si = gt.sym_info.get(sym)
+    for isym in all_impl_syms:
+        linked_via_rel = False
+        si = gt.sym_info.get(isym)
         if si:
             for rel in si.relationships:
                 if rel.is_implementation and rel.symbol:
-                    by_trait_sym[rel.symbol].add(sym)
-        m = IMPL_TRAIT_MEMBER_RE.search(sym)
+                    by_trait_member_sym[rel.symbol].add(isym)
+                    linked_via_rel = True
+        if linked_via_rel:
+            stats["by_relationship"] += 1
+            continue
+
+        m = IMPL_TRAIT_MEMBER_RE.search(isym)
         if not m:
             continue
         trait_name = (m.group(1) or m.group(2) or "").split("::")[-1].strip()
         member_suffix = m.group(3)
-        if trait_name and member_suffix:
-            by_name[(trait_name, member_suffix)].add(sym)
+        if not trait_name or not member_suffix:
+            continue
 
-    return dict(by_name), dict(by_trait_sym), unique_trait_names
+        defs = gt.defs_by_symbol.get(isym, [])
+        # Attribute EACH definition occurrence `d` individually by its own enclosing `impl` header!
+        sym_traits_seen: set[str] = set()
+        any_header_match = False
+        unattributed_defs: list[ResolvedOcc] = []
+        for d in defs:
+            d_traits = _resolve_impl_enclosing_trait_syms(gt, d, trait_name, file_trait_refs_by_line)
+            if d_traits:
+                any_header_match = True
+                sym_traits_seen.update(d_traits)
+                site = (d.realpath, d.line_0)
+                is_idx = not is_non_indexed_target_relpath(d.rel_path)
+                for tr_sym in d_traits:
+                    ds, dsi, _ = _entry(tr_sym, member_suffix)
+                    ds.add(site)
+                    if is_idx:
+                        dsi.add(site)
+            else:
+                unattributed_defs.append(d)
+
+        if any_header_match:
+            # Only attribute concrete call refs `refs_by_symbol[isym]` to `tr_sym` when all
+            # definitions of `isym` belong to that single full trait symbol (no dual-trait SCIP collision).
+            if len(sym_traits_seen) == 1 and not unattributed_defs:
+                only_tr = next(iter(sym_traits_seen))
+                _entry(only_tr, member_suffix)[2].add(isym)
+            stats["by_impl_header"] += 1
+            if not unattributed_defs:
+                continue
+
+        # Fallback for macro-generated impls (no literal `impl ... for` header in source, or `defs == []`):
+        # 1. File-unique trait ref (when defs exist in a file referencing only 1 trait of that short name)
+        # 2. Same-SCIP-package trait identity (e.g. `serde_core 1.0.228 ... impl#[Vec<T>][Serialize]` -> `serde_core ... Serialize#`)
+        # 3. Globally-unique trait symbol across both workspace and external refs.
+        target_defs = unattributed_defs if defs else []
+        file_traits: set[str] = set()
+        for d in target_defs:
+            file_traits.update(file_trait_syms_by_name.get((d.realpath, trait_name), set()))
+
+        chosen_tr: str | None = None
+        if len(file_traits) == 1:
+            chosen_tr = next(iter(file_traits))
+            stats["by_file_unique"] += 1
+        elif len(file_traits) == 0:
+            pkg = _scip_pkg_prefix(isym)
+            pkg_traits = pkg_trait_syms_by_name.get((pkg, trait_name), set()) if pkg else set()
+            if len(pkg_traits) == 1:
+                chosen_tr = next(iter(pkg_traits))
+                stats["by_pkg_unique"] += 1
+            else:
+                global_traits = all_trait_syms_by_name.get(trait_name, set())
+                if len(global_traits) == 1:
+                    chosen_tr = next(iter(global_traits))
+                    stats["by_global_unique"] += 1
+                else:
+                    stats["skipped_ambiguous"] += 1
+        else:
+            stats["skipped_ambiguous"] += 1
+
+        if chosen_tr is not None:
+            ds, dsi, call_syms = _entry(chosen_tr, member_suffix)
+            for d in target_defs:
+                site = (d.realpath, d.line_0)
+                ds.add(site)
+                if not is_non_indexed_target_relpath(d.rel_path):
+                    dsi.add(site)
+            if not any_header_match or (len(sym_traits_seen) == 1 and chosen_tr in sym_traits_seen):
+                call_syms.add(isym)
+
+    return by_full_trait, dict(by_trait_member_sym), stats
 
 
 def _trait_impl_sites_for_symbol(
     sym: str,
     gt: RepoGroundTruth,
-    impl_by_name: dict[tuple[str, str], set[str]],
-    impl_by_trait_sym: dict[str, set[str]],
-    unique_trait_names: set[str],
+    impl_by_full_trait: dict[tuple[str, str], tuple[set[tuple[str, int]], set[tuple[str, int]], set[str]]],
+    impl_by_trait_member_sym: dict[str, set[str]],
 ) -> tuple[set[tuple[str, int]], set[tuple[str, int]], set[tuple[str, int]], set[tuple[str, int]]]:
     """
     If `sym` is a workspace trait member (`Trait#member`), return:
       `(impl_def_sites, impl_def_indexed_sites, impl_call_ref_sites, impl_call_ref_indexed_sites)`
     covering BOTH `impl#[T][Trait]member` definitions AND verified concrete calls to those
-    `impl` symbols (`gt.refs_by_symbol[impl_sym]`), matching standard LSP Find References semantics.
+    `impl` symbols (`gt.refs_by_symbol[impl_sym]`), matched strictly by full SCIP trait identity.
     """
     if "impl#[" in sym:
         return set(), set(), set(), set()
-    matched_impl_syms: set[str] = set(impl_by_trait_sym.get(sym, set()))
 
+    impl_defs: set[tuple[str, int]] = set()
+    impl_defs_idx: set[tuple[str, int]] = set()
+    matched_call_syms: set[str] = set()
+
+    # 1. Exact SCIP `is_implementation` relationships (both defs and calls).
+    for isym in impl_by_trait_member_sym.get(sym, set()):
+        matched_call_syms.add(isym)
+        for d in gt.defs_by_symbol.get(isym, []):
+            site = (d.realpath, d.line_0)
+            impl_defs.add(site)
+            if not is_non_indexed_target_relpath(d.rel_path):
+                impl_defs_idx.add(site)
+
+    # 2. Full SCIP trait identity match (`encl` derived cleanly even when `member_suffix` ends with `#`!).
     si = gt.sym_info.get(sym)
     kind_name = infer_symbol_kind_from_scip(sym, si)
     if kind_name in (
@@ -1812,31 +2095,31 @@ def _trait_impl_sites_for_symbol(
     ):
         m = TRAIT_MEMBER_RE.search(sym)
         if m:
-            trait_name, member_suffix = m.group(1), m.group(2)
+            member_suffix = m.group(2)
             encl = si.enclosing_symbol if si else ""
+            if not encl:
+                # `sym` is `...Trait#<member_suffix>` (where `<member_suffix>` itself may end in `#`
+                # for associated types like `Visitor#Value#`, so slice at `m.start(2)` instead of `rsplit("#")`).
+                encl = sym[: m.start(2)]
             encl_info = gt.sym_info.get(encl) if encl else None
-            if encl_info is None and "#" in sym:
-                encl_info = gt.sym_info.get(sym.rsplit("#", 1)[0] + "#")
             is_trait_member = (
                 kind_name in ("TraitMethod", "AbstractMethod", "AssociatedType")
                 or (encl_info is not None and SCIP_KIND_NAMES.get(encl_info.kind) == "Trait")
             )
-            if is_trait_member and trait_name in unique_trait_names:
-                matched_impl_syms.update(impl_by_name.get((trait_name, member_suffix), set()))
+            if is_trait_member and encl.endswith("#"):
+                ent = impl_by_full_trait.get((encl, member_suffix))
+                if ent is not None:
+                    ds, dsi, call_syms = ent
+                    impl_defs.update(ds)
+                    impl_defs_idx.update(dsi)
+                    matched_call_syms.update(call_syms)
 
-    if not matched_impl_syms:
+    if not impl_defs and not matched_call_syms:
         return set(), set(), set(), set()
 
-    impl_defs: set[tuple[str, int]] = set()
-    impl_defs_idx: set[tuple[str, int]] = set()
     impl_calls: set[tuple[str, int]] = set()
     impl_calls_idx: set[tuple[str, int]] = set()
-    for isym in matched_impl_syms:
-        for d in gt.defs_by_symbol.get(isym, []):
-            site = (d.realpath, d.line_0)
-            impl_defs.add(site)
-            if not is_non_indexed_target_relpath(d.rel_path):
-                impl_defs_idx.add(site)
+    for isym in matched_call_syms:
         for r in gt.refs_by_symbol.get(isym, []):
             site = (r.realpath, r.line_0)
             impl_calls.add(site)
@@ -1854,17 +2137,21 @@ def run_find_refs_bench(
     rsym_bin: str,
 ) -> dict[str, Any]:
     env = toolchain_env()
-    impl_by_name, impl_by_trait_sym, unique_trait_names = _build_trait_impl_members_lookup(gt)
+    impl_by_full_trait, impl_by_trait_member_sym, trait_merge_stats = _build_trait_impl_members_lookup(gt)
 
     total_tp = 0
     total_fp = 0
     total_fn = 0
     total_gt_refs = 0
 
-    # Strict SCIP-occurrence-only micro counters (excluding SCIP impl#[...][Trait]member defs & calls)
+    # Strict SCIP-occurrence-only micro & macro counters (excluding SCIP impl#[...][Trait]member defs & calls)
     strict_tp = 0
     strict_fp = 0
     strict_fn = 0
+    strict_gt_refs = 0
+    strict_macro_precs: list[float] = []
+    strict_macro_recs: list[float] = []
+    strict_macro_f1s: list[float] = []
 
     # Secondary exact-column micro counters (strict SCIP occurrences)
     col_tp = 0
@@ -1956,15 +2243,15 @@ def run_find_refs_bench(
 
         # For workspace trait members, LSP references include BOTH `impl Trait for T { fn member }`
         # definitions AND concrete calls `concrete.member()` to those impl methods, which SCIP emits
-        # under separate `impl#[T][Trait]member` symbols. Union both while reporting `scip_strict_micro`
-        # verbatim for full transparency.
+        # under separate `impl#[T][Trait]member` symbols. Union by full SCIP trait identity while
+        # reporting both `strict` (raw SCIP occurrences) and `expanded` (LSP semantics) cleanly.
         (
             scip_trait_impl_defs,
             scip_trait_impl_defs_idx,
             scip_trait_impl_calls,
             scip_trait_impl_calls_idx,
         ) = _trait_impl_sites_for_symbol(
-            sym, gt, impl_by_name, impl_by_trait_sym, unique_trait_names
+            sym, gt, impl_by_full_trait, impl_by_trait_member_sym
         )
         scip_trait_impl_defs.discard((def_occ.realpath, def_occ.line_0))
         scip_trait_impl_defs_idx.discard((def_occ.realpath, def_occ.line_0))
@@ -2001,9 +2288,19 @@ def run_find_refs_bench(
         total_fn += fn
         total_gt_refs += len(gt_line_set)
 
-        strict_tp += len(pred_line_set & gt_strict_line_set)
-        strict_fp += len(pred_line_set - gt_strict_line_set)
-        strict_fn += len(gt_strict_line_set - pred_line_set)
+        s_tp = len(pred_line_set & gt_strict_line_set)
+        s_fp = len(pred_line_set - gt_strict_line_set)
+        s_fn = len(gt_strict_line_set - pred_line_set)
+        strict_tp += s_tp
+        strict_fp += s_fp
+        strict_fn += s_fn
+        strict_gt_refs += len(gt_strict_line_set)
+        s_prec_i = s_tp / (s_tp + s_fp) if (s_tp + s_fp) > 0 else (1.0 if len(gt_strict_line_set) == 0 else 0.0)
+        s_rec_i = s_tp / (s_tp + s_fn) if (s_tp + s_fn) > 0 else 1.0
+        s_f1_i = (2 * s_prec_i * s_rec_i / (s_prec_i + s_rec_i)) if (s_prec_i + s_rec_i) > 0 else 0.0
+        strict_macro_precs.append(s_prec_i)
+        strict_macro_recs.append(s_rec_i)
+        strict_macro_f1s.append(s_f1_i)
 
         col_tp += len(pred_col_set & gt_col_set)
         col_fp += len(pred_col_set - gt_col_set)
@@ -2137,6 +2434,9 @@ def run_find_refs_bench(
     macro_p = round(sum(macro_precs) / n, 6) if n else 0.0
     macro_r = round(sum(macro_recs) / n, 6) if n else 0.0
     macro_f1 = round(sum(macro_f1s) / n, 6) if n else 0.0
+    strict_macro_p = round(sum(strict_macro_precs) / n, 6) if n else 0.0
+    strict_macro_r = round(sum(strict_macro_recs) / n, 6) if n else 0.0
+    strict_macro_f1 = round(sum(strict_macro_f1s) / n, 6) if n else 0.0
 
     by_kind_out = {}
     for k, d in sorted(by_kind_counts.items()):
@@ -2166,6 +2466,33 @@ def run_find_refs_bench(
         "macro_precision": macro_p,
         "macro_recall": macro_r,
         "macro_f1": macro_f1,
+        "strict": {
+            "total_gt_refs": strict_gt_refs,
+            "tp": strict_tp,
+            "fp": strict_fp,
+            "fn": strict_fn,
+            "micro_precision": strict_p,
+            "micro_recall": strict_r,
+            "micro_f1": strict_f1,
+            "macro_precision": strict_macro_p,
+            "macro_recall": strict_macro_r,
+            "macro_f1": strict_macro_f1,
+        },
+        "expanded": {
+            "total_gt_refs": total_gt_refs,
+            "tp": total_tp,
+            "fp": total_fp,
+            "fn": total_fn,
+            "micro_precision": micro_p,
+            "micro_recall": micro_r,
+            "micro_f1": micro_f1,
+            "macro_precision": macro_p,
+            "macro_recall": macro_r,
+            "macro_f1": macro_f1,
+            "verified_trait_impl_def_hits": verified_trait_impl_def_hits,
+            "verified_trait_impl_call_hits": verified_trait_impl_call_hits,
+            "trait_impl_merge_stats": trait_merge_stats,
+        },
         "scip_strict_micro": {
             "tp": strict_tp,
             "fp": strict_fp,
@@ -2243,6 +2570,10 @@ def aggregate_repos(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
     ref_tp = sum(r["find_refs"]["tp"] for r in repo_results)
     ref_fp = sum(r["find_refs"]["fp"] for r in repo_results)
     ref_fn = sum(r["find_refs"]["fn"] for r in repo_results)
+    s_ref_gt = sum(r["find_refs"].get("strict", {}).get("total_gt_refs", 0) for r in repo_results)
+    s_ref_tp = sum(r["find_refs"].get("strict", {}).get("tp", 0) for r in repo_results)
+    s_ref_fp = sum(r["find_refs"].get("strict", {}).get("fp", 0) for r in repo_results)
+    s_ref_fn = sum(r["find_refs"].get("strict", {}).get("fn", 0) for r in repo_results)
     ref_honest_sym = sum(r["find_refs"]["honest_incomplete_miss_symbols"] for r in repo_results)
     ref_honest_fn = sum(r["find_refs"]["honest_incomplete_miss_fn_count"] for r in repo_results)
     ref_unres_sym = sum(r["find_refs"]["target_unresolved_symbols"] for r in repo_results)
@@ -2253,6 +2584,9 @@ def aggregate_repos(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
     mp = ref_tp / (ref_tp + ref_fp) if (ref_tp + ref_fp) else 0.0
     mr = ref_tp / (ref_tp + ref_fn) if (ref_tp + ref_fn) else 0.0
     mf1 = (2 * mp * mr / (mp + mr)) if (mp + mr) else 0.0
+    smp = s_ref_tp / (s_ref_tp + s_ref_fp) if (s_ref_tp + s_ref_fp) else 0.0
+    smr = s_ref_tp / (s_ref_tp + s_ref_fn) if (s_ref_tp + s_ref_fn) else 0.0
+    smf1 = (2 * smp * smr / (smp + smr)) if (smp + smr) else 0.0
 
     def r6(a: int, b: int) -> float:
         return round(a / b, 6) if b else 0.0
@@ -2296,6 +2630,36 @@ def aggregate_repos(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
             )
             if repo_results
             else 0.0,
+            "strict": {
+                "total_gt_refs": s_ref_gt,
+                "tp": s_ref_tp,
+                "fp": s_ref_fp,
+                "fn": s_ref_fn,
+                "micro_precision": round(smp, 6),
+                "micro_recall": round(smr, 6),
+                "micro_f1": round(smf1, 6),
+                "macro_f1_mean": round(
+                    sum(r["find_refs"].get("strict", {}).get("macro_f1", 0.0) for r in repo_results)
+                    / len(repo_results),
+                    6,
+                )
+                if repo_results
+                else 0.0,
+            },
+            "expanded": {
+                "total_gt_refs": ref_gt,
+                "tp": ref_tp,
+                "fp": ref_fp,
+                "fn": ref_fn,
+                "micro_precision": round(mp, 6),
+                "micro_recall": round(mr, 6),
+                "micro_f1": round(mf1, 6),
+                "macro_f1_mean": round(
+                    sum(r["find_refs"]["macro_f1"] for r in repo_results) / len(repo_results), 6
+                )
+                if repo_results
+                else 0.0,
+            },
             "honest_incomplete_miss_symbols": ref_honest_sym,
             "honest_incomplete_miss_symbol_rate": r6(ref_honest_sym, ref_syms),
             "honest_incomplete_miss_fn_count": ref_honest_fn,
@@ -2693,9 +3057,11 @@ def main() -> int:
             print(f"  Running Find-Refs ({len(ref_samples)} sampled symbols) via rsym refs...", flush=True)
         ref_res = run_find_refs_bench(gt, ref_samples, world_path, args.rsym_bin)
         if ref_samples:
+            st = ref_res["strict"]
             print(
-                f"    Refs: micro P={ref_res['micro_precision']*100:.1f}% R={ref_res['micro_recall']*100:.1f}% "
+                f"    Refs [expanded]: micro P={ref_res['micro_precision']*100:.1f}% R={ref_res['micro_recall']*100:.1f}% "
                 f"F1={ref_res['micro_f1']*100:.1f}% | macro F1={ref_res['macro_f1']*100:.1f}% | "
+                f"strict F1={st['micro_f1']*100:.1f}% (P={st['micro_precision']*100:.1f}% R={st['micro_recall']*100:.1f}%) | "
                 f"honest_inc_sym={ref_res['honest_incomplete_miss_symbols']} "
                 f"unres_sym={ref_res['target_unresolved_symbols']} "
                 f"SILENT_MISS_SYM={ref_res['silent_miss_symbols']}/{ref_res['total_sampled']} "

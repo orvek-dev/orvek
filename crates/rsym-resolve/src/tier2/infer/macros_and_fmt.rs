@@ -476,12 +476,25 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
     /// Parse `wrapped` (`fn __m() { ... }` / `async fn __s() { ... }`) into a tiny ephemeral
     /// `SyntaxTree`, evaluate its body sharing the active lexical scopes/locals/local ADTs,
     /// and return its inferred type. Centralizes ephemeral macro-body inference in one non-inlined
-    /// helper to avoid duplicating `FnInferCtx` setup across 5 macro handlers.
+    /// helper to avoid duplicating `FnInferCtx` setup across macro handlers.
     #[inline(never)]
-    fn infer_ephemeral_fn_expr(
+    pub(super) fn infer_ephemeral_fn_expr(
         &mut self,
         wrapped: &str,
         expected: Option<&TypeExpr>,
+    ) -> Option<TypeExpr> {
+        self.infer_ephemeral_fn_expr_at(wrapped, expected, None)
+    }
+
+    /// Variant of [`Self::infer_ephemeral_fn_expr`] that also maps resolved `method_hits`,
+    /// `field_hits`, `tuple_field_hits`, and `uncertain_norm_offsets` back to real source byte
+    /// offsets when `map_span = Some((src_inner_start, wrapped_prefix_len))` and `self.need_method_hits`.
+    #[inline(never)]
+    pub(super) fn infer_ephemeral_fn_expr_at(
+        &mut self,
+        wrapped: &str,
+        expected: Option<&TypeExpr>,
+        map_span: Option<(u32, u32)>,
     ) -> Option<TypeExpr> {
         let sub_tree = SyntaxTree::build_for_range(wrapped, 0, wrapped.len() as u32, 1);
         let fn_n = sub_tree
@@ -491,6 +504,10 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             .find(|(_, n)| n.kind == SyntaxKind::FN)
             .map(|(i, _)| i as u32)?;
         let body = sub_tree.find_child(fn_n, SyntaxKind::BLOCK_EXPR)?;
+        let collect_hits = map_span.is_some()
+            && self.need_method_hits
+            && self.ephemeral_macro_depth == 0
+            && !self.probe_budget_exhausted();
         let mut sub_ctx = FnInferCtx::new(
             &sub_tree,
             self.session,
@@ -510,11 +527,66 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             },
         );
         sub_ctx.scopes = self.scopes.clone();
+        // Strip outer-tree AST node IDs (`ref_expr_nids`, `init_expr_nid`, `inlay_hint_idx`) so
+        // refinements inside the ephemeral sub-tree never index `sub_tree.nodes` with outer IDs.
+        for scope in &mut sub_ctx.scopes {
+            for entry in scope.values_mut() {
+                entry.ref_expr_nids.clear();
+                entry.init_expr_nid = None;
+                entry.inlay_hint_idx = None;
+            }
+        }
         sub_ctx.local_fns = self.local_fns.clone();
         sub_ctx.local_adts = self.local_adts.clone();
-        sub_ctx.need_method_hits = false;
+        sub_ctx.need_method_hits = collect_hits;
+        sub_ctx.target_method_name = self.target_method_name;
         sub_ctx.ephemeral_macro_depth = self.ephemeral_macro_depth.saturating_add(1);
-        sub_ctx.infer_expr(body, expected)
+        let out = sub_ctx.infer_expr(body, expected);
+        if collect_hits && let Some((src_base, prefix_len)) = map_span {
+            let remap = |off: u32| -> Option<u32> {
+                off.checked_sub(prefix_len)
+                    .and_then(|rel| src_base.checked_add(rel))
+            };
+            for (k, v) in sub_ctx.method_hits {
+                if let Some(real_off) = remap(k) {
+                    self.method_hits.entry(real_off).or_insert(v);
+                }
+            }
+            for (k, v) in sub_ctx.field_hits {
+                if let Some(real_off) = remap(k) {
+                    self.field_hits.entry(real_off).or_insert(v);
+                }
+            }
+            for (k, v) in sub_ctx.tuple_field_hits {
+                if let Some(real_off) = remap(k) {
+                    self.tuple_field_hits.entry(real_off).or_insert(v);
+                }
+            }
+            for k in sub_ctx.uncertain_norm_offsets {
+                if let Some(real_off) = remap(k) {
+                    self.uncertain_norm_offsets.insert(real_off);
+                }
+            }
+            self.method_probe_count = self
+                .method_probe_count
+                .saturating_add(sub_ctx.method_probe_count);
+            self.field_probe_count = self
+                .field_probe_count
+                .saturating_add(sub_ctx.field_probe_count);
+        }
+        out
+    }
+
+    /// Compute the exact source byte offset of `sub` inside `self.src` (zero-copy pointer diff).
+    #[inline]
+    fn src_offset_of_slice(&self, sub: &str) -> Option<u32> {
+        let base = self.src.as_ptr() as usize;
+        let ptr = sub.as_ptr() as usize;
+        if ptr >= base && ptr.saturating_add(sub.len()) <= base.saturating_add(self.src.len()) {
+            u32::try_from(ptr - base).ok()
+        } else {
+            None
+        }
     }
 
     /// Stdlib `core::task::ready!(expr)`: evaluate inner expression (`Poll<T>`) and peel `Poll<T>` -> `T`!
@@ -525,8 +597,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         if inner.is_empty() {
             return None;
         }
-        let wrapped = format!("fn __r() {{ {inner} }}");
-        let inner_ty = self.infer_ephemeral_fn_expr(&wrapped, None)?;
+        const PREFIX: &str = "fn __r() { ";
+        let wrapped = format!("{PREFIX}{inner} }}");
+        let map_span = self
+            .src_offset_of_slice(inner)
+            .map(|off| (off, PREFIX.len() as u32));
+        let inner_ty = self.infer_ephemeral_fn_expr_at(&wrapped, None, map_span)?;
         let unref = unref_ty(&inner_ty);
         if unref.head_name() == Some("Poll") && !unref.args.is_empty() {
             Some(unref.args[0].clone())
@@ -594,8 +670,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             return None;
         }
         let clean = inner.trim_end_matches(',').trim();
-        let wrapped = format!("fn __d() {{ ({clean}) }}");
-        self.infer_ephemeral_fn_expr(&wrapped, None)
+        const PREFIX: &str = "fn __d() { (";
+        let wrapped = format!("{PREFIX}{clean}) }}");
+        let map_span = self
+            .src_offset_of_slice(clean)
+            .map(|off| (off, PREFIX.len() as u32));
+        self.infer_ephemeral_fn_expr_at(&wrapped, None, map_span)
     }
 
     pub(super) fn apply_pin_macro(&mut self, macro_nid: u32) {
@@ -606,16 +686,34 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         let Some(inner) = strip_macro_delims(raw) else {
             return;
         };
+        const PREFIX: &str = "fn __p() { ";
         for part in inner.split(';') {
             let p = part.trim().trim_end_matches(',');
             if p.is_empty() {
                 continue;
             }
             if let Some((lhs, rhs)) = p.split_once('=') {
-                let name = lhs.trim();
+                // Support both `tokio::pin!(fut = expr)` and `tokio::pin! { let [mut] fut = expr; }`.
+                let mut name = lhs.trim();
+                if let Some(rest) = name.strip_prefix("let")
+                    && rest.starts_with(char::is_whitespace)
+                {
+                    name = rest.trim_start();
+                }
+                if let Some(rest) = name.strip_prefix("mut")
+                    && rest.starts_with(char::is_whitespace)
+                {
+                    name = rest.trim_start();
+                }
                 let rhs_s = rhs.trim();
                 if is_simple_ident(name)
-                    && let Some(mut val_ty) = self.infer_macro_snippet_type(rhs_s)
+                    && let Some(mut val_ty) = self.infer_macro_snippet_type(rhs_s).or_else(|| {
+                        let wrapped = format!("{PREFIX}{rhs_s} }}");
+                        let map_span = self
+                            .src_offset_of_slice(rhs_s)
+                            .map(|off| (off, PREFIX.len() as u32));
+                        self.infer_ephemeral_fn_expr_at(&wrapped, None, map_span)
+                    })
                 {
                     val_ty.push_outer_wrapper(crate::sig::OuterWrapper::MutableRef);
                     let mut pin_ty = TypeExpr::simple("Pin");
@@ -683,8 +781,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         if inner.is_empty() || inner.len() > 512 {
             return None;
         }
-        let wrapped = format!("fn __m() {{ {inner} }}");
-        self.infer_ephemeral_fn_expr(&wrapped, None)
+        const PREFIX: &str = "fn __m() { ";
+        let wrapped = format!("{PREFIX}{inner} }}");
+        let map_span = self
+            .src_offset_of_slice(inner)
+            .map(|off| (off, PREFIX.len() as u32));
+        self.infer_ephemeral_fn_expr_at(&wrapped, None, map_span)
     }
 
     /// Canonical `core::ptr::addr_of!(place)` -> `*const T` / `addr_of_mut!(place)` -> `*mut T`.
@@ -1176,8 +1278,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         let raw = self.tree.node_text(self.src, tt).trim();
         let inner = strip_macro_delims(raw)?.trim();
         let first = extract_first_macro_item(inner)?;
-        let wrapped = format!("fn __m() {{ {first} }}");
-        let mut ty = self.infer_ephemeral_fn_expr(&wrapped, None)?;
+        const PREFIX: &str = "fn __m() { ";
+        let wrapped = format!("{PREFIX}{first} }}");
+        let map_span = self
+            .src_offset_of_slice(first)
+            .map(|off| (off, PREFIX.len() as u32));
+        let mut ty = self.infer_ephemeral_fn_expr_at(&wrapped, None, map_span)?;
         let peel_poll = |t: TypeExpr| -> TypeExpr {
             let u = unref_ty(&t);
             if u.head_name() == Some("Poll") && !u.args.is_empty() {
@@ -1187,15 +1293,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             }
         };
         let expand_res = |this: &mut Self, t: TypeExpr| -> TypeExpr {
-            if matches!(t.head_name(), Some("Result" | "Option")) {
+            if t.head_name() == Some("Option")
+                || (t.head_name() == Some("Result") && t.args.len() >= 2)
+            {
                 t
             } else {
-                this.session.expand_type_alias_in_scope(
-                    this.crate_id,
-                    this.from_mod,
-                    &this.inline_path,
-                    t,
-                )
+                this.expand_type_alias_with_origin(t)
             }
         };
         match short {
@@ -2279,7 +2382,8 @@ pub(super) fn scrub_unrefined_none_placeholder(ty: &mut TypeExpr) {
         && ty.args.len() == 1
         && ty.args[0].head_name() == Some(NONE_ELEM_PLACEHOLDER)
     {
-        ty.args.clear();
+        // Keep `Option<_>` honest (`PartiallyUnknown`) instead of stripping args to bare `Option`!
+        ty.args[0] = TypeExpr::simple("_");
         return;
     }
     for a in &mut ty.args {
