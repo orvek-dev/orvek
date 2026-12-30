@@ -1,4 +1,4 @@
-//! Zero-copy `#[repr(C)]` binary format definitions (v4) for per-crate `shard.ridx`
+//! Zero-copy `#[repr(C)]` binary format definitions (v1) for per-crate `shard.ridx`
 //! and merged routing super-index `world.ridx`, plus delta-varint codecs and stable 64-bit hashes.
 
 use bytemuck::{Pod, Zeroable};
@@ -6,20 +6,12 @@ use bytemuck::{Pod, Zeroable};
 pub const SHARD_MAGIC: [u8; 8] = *b"RSYMSHRD";
 pub const WORLD_MAGIC: [u8; 8] = *b"RSYMWRLD";
 /// Binary `#[repr(C)]` mmap layout version for `shard.ridx` and `world.ridx`.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 1;
 /// Extractor & index semantics version (distinct from binary `FORMAT_VERSION`).
-/// Bumped whenever extraction semantics change (e.g. macro export visibility, `#[cfg]`
-/// filtering, transitive file `#[cfg]` propagation, integration-test `mod` discovery,
-/// `core::num` / MBE expansion & cfg-aware dedup, import/impl metadata, item-level
-/// `MACRO_CALL` / `ATTR` / `use`-segment `ident_postings` via `CTX_ITEM_MACRO`,
-/// multi-token joint punctuation separators in `rsym-mbe`, file-scoped `macro_rules!`
-/// precedence, outer-delimiter stripping in `expand_pin_project`, 128 KiB MBE tables,
-/// pure-static `#[pin_project]` attribute synthesis, full Rust literal unescaping for
-/// `#[path]` attributes + whitespace-tolerant `macro_rules !` export prefiltering, and
-/// exact normalized package-name matching for Cargo `OUT_DIR` discovery) without
-/// altering the binary mmap layout, automatically invalidating stale CAS shards,
-/// `.rsym/plan.json`, and `world.ridx.stamp`.
-pub const SEMANTIC_VERSION: u32 = 14;
+/// Stored inside `WorldHeader.semantic_version` and folded into CAS shard hashes,
+/// `plan.json`, `plan.bin`, and `world.ridx.stamp` so semantic upgrades isolate cleanly
+/// without altering the binary mmap layout.
+pub const SEMANTIC_VERSION: u32 = 1;
 
 /// Sentinel stored in `sig_pool` `param_count` byte when a function has unknown/variadic/`#[cfg]`
 /// parameters or when the item is not a function.
@@ -332,7 +324,7 @@ unsafe impl Zeroable for ShardFileEntry {}
 unsafe impl Pod for ShardFileEntry {}
 const _: () = assert!(std::mem::size_of::<ShardFileEntry>() == 24);
 
-/// Fixed 128 bytes header for per-crate `shard.ridx` (v4).
+/// Fixed 128 bytes header for per-crate `shard.ridx` (v1).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ShardHeader {
@@ -366,7 +358,7 @@ unsafe impl Pod for ShardHeader {}
 const _: () = assert!(std::mem::size_of::<ShardHeader>() == 128);
 
 // ============================================================================
-// Merged Routing Super-Index `world.ridx` Records (v4)
+// Merged Routing Super-Index `world.ridx` Records (v1)
 // ============================================================================
 
 /// Fixed 8 bytes per directed Cargo extern-crate dependency edge in `world.ridx`.
@@ -432,7 +424,7 @@ unsafe impl Zeroable for WsFnSpan {}
 unsafe impl Pod for WsFnSpan {}
 const _: () = assert!(std::mem::size_of::<WsFnSpan>() == 8);
 
-/// Fixed 168 bytes header for merged `world.ridx` (v4).
+/// Fixed 168 bytes header for merged `world.ridx` (v1).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct WorldHeader {
@@ -447,7 +439,9 @@ pub struct WorldHeader {
     pub num_global_impls: u32,
     pub num_ident_keys: u32,
     pub num_crate_deps: u32,
-    pub _pad: u32,
+    /// Extractor/index semantics version (`SEMANTIC_VERSION`), self-describing without
+    /// altering the 168-byte 8-byte-aligned header layout.
+    pub semantic_version: u32,
 
     pub ws_root_off: u32,
     pub shards_dir_off: u32,
@@ -710,8 +704,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semantic_v9_keeps_binary_format_v4() {
-        assert_eq!(FORMAT_VERSION, 4);
-        assert_eq!(SEMANTIC_VERSION, 14);
+    fn format_and_semantic_versions_are_v1() {
+        assert_eq!(FORMAT_VERSION, 1);
+        assert_eq!(SEMANTIC_VERSION, 1);
+        assert_eq!(std::mem::size_of::<WorldHeader>(), 168);
+        assert_eq!(std::mem::align_of::<WorldHeader>(), 4);
     }
 }

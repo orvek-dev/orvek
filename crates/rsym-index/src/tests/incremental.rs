@@ -1533,8 +1533,11 @@ fn p0_4_world_stamp_and_plan_invalidate_on_excluded_path_dep_manifest_change() {
 #[test]
 fn p0_5_semantic_version_bumped_and_rejects_v5_upgrade_artifacts() {
     const {
-        assert!(FORMAT_VERSION == 4);
-        assert!(SEMANTIC_VERSION >= 6);
+        assert!(FORMAT_VERSION == 1);
+        assert!(SEMANTIC_VERSION == 1);
+        assert!(PLAN_VERSION == 1);
+        assert!(PLAN_BIN_VERSION == 1);
+        assert!(STAMP_VERSION == 1);
     }
 
     let tmp = TempDirGuard::new("p0_5_sem_ver");
@@ -1557,14 +1560,14 @@ fn p0_5_semantic_version_bumped_and_rejects_v5_upgrade_artifacts() {
     };
     index_workspace(&opts).expect("build world");
 
-    // Downgrade companion plan.json and world.ridx.stamp to semantic_version = 5.
+    // Mismatch companion plan.json and world.ridx.stamp semantic_version (e.g. legacy v5).
     let mut plan = IndexPlan::load(&world_path).expect("load plan");
     plan.semantic_version = 5;
-    plan.save(&world_path).expect("save downgraded plan");
+    plan.save(&world_path).expect("save mismatched plan");
     let stamp_p = world_stamp_path(&world_path);
     let stamp_txt = fs::read_to_string(&stamp_p).unwrap();
-    let old_hdr = format!("RSYM_STAMP_V4 {FORMAT_VERSION} {SEMANTIC_VERSION} ");
-    let v5_hdr = format!("RSYM_STAMP_V4 {FORMAT_VERSION} 5 ");
+    let old_hdr = format!("{STAMP_MAGIC} {FORMAT_VERSION} {SEMANTIC_VERSION} ");
+    let v5_hdr = format!("{STAMP_MAGIC} {FORMAT_VERSION} 5 ");
     fs::write(&stamp_p, stamp_txt.replacen(&old_hdr, &v5_hdr, 1)).unwrap();
 
     assert!(
@@ -2399,7 +2402,7 @@ fn fallback_rebuild_with_untouched_macro_export_file_stays_incremental() {
         threads: 2,
         cargo_cfg: CargoConfig::default(),
     };
-    index_workspace_locked(&opts, false).unwrap();
+    index_workspace_locked(&opts, false, None).unwrap();
 
     // 1. Edit `src/lib.rs` (which has private `macro_rules! local_only`, forcing per-crate
     //    `FallbackRebuild` -> `build_or_reuse_shard`) WITHOUT touching `src/generated.rs`.
@@ -2502,7 +2505,7 @@ fn exported_macro_spaced_syntax_path_swap_cfg_toggle_and_include_promotion_stay_
         threads: 2,
         cargo_cfg: CargoConfig::default(),
     };
-    index_workspace_locked(&opts, false).unwrap();
+    index_workspace_locked(&opts, false, None).unwrap();
 
     // 1. Spaced `macro_rules ! emit_item` must expand in downstream `consumer`, and
     //    `#[path = "\x61.rs"]` must attach `a.rs` (`RealA`), NOT `x61.rs` (`WrongX61`).
@@ -2532,7 +2535,7 @@ fn exported_macro_spaced_syntax_path_swap_cfg_toggle_and_include_promotion_stay_
         inc_swap.is_none(),
         "swapping #[path] to a different external exporter file must abort incremental refresh"
     );
-    index_workspace_locked(&opts, false).unwrap();
+    index_workspace_locked(&opts, false, None).unwrap();
     {
         let w = MmapWorld::open(&world_path).unwrap();
         assert!(
@@ -2567,7 +2570,7 @@ fn exported_macro_spaced_syntax_path_swap_cfg_toggle_and_include_promotion_stay_
         "pub fn base() -> u32 { 1 }\n",
     )
     .unwrap();
-    index_workspace_locked(&opts, false).unwrap();
+    index_workspace_locked(&opts, false, None).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(
         ws.join("provider/src/lib.rs"),
@@ -2993,6 +2996,7 @@ fn extracted_file_sig_prevents_false_fresh_stamp_after_concurrent_edit() {
         &tc,
         &extracted_sigs,
         &rustc_hash::FxHashMap::default(),
+        &[],
     )
     .unwrap();
 
@@ -3345,6 +3349,7 @@ fn macro_export_concurrent_edit_after_macro_scan_never_stamps_false_fresh() {
         &tc,
         &extracted_sigs,
         &rustc_hash::FxHashMap::default(),
+        &[],
     )
     .unwrap();
     assert!(

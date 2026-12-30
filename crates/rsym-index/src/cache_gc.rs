@@ -1,0 +1,839 @@
+//! Cache introspection (`inspect_cache_info`, `inspect_index_status`) and safe lifecycle
+//! garbage collection (`run_cache_gc`) for workspace-local and global `rsym` caches.
+
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use rsym_store::{
+    FORMAT_VERSION, MmapWorld, SEMANTIC_VERSION, canonicalize_clean, resolve_world_data_path,
+    world_file_sig,
+};
+use rustc_hash::FxHashSet;
+use serde::{Deserialize, Serialize};
+
+use crate::compat::{IndexCompatibilityReport, check_index_compatibility};
+use crate::config_state::{ConfigIntentSource, load_workspace_config_state};
+use crate::discovery::CargoConfig;
+use crate::{compat_dir_name, is_compat_dir_name, rsym_root_dir_for, world_dir_for};
+
+/// Default minimum age (seconds) before unreferenced shards, locks, or inactive version dirs
+/// become eligible for garbage collection (protects concurrent in-flight indexing).
+pub const DEFAULT_GC_MIN_AGE_SECS: u64 = 600;
+
+/// Metadata for an inactive version-isolated cache directory under `<ws>/.rsym/f*-s*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InactiveVersionDirInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub files: usize,
+}
+
+/// Complete cache introspection report for a workspace and global CAS/proc-macro caches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheInfo {
+    pub ws_root: PathBuf,
+    pub rsym_root: PathBuf,
+    pub active_world_dir: PathBuf,
+    pub active_world_path: PathBuf,
+    pub compat_dir_name: String,
+    pub world_bytes: u64,
+    pub ws_shards_total: usize,
+    pub ws_shards_bytes: u64,
+    pub ws_shards_referenced: usize,
+    pub ws_shards_reclaimable: usize,
+    pub ws_shards_reclaimable_bytes: u64,
+    pub ws_lock_files: usize,
+    pub inactive_version_dirs: Vec<InactiveVersionDirInfo>,
+    pub legacy_root_bytes: u64,
+    pub global_shards_dir: PathBuf,
+    pub global_shards_total: usize,
+    pub global_shards_bytes: u64,
+    pub global_shards_referenced_by_ws: usize,
+    pub global_lock_files: usize,
+    pub pm_cache_dir: PathBuf,
+    pub pm_cache_files: usize,
+    pub pm_cache_bytes: u64,
+    pub last_built_unix_secs: Option<u64>,
+    pub compatibility: IndexCompatibilityReport,
+}
+
+/// High-level workspace index status summary (for `rsym status` / tooling).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStatusInfo {
+    pub ws_root: PathBuf,
+    pub world_path: PathBuf,
+    pub format_version: u32,
+    pub semantic_version: u32,
+    pub compat_dir: String,
+    pub compatibility: IndexCompatibilityReport,
+    pub crates_total: Option<u32>,
+    pub ws_crates: Option<u32>,
+    pub ws_files: Option<u32>,
+    pub world_bytes: Option<u64>,
+    pub config_source: Option<ConfigIntentSource>,
+}
+
+/// Options governing [`run_cache_gc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcOptions {
+    pub dry_run: bool,
+    pub include_global: bool,
+    pub max_bytes: Option<u64>,
+    pub max_age_secs: Option<u64>,
+    pub min_age_secs: u64,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            include_global: false,
+            max_bytes: None,
+            max_age_secs: None,
+            min_age_secs: DEFAULT_GC_MIN_AGE_SECS,
+        }
+    }
+}
+
+/// Summary of items removed (or eligible for removal under `dry_run`) by [`run_cache_gc`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub ws_shards_removed: usize,
+    pub ws_shards_bytes_freed: u64,
+    pub ws_locks_removed: usize,
+    pub inactive_dirs_removed: usize,
+    pub inactive_dirs_bytes_freed: u64,
+    pub legacy_files_removed: usize,
+    pub legacy_bytes_freed: u64,
+    pub global_shards_removed: usize,
+    pub global_shards_bytes_freed: u64,
+    pub global_locks_removed: usize,
+    pub pm_cache_removed: usize,
+    pub pm_cache_bytes_freed: u64,
+    pub total_bytes_freed: u64,
+    pub protected_active_shards: usize,
+}
+
+enum ActiveWorldShards {
+    /// Active `world.ridx` opened cleanly; exact referenced `<hex>.ridx` filenames are known.
+    Known(FxHashSet<String>),
+    /// No `world.ridx` exists on disk.
+    Absent,
+    /// `world.ridx` exists but could not be opened/validated; refuse to prune active ws shards.
+    Unreadable,
+}
+
+fn load_active_world_shards(world_path: &Path) -> ActiveWorldShards {
+    let data_path = resolve_world_data_path(world_path);
+    if !world_path.exists() && !data_path.exists() {
+        return ActiveWorldShards::Absent;
+    }
+    let Ok(world) = MmapWorld::open(world_path) else {
+        return ActiveWorldShards::Unreadable;
+    };
+    let mut set = FxHashSet::with_capacity_and_hasher(world.crates().len(), Default::default());
+    for c in world.crates() {
+        let hex = blake3::Hash::from(c.crate_blake3).to_hex();
+        set.insert(format!("{hex}.ridx"));
+    }
+    ActiveWorldShards::Known(set)
+}
+
+fn age_secs_from(mtime: SystemTime, now: SystemTime) -> u64 {
+    now.duration_since(mtime).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn file_mtime(md: &fs::Metadata) -> SystemTime {
+    md.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Recursively compute `(total_bytes, file_count, newest_mtime)` of `dir` without following symlinks.
+fn dir_tree_stats(dir: &Path) -> (u64, usize, Option<SystemTime>) {
+    let mut total_bytes = 0u64;
+    let mut file_count = 0usize;
+    let mut newest: Option<SystemTime> = fs::symlink_metadata(dir)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                if let Ok(md) = fs::symlink_metadata(&p)
+                    && let Ok(mt) = md.modified()
+                    && newest.is_none_or(|n| mt > n)
+                {
+                    newest = Some(mt);
+                }
+                stack.push(p);
+            } else if ft.is_file()
+                && let Ok(md) = fs::symlink_metadata(&p)
+            {
+                total_bytes = total_bytes.saturating_add(md.len());
+                file_count += 1;
+                if let Ok(mt) = md.modified()
+                    && newest.is_none_or(|n| mt > n)
+                {
+                    newest = Some(mt);
+                }
+            }
+        }
+    }
+    (total_bytes, file_count, newest)
+}
+
+fn is_legacy_rsym_root_artifact(name: &str) -> bool {
+    matches!(
+        name,
+        "world.ridx"
+            | "world.ridx.stamp"
+            | "plan.json"
+            | "plan.bin"
+            | "degraded.cache.json"
+            | "degraded-shared.ridx"
+            | "shards"
+    ) || (name.starts_with("world.") && name.ends_with(".snap.ridx"))
+}
+
+fn is_lock_file_currently_held(lock_path: &Path) -> bool {
+    if !lock_path.is_file() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+        return true;
+    };
+    file.try_lock().is_err()
+}
+
+fn try_remove_unheld_lock(lock_path: &Path, dry_run: bool) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+        return false;
+    };
+    if file.try_lock().is_err() {
+        return false;
+    }
+    if dry_run {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Windows forbids unlinking an open handle; release lock immediately before remove.
+        drop(file);
+        fs::remove_file(lock_path).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        // Keep the exclusive flock held across `unlink(2)` on Unix to narrow the race window.
+        let ok = fs::remove_file(lock_path).is_ok();
+        drop(file);
+        ok
+    }
+}
+
+/// Inspect workspace-local, version-isolated, legacy, global CAS, and proc-macro disk caches.
+pub fn inspect_cache_info(
+    ws_root: &Path,
+    world_path: &Path,
+    global_shards_dir: &Path,
+    pm_cache_dir: Option<&Path>,
+    manifest_path: Option<&Path>,
+    expected_include_std: Option<bool>,
+    expected_cargo_cfg: Option<&CargoConfig>,
+) -> CacheInfo {
+    let active_world_dir = world_dir_for(world_path);
+    let rsym_root = rsym_root_dir_for(world_path);
+    let pm_dir = pm_cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(rsym_mbe::default_pm_cache_dir);
+
+    let compatibility = check_index_compatibility(
+        world_path,
+        manifest_path,
+        Some(ws_root),
+        expected_include_std,
+        false,
+        expected_cargo_cfg,
+        false,
+    );
+
+    let data_path = resolve_world_data_path(world_path);
+    let world_bytes = fs::metadata(&data_path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    let last_built_unix_secs = compatibility
+        .last_built_unix_secs
+        .or_else(|| world_file_sig(world_path).map(|(_, sec, _)| sec));
+
+    let active_shards = load_active_world_shards(world_path);
+
+    // 1. Workspace shards + lock files in `<active_world_dir>/shards/`.
+    let ws_shards_dir = active_world_dir.join("shards");
+    let mut ws_shards_total = 0usize;
+    let mut ws_shards_bytes = 0u64;
+    let mut ws_shards_referenced = 0usize;
+    let mut ws_shards_reclaimable = 0usize;
+    let mut ws_shards_reclaimable_bytes = 0u64;
+    if let Ok(rd) = fs::read_dir(&ws_shards_dir) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".ridx") && !name.ends_with(".tmp") {
+                continue;
+            }
+            let len = entry.metadata().map_or(0, |m| m.len());
+            if name.ends_with(".ridx") {
+                ws_shards_total += 1;
+                ws_shards_bytes = ws_shards_bytes.saturating_add(len);
+                match &active_shards {
+                    ActiveWorldShards::Known(set) if set.contains(name) => {
+                        ws_shards_referenced += 1;
+                    }
+                    ActiveWorldShards::Known(_) | ActiveWorldShards::Absent => {
+                        ws_shards_reclaimable += 1;
+                        ws_shards_reclaimable_bytes =
+                            ws_shards_reclaimable_bytes.saturating_add(len);
+                    }
+                    ActiveWorldShards::Unreadable => {}
+                }
+            } else {
+                ws_shards_bytes = ws_shards_bytes.saturating_add(len);
+                ws_shards_reclaimable += 1;
+                ws_shards_reclaimable_bytes = ws_shards_reclaimable_bytes.saturating_add(len);
+            }
+        }
+    }
+
+    let ws_lock_files = count_lock_files(&ws_shards_dir.join(".locks"));
+
+    // 2. Inactive version directories (`f*-s*`) and legacy root files inside `.rsym/`.
+    let mut inactive_version_dirs = Vec::new();
+    let mut legacy_root_bytes = 0u64;
+    let canon_active_dir = canonicalize_clean(&active_world_dir);
+    let canon_rsym_root = canonicalize_clean(&rsym_root);
+    let is_rsym_dir = rsym_root.file_name() == Some(OsStr::new(".rsym"));
+    let has_version_subdir_layout = is_rsym_dir && canon_rsym_root != canon_active_dir;
+    if is_rsym_dir && let Ok(rd) = fs::read_dir(&rsym_root) {
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() && is_compat_dir_name(name) {
+                if canonicalize_clean(&path) != canon_active_dir {
+                    let (bytes, files, _) = dir_tree_stats(&path);
+                    inactive_version_dirs.push(InactiveVersionDirInfo {
+                        name: name.to_owned(),
+                        path,
+                        bytes,
+                        files,
+                    });
+                }
+            } else if has_version_subdir_layout && is_legacy_rsym_root_artifact(name) {
+                if ft.is_dir() {
+                    let (bytes, _, _) = dir_tree_stats(&path);
+                    legacy_root_bytes = legacy_root_bytes.saturating_add(bytes);
+                } else if ft.is_file() {
+                    legacy_root_bytes =
+                        legacy_root_bytes.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+                }
+            }
+        }
+    }
+    rsym_store::sort_unstable_by_cmp(&mut inactive_version_dirs, |a, b| a.name.cmp(&b.name));
+
+    // 3. Global CAS shards + locks.
+    let mut global_shards_total = 0usize;
+    let mut global_shards_bytes = 0u64;
+    let mut global_shards_referenced_by_ws = 0usize;
+    if let Ok(rd) = fs::read_dir(global_shards_dir) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".ridx") {
+                continue;
+            }
+            global_shards_total += 1;
+            global_shards_bytes =
+                global_shards_bytes.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+            if let ActiveWorldShards::Known(ref set) = active_shards
+                && set.contains(name)
+            {
+                global_shards_referenced_by_ws += 1;
+            }
+        }
+    }
+    let global_lock_files = count_lock_files(&global_shards_dir.join(".locks"));
+
+    // 4. Proc-macro disk cache.
+    let (pm_cache_bytes, pm_cache_files, _) = if pm_dir.is_dir() {
+        dir_tree_stats(&pm_dir)
+    } else {
+        (0, 0, None)
+    };
+
+    CacheInfo {
+        ws_root: ws_root.to_path_buf(),
+        rsym_root,
+        active_world_dir,
+        active_world_path: world_path.to_path_buf(),
+        compat_dir_name: compat_dir_name(),
+        world_bytes,
+        ws_shards_total,
+        ws_shards_bytes,
+        ws_shards_referenced,
+        ws_shards_reclaimable,
+        ws_shards_reclaimable_bytes,
+        ws_lock_files,
+        inactive_version_dirs,
+        legacy_root_bytes,
+        global_shards_dir: global_shards_dir.to_path_buf(),
+        global_shards_total,
+        global_shards_bytes,
+        global_shards_referenced_by_ws,
+        global_lock_files,
+        pm_cache_dir: pm_dir,
+        pm_cache_files,
+        pm_cache_bytes,
+        last_built_unix_secs,
+        compatibility,
+    }
+}
+
+/// Inspect high-level index status (compatibility, crate/file counts, active config source).
+pub fn inspect_index_status(
+    ws_root: &Path,
+    world_path: &Path,
+    manifest_path: Option<&Path>,
+    expected_include_std: Option<bool>,
+    require_proc_macros: bool,
+    expected_cargo_cfg: Option<&CargoConfig>,
+    verify_shards_deep: bool,
+) -> IndexStatusInfo {
+    let compatibility = check_index_compatibility(
+        world_path,
+        manifest_path,
+        Some(ws_root),
+        expected_include_std,
+        require_proc_macros,
+        expected_cargo_cfg,
+        verify_shards_deep,
+    );
+    let rsym_root = rsym_root_dir_for(world_path);
+    let config_source = load_workspace_config_state(&rsym_root).map(|s| s.source);
+    let (crates_total, ws_crates, ws_files, world_bytes) = match MmapWorld::open(world_path) {
+        Ok(w) => {
+            let h = w.header();
+            (
+                Some(h.num_crates),
+                Some(h.num_ws_crates),
+                Some(h.num_ws_files),
+                Some(w.byte_len() as u64),
+            )
+        }
+        Err(_) => (None, None, None, None),
+    };
+    IndexStatusInfo {
+        ws_root: ws_root.to_path_buf(),
+        world_path: world_path.to_path_buf(),
+        format_version: FORMAT_VERSION,
+        semantic_version: SEMANTIC_VERSION,
+        compat_dir: compat_dir_name(),
+        compatibility,
+        crates_total,
+        ws_crates,
+        ws_files,
+        world_bytes,
+        config_source,
+    }
+}
+
+fn count_lock_files(locks_dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(locks_dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in rd.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_file())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".lock"))
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn prune_lock_dir(locks_dir: &Path, now: SystemTime, min_age_secs: u64, dry_run: bool) -> usize {
+    let Ok(rd) = fs::read_dir(locks_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let fname = entry.file_name();
+        if !fname.to_str().is_some_and(|n| n.ends_with(".lock")) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if age_secs_from(file_mtime(&md), now) < min_age_secs {
+            continue;
+        }
+        if try_remove_unheld_lock(&path, dry_run) {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Safely garbage-collect unreferenced workspace shards, orphan `.lock` files, inactive version
+/// directories, legacy pre-v1 artifacts, and (optionally) global CAS & proc-macro cache entries.
+///
+/// Safety invariants:
+/// - NEVER removes any shard referenced by the currently active `world.ridx` (or Windows pointer).
+/// - NEVER removes any file/directory newer than `opts.min_age_secs`.
+/// - NEVER removes held `.lock` files, `index.lock`, `.gitignore`, `CACHEDIR.TAG`, or `config-state.json`.
+/// - NEVER prunes global CAS / `pm-cache` unless `include_global`, `max_bytes`, or `max_age_secs` is set.
+/// - NEVER touches unrelated directories (e.g. `.orvek/`).
+pub fn run_cache_gc(
+    world_path: &Path,
+    global_shards_dir: &Path,
+    pm_cache_dir: Option<&Path>,
+    opts: &GcOptions,
+) -> io::Result<GcReport> {
+    let now = SystemTime::now();
+    let active_world_dir = world_dir_for(world_path);
+    let rsym_root = rsym_root_dir_for(world_path);
+    let pm_dir = pm_cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(rsym_mbe::default_pm_cache_dir);
+
+    let active_shards = load_active_world_shards(world_path);
+    let mut report = GcReport {
+        dry_run: opts.dry_run,
+        protected_active_shards: match &active_shards {
+            ActiveWorldShards::Known(set) => set.len(),
+            ActiveWorldShards::Absent | ActiveWorldShards::Unreadable => 0,
+        },
+        ..Default::default()
+    };
+
+    // 1. Workspace unreferenced shards + orphan `.tmp` files + orphan `.lock` files.
+    let ws_shards_dir = active_world_dir.join("shards");
+    if let Ok(rd) = fs::read_dir(&ws_shards_dir) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            let is_ridx = name.ends_with(".ridx");
+            let is_tmp = name.ends_with(".tmp");
+            if !is_ridx && !is_tmp {
+                continue;
+            }
+            if is_ridx {
+                match &active_shards {
+                    ActiveWorldShards::Known(set) if set.contains(name) => continue,
+                    ActiveWorldShards::Unreadable => continue,
+                    ActiveWorldShards::Known(_) | ActiveWorldShards::Absent => {}
+                }
+            }
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if age_secs_from(file_mtime(&md), now) < opts.min_age_secs {
+                continue;
+            }
+            let len = md.len();
+            if opts.dry_run || fs::remove_file(&path).is_ok() {
+                report.ws_shards_removed += 1;
+                report.ws_shards_bytes_freed = report.ws_shards_bytes_freed.saturating_add(len);
+            }
+        }
+    }
+    report.ws_locks_removed = prune_lock_dir(
+        &ws_shards_dir.join(".locks"),
+        now,
+        opts.min_age_secs,
+        opts.dry_run,
+    );
+
+    // 2. Inactive version dirs (`f*-s*`) and legacy root files inside `.rsym/`.
+    let canon_active_dir = canonicalize_clean(&active_world_dir);
+    let canon_rsym_root = canonicalize_clean(&rsym_root);
+    let is_rsym_dir = rsym_root.file_name() == Some(OsStr::new(".rsym"));
+    let has_version_subdir_layout = is_rsym_dir && canon_rsym_root != canon_active_dir;
+    let legacy_root_lock_held =
+        has_version_subdir_layout && is_lock_file_currently_held(&rsym_root.join("index.lock"));
+    if is_rsym_dir && let Ok(rd) = fs::read_dir(&rsym_root) {
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() && is_compat_dir_name(name) {
+                if canonicalize_clean(&path) == canon_active_dir {
+                    continue;
+                }
+                if is_lock_file_currently_held(&path.join("index.lock")) {
+                    continue;
+                }
+                let (bytes, _files, newest) = dir_tree_stats(&path);
+                let age = newest.map_or(u64::MAX, |mt| age_secs_from(mt, now));
+                if age < opts.min_age_secs {
+                    continue;
+                }
+                if opts.dry_run || fs::remove_dir_all(&path).is_ok() {
+                    report.inactive_dirs_removed += 1;
+                    report.inactive_dirs_bytes_freed =
+                        report.inactive_dirs_bytes_freed.saturating_add(bytes);
+                }
+            } else if has_version_subdir_layout
+                && !legacy_root_lock_held
+                && is_legacy_rsym_root_artifact(name)
+            {
+                if ft.is_dir() {
+                    let (bytes, files, newest) = dir_tree_stats(&path);
+                    let age = newest.map_or(u64::MAX, |mt| age_secs_from(mt, now));
+                    if age < opts.min_age_secs {
+                        continue;
+                    }
+                    if opts.dry_run || fs::remove_dir_all(&path).is_ok() {
+                        report.legacy_files_removed += files.max(1);
+                        report.legacy_bytes_freed = report.legacy_bytes_freed.saturating_add(bytes);
+                    }
+                } else if ft.is_file() {
+                    let Ok(md) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if age_secs_from(file_mtime(&md), now) < opts.min_age_secs {
+                        continue;
+                    }
+                    let len = md.len();
+                    if opts.dry_run || fs::remove_file(&path).is_ok() {
+                        report.legacy_files_removed += 1;
+                        report.legacy_bytes_freed = report.legacy_bytes_freed.saturating_add(len);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Global CAS (`~/.cache/rsym/shards/`) and `pm-cache` (ONLY when explicitly opted in
+    //    or bounded via `max_bytes` / `max_age_secs`).
+    let should_prune_global =
+        opts.include_global || opts.max_bytes.is_some() || opts.max_age_secs.is_some();
+    if should_prune_global {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum GlobalKind {
+            Shard,
+            PmCache,
+        }
+        struct GlobalEntry {
+            path: PathBuf,
+            len: u64,
+            mtime: SystemTime,
+            protected: bool,
+            kind: GlobalKind,
+        }
+
+        let mut entries: Vec<GlobalEntry> = Vec::new();
+        let mut total_global_bytes = 0u64;
+
+        if let Ok(rd) = fs::read_dir(global_shards_dir) {
+            for entry in rd.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let fname = entry.file_name();
+                let Some(name) = fname.to_str() else {
+                    continue;
+                };
+                if !name.ends_with(".ridx") && !name.ends_with(".tmp") {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(md) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let len = md.len();
+                let mtime = file_mtime(&md);
+                total_global_bytes = total_global_bytes.saturating_add(len);
+                let active_protected = name.ends_with(".ridx")
+                    && match &active_shards {
+                        ActiveWorldShards::Known(set) => set.contains(name),
+                        ActiveWorldShards::Unreadable => true,
+                        ActiveWorldShards::Absent => false,
+                    };
+                let age_protected = age_secs_from(mtime, now) < opts.min_age_secs;
+                entries.push(GlobalEntry {
+                    path,
+                    len,
+                    mtime,
+                    protected: active_protected || age_protected,
+                    kind: GlobalKind::Shard,
+                });
+            }
+        }
+
+        if let Ok(rd) = fs::read_dir(&pm_dir) {
+            for entry in rd.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let fname = entry.file_name();
+                if !fname
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".rs") || n.ends_with(".tmp"))
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(md) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let len = md.len();
+                let mtime = file_mtime(&md);
+                total_global_bytes = total_global_bytes.saturating_add(len);
+                let age_protected = age_secs_from(mtime, now) < opts.min_age_secs;
+                entries.push(GlobalEntry {
+                    path,
+                    len,
+                    mtime,
+                    protected: age_protected,
+                    kind: GlobalKind::PmCache,
+                });
+            }
+        }
+
+        // Oldest mtime first for deterministic LRU eviction.
+        rsym_store::sort_unstable_by_cmp(&mut entries, |a, b| {
+            a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path))
+        });
+
+        let evict_all_unprotected =
+            opts.include_global && opts.max_bytes.is_none() && opts.max_age_secs.is_none();
+        let mut evicted = vec![false; entries.len()];
+
+        // Pass 1: age-based eviction (or full unprotected sweep when only `include_global` is set).
+        for (idx, item) in entries.iter().enumerate() {
+            if item.protected {
+                continue;
+            }
+            let by_age = opts
+                .max_age_secs
+                .is_some_and(|max_age| age_secs_from(item.mtime, now) >= max_age);
+            if (evict_all_unprotected || by_age)
+                && (opts.dry_run || fs::remove_file(&item.path).is_ok())
+            {
+                evicted[idx] = true;
+                total_global_bytes = total_global_bytes.saturating_sub(item.len);
+                match item.kind {
+                    GlobalKind::Shard => {
+                        report.global_shards_removed += 1;
+                        report.global_shards_bytes_freed =
+                            report.global_shards_bytes_freed.saturating_add(item.len);
+                    }
+                    GlobalKind::PmCache => {
+                        report.pm_cache_removed += 1;
+                        report.pm_cache_bytes_freed =
+                            report.pm_cache_bytes_freed.saturating_add(item.len);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: oldest-first size cap eviction until `total_global_bytes <= max_bytes`.
+        if let Some(max_bytes) = opts.max_bytes {
+            for (idx, item) in entries.iter().enumerate() {
+                if total_global_bytes <= max_bytes {
+                    break;
+                }
+                if evicted[idx] || item.protected {
+                    continue;
+                }
+                if opts.dry_run || fs::remove_file(&item.path).is_ok() {
+                    evicted[idx] = true;
+                    total_global_bytes = total_global_bytes.saturating_sub(item.len);
+                    match item.kind {
+                        GlobalKind::Shard => {
+                            report.global_shards_removed += 1;
+                            report.global_shards_bytes_freed =
+                                report.global_shards_bytes_freed.saturating_add(item.len);
+                        }
+                        GlobalKind::PmCache => {
+                            report.pm_cache_removed += 1;
+                            report.pm_cache_bytes_freed =
+                                report.pm_cache_bytes_freed.saturating_add(item.len);
+                        }
+                    }
+                }
+            }
+        }
+
+        report.global_locks_removed = prune_lock_dir(
+            &global_shards_dir.join(".locks"),
+            now,
+            opts.min_age_secs,
+            opts.dry_run,
+        );
+    }
+
+    report.total_bytes_freed = report
+        .ws_shards_bytes_freed
+        .saturating_add(report.inactive_dirs_bytes_freed)
+        .saturating_add(report.legacy_bytes_freed)
+        .saturating_add(report.global_shards_bytes_freed)
+        .saturating_add(report.pm_cache_bytes_freed);
+
+    Ok(report)
+}

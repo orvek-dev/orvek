@@ -9496,21 +9496,30 @@ fn warm_degrade_invalidates_changed_external_deps_and_lib_root_without_dual_targ
 #[test]
 fn legacy_semantic_cache_and_stamp_invalidated_and_rebuilt_e2e() {
     use rsym_index::{
-        IndexOptions, WorldIdentityCheck, check_world_identity, index_workspace,
+        IncompatibleReason, IndexCompatibility, IndexOptions, STAMP_MAGIC, WorldIdentityCheck,
+        check_index_compatibility, check_world_identity, default_world_path, index_workspace,
         is_world_fresh_for_config,
     };
-    use rsym_store::{FORMAT_VERSION, SEMANTIC_VERSION};
+    use rsym_store::{
+        FORMAT_VERSION, HashingWriter, SEMANTIC_VERSION, WorldHeader, inspect_world_header,
+        resolve_world_data_path,
+    };
 
-    assert_eq!(FORMAT_VERSION, 4);
+    assert_eq!(FORMAT_VERSION, 1);
+    assert_eq!(SEMANTIC_VERSION, 1);
+    assert_eq!(STAMP_MAGIC, "RSYM_STAMP_V1");
     let current = u64::from(SEMANTIC_VERSION);
-    let prefix = format!("RSYM_STAMP_V4 {FORMAT_VERSION} {SEMANTIC_VERSION} ");
+    let prefix = format!("{STAMP_MAGIC} {FORMAT_VERSION} {SEMANTIC_VERSION} ");
 
     let tmp = TempDir::new("sem-upgrade");
     let ws = tmp.0.join("ws");
     let shards_dir = tmp.0.join("shards");
-    let world_path = ws.join(".rsym").join("world.ridx");
+    let world_path = default_world_path(&ws);
+    let legacy_world_path = ws.join(".rsym").join("world.ridx");
     let manifest = ws.join("Cargo.toml");
     fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join(".rsym")).unwrap();
+    fs::write(&legacy_world_path, b"LEGACY_V0_WORLD_SENTINEL").unwrap();
     fs::write(
         &manifest,
         "[package]\nname = \"sem_upgrade_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
@@ -9521,7 +9530,7 @@ fn legacy_semantic_cache_and_stamp_invalidated_and_rebuilt_e2e() {
         "pub struct Widget { pub count: u32 }\npub fn make() -> Widget { Widget { count: 1 } }\n";
     fs::write(&lib_path, lib_src).unwrap();
 
-    // 1. Initial index builds a fresh world, stamp, and plan.json.
+    // 1. Initial index builds a fresh world, stamp, and plan.json under `.rsym/f1-s1/`.
     let opts = IndexOptions {
         manifest_path: manifest.clone(),
         world_path: world_path.clone(),
@@ -9546,36 +9555,111 @@ fn legacy_semantic_cache_and_stamp_invalidated_and_rebuilt_e2e() {
     let plan_json: Value = serde_json::from_str(&plan).unwrap();
     assert_eq!(plan_json["semantic_version"].as_u64(), Some(current));
 
-    // 2. Reject earlier semantic versions even though the binary layout is unchanged.
-    for old_sem in 5..current {
-        let old_stamp = stamp.replacen(
-            &prefix,
-            &format!("RSYM_STAMP_V4 {FORMAT_VERSION} {old_sem} "),
-            1,
-        );
-        fs::write(&stamp_path, &old_stamp).unwrap();
+    // 2a. Reject legacy `RSYM_STAMP_V4` + `old_sem = 0` even when binary layout is unchanged.
+    {
+        let legacy_stamp =
+            stamp.replacen(&prefix, &format!("RSYM_STAMP_V4 {FORMAT_VERSION} 0 "), 1);
+        fs::write(&stamp_path, &legacy_stamp).unwrap();
         let mut old_plan_json = plan_json.clone();
-        old_plan_json["semantic_version"] = json!(old_sem);
+        old_plan_json["semantic_version"] = json!(0);
         fs::write(&plan_path, serde_json::to_vec(&old_plan_json).unwrap()).unwrap();
 
         assert!(
             !is_world_fresh_for_config(&world_path, &manifest, false, false, &opts.cargo_cfg),
-            "v{old_sem} stamp must be rejected as stale under SEMANTIC_VERSION={current}"
+            "legacy RSYM_STAMP_V4 stamp must be rejected as stale"
         );
         assert!(
             matches!(
                 check_world_identity(&world_path, &manifest, false, false, &opts.cargo_cfg),
                 WorldIdentityCheck::Incompatible { .. }
             ),
-            "v{old_sem} plan.json + stamp must be flagged Incompatible under SEMANTIC_VERSION={current}"
+            "legacy plan.json + stamp must be flagged Incompatible"
+        );
+        let rep = check_index_compatibility(
+            &world_path,
+            Some(&manifest),
+            Some(&ws),
+            Some(false),
+            false,
+            Some(&opts.cargo_cfg),
+            false,
+        );
+        assert!(
+            matches!(
+                rep.status,
+                IndexCompatibility::Incompatible(IncompatibleReason::StampVersionMismatch)
+            ),
+            "expected StampVersionMismatch for legacy RSYM_STAMP_V4, got: {rep:?}"
         );
     }
 
-    // 3. The LSP must rebuild the previous version's snapshot and answer F12.
+    // 2b. Reject tampered `semantic_version = SEMANTIC_VERSION + 1` in stamp, plan.json, and WorldHeader.
+    {
+        let next_sem = SEMANTIC_VERSION + 1;
+        let data_path = resolve_world_data_path(&world_path);
+        let mut world_bytes = fs::read(&data_path).unwrap();
+        let sem_off = std::mem::offset_of!(WorldHeader, semantic_version);
+        world_bytes[sem_off..sem_off + 4].copy_from_slice(&next_sem.to_le_bytes());
+        let body_len = world_bytes.len() - 32;
+        let mut patched = Vec::with_capacity(world_bytes.len());
+        {
+            let mut hw = HashingWriter::new(&mut patched);
+            hw.write_bytes(&world_bytes[..body_len]).unwrap();
+            hw.finish_with_checksum().unwrap();
+        }
+        fs::write(&data_path, &patched).unwrap();
+        assert_eq!(
+            inspect_world_header(&world_path).unwrap().semantic_version,
+            next_sem
+        );
+        let bad_stamp = stamp.replacen(
+            &prefix,
+            &format!("{STAMP_MAGIC} {FORMAT_VERSION} {next_sem} "),
+            1,
+        );
+        fs::write(&stamp_path, &bad_stamp).unwrap();
+        let mut bad_plan_json = plan_json.clone();
+        bad_plan_json["semantic_version"] = json!(next_sem);
+        fs::write(&plan_path, serde_json::to_vec(&bad_plan_json).unwrap()).unwrap();
+
+        assert!(
+            !is_world_fresh_for_config(&world_path, &manifest, false, false, &opts.cargo_cfg),
+            "s{next_sem} stamp must be rejected as stale under SEMANTIC_VERSION={current}"
+        );
+        assert!(
+            matches!(
+                check_world_identity(&world_path, &manifest, false, false, &opts.cargo_cfg),
+                WorldIdentityCheck::Incompatible { .. }
+            ),
+            "s{next_sem} plan.json + stamp must be flagged Incompatible"
+        );
+        let rep = check_index_compatibility(
+            &world_path,
+            Some(&manifest),
+            Some(&ws),
+            Some(false),
+            false,
+            Some(&opts.cargo_cfg),
+            false,
+        );
+        assert!(
+            matches!(
+                rep.status,
+                IndexCompatibility::Incompatible(IncompatibleReason::SemanticVersionMismatch {
+                    found,
+                    expected
+                }) if found == next_sem && expected == SEMANTIC_VERSION
+            ),
+            "expected SemanticVersionMismatch, got: {rep:?}"
+        );
+    }
+
+    // 3. The LSP (using default version-isolated path `.rsym/f1-s1/world.ridx`) must rebuild
+    //    the mismatched snapshot, preserve legacy `.rsym/world.ridx` untouched, and answer F12.
     let (srv_conn, cli_conn) = Connection::memory();
     let cfg = LspConfig {
         manifest_path: Some(manifest.clone()),
-        world_path: Some(world_path.clone()),
+        world_path: None,
         shards_dir: Some(shards_dir.clone()),
         include_std: false,
         diagnostics: false,
@@ -9606,7 +9690,18 @@ fn legacy_semantic_cache_and_stamp_invalidated_and_rebuilt_e2e() {
         .unwrap();
     wait_index_done(&cli_conn);
 
-    // Verify that both files now carry the current semantic version.
+    // Verify legacy `.rsym/world.ridx` was NOT clobbered.
+    assert_eq!(
+        fs::read(&legacy_world_path).unwrap(),
+        b"LEGACY_V0_WORLD_SENTINEL",
+        "LSP on .rsym/f1-s1/world.ridx must never overwrite legacy .rsym/world.ridx"
+    );
+
+    // Verify that WorldHeader, stamp, and plan.json under `.rsym/f1-s1/` now carry the current semantic version.
+    assert_eq!(
+        inspect_world_header(&world_path).unwrap().semantic_version,
+        SEMANTIC_VERSION
+    );
     let rebuilt_stamp = fs::read_to_string(&stamp_path).unwrap();
     let rebuilt_hdr = rebuilt_stamp.lines().next().unwrap();
     assert!(

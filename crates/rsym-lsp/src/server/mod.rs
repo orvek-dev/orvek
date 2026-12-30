@@ -1,13 +1,14 @@
 //! Minimal, ultra-low-memory LSP 3.17 server event loop for `rsym`.
 //!
 //! Architecture:
-//! - Instant warm `mmap` open if `.rsym/world.ridx` exists; background initial indexing with
-//!   LSP `$/progress` if missing (never blocks `initialize`).
+//! - Instant warm `mmap` open if `.rsym/f1-s1/world.ridx` exists and passes unified compatibility
+//!   verification; background initial indexing with LSP `$/progress` if missing or stale (never
+//!   blocks `initialize`).
 //! - Lazy `OpenDocument` overlay: `didOpen` stores text only (0 parse on clean open); `didChange`
 //!   marks dirty and parses lazily ONLY when queried, with exact deletion shadowing in `resolver`.
-//! - Immediate first-save incremental publish (`< 15–50 ms` via `.rsym/plan.json`) with trailing
-//!   coalescing for rapid bursts; watches external edits via `workspace/didChangeWatchedFiles` and
-//!   external `world.ridx` generation checks.
+//! - Immediate first-save incremental publish (`< 15–50 ms` via `.rsym/f1-s1/plan.bin` / `plan.json`)
+//!   with trailing coalescing for rapid bursts; watches external edits via
+//!   `workspace/didChangeWatchedFiles` and external `world.ridx` generation checks.
 //! - Main loop stays non-blocking: 1 bounded `rsym-query-worker` executes read-only queries with
 //!   cooperative `$/cancelRequest` cancellation.
 //! - Idle timer (30s) advises external `mmap` shard pages cold and purges `mimalloc v2`.
@@ -108,7 +109,7 @@ const CMD_RELOAD_WORKSPACE: &str = "rsym.reloadWorkspace";
 pub struct LspConfig {
     /// Optional explicit workspace `Cargo.toml` (auto-detected from LSP `rootUri` if `None`).
     pub manifest_path: Option<PathBuf>,
-    /// Optional explicit `world.ridx` path (defaults to `<ws_root>/.rsym/world.ridx`).
+    /// Optional explicit `world.ridx` path (defaults to `<ws_root>/.rsym/f1-s1/world.ridx`).
     pub world_path: Option<PathBuf>,
     /// Global CAS shards cache directory (defaults to `~/.cache/rsym/shards`).
     pub shards_dir: Option<PathBuf>,
@@ -419,11 +420,13 @@ struct ServerState {
     world_path: PathBuf,
     shards_dir: PathBuf,
     include_std: bool,
+    explicit_include_std: Option<bool>,
     allow_proc_macros: bool,
     diagnostics_forced_off: bool,
     syntax_diagnostics_forced_off: bool,
     proc_macros_forced_off: bool,
     init_cargo_cfg: CargoConfig,
+    explicit_cargo_override: bool,
     cargo_cfg: CargoConfig,
     threads: usize,
     isolate_indexer: bool,
@@ -1495,7 +1498,22 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
     ) = parse_init_options(&init_params, &config, default_inlay);
     let (max_references, max_incoming_calls) = parse_limit_init_options(&init_params);
     let ws_root = resolve_workspace_root(&init_params, config.manifest_path.as_deref())?;
-    let cargo_cfg = rsym_index::resolve_cargo_config_with_file(&ws_root, &init_cargo_cfg);
+    let world_path = config
+        .world_path
+        .clone()
+        .unwrap_or_else(|| rsym_index::default_world_path(&ws_root));
+    let explicit_include_std = (!config.include_std).then_some(false);
+    let explicit_cargo_override = !init_cargo_cfg.is_default();
+    // Declarative config precedence: explicit LSP initOptions / CLI flags > live `.rsym.toml`
+    // > saved `ExplicitCli` intent in `config-state.json` > legacy `plan.json` > default.
+    // Security boundary: `allow_proc_macros` and `diagnostics` are NEVER elevated from cache.
+    let (cargo_cfg, include_std) = resolve_lsp_effective_config(
+        &ws_root,
+        &world_path,
+        &init_cargo_cfg,
+        explicit_cargo_override,
+        explicit_include_std,
+    );
     let client_caps = ClientCaps::from_init_params(&init_params);
     let active_cfg = build_in_process_cfg(&cargo_cfg);
     let supports_watch_dynamic = init_params
@@ -1567,17 +1585,14 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
             }
         }
     };
-    let world_path = config
-        .world_path
-        .clone()
-        .unwrap_or_else(|| ws_root.join(".rsym").join("world.ridx"));
     let shards_dir = config
         .shards_dir
         .clone()
         .unwrap_or_else(default_global_shards_dir);
 
-    // Instant warm start (< 1 ms) ONLY when on-disk `world.ridx` matches this server's exact
-    // config, stdlib setting, proc-macro policy, format/semantic version, and active toolchain!
+    // Instant warm start (< 1 ms) ONLY when on-disk `world.ridx` passes unified compatibility
+    // checks (binary/semantic version, workspace-root identity, config, stdlib setting,
+    // proc-macro policy, active toolchain, and required shards).
     // Audit `world.ridx.stamp` once up front so any `.rs` / path-dep manifest modified while
     // closed is masked immediately before the very first LSP query (zero stale coordinates).
     let (
@@ -1591,41 +1606,71 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         initial_stale_files,
         initial_stale_dirs,
     ) = if world_path.is_file() {
-        match open_verified_engine(
+        let compat = rsym_index::check_index_compatibility(
             &world_path,
-            &manifest_path,
-            config.include_std,
+            Some(&manifest_path),
+            Some(&ws_root),
+            Some(include_std),
             allow_proc_macros,
-            &cargo_cfg,
-        ) {
-            VerifiedOpen::Loaded(eng, sig, snap) => {
-                if rsym_index::world_required_shards_valid(eng.world()) {
-                    let audit = rsym_index::audit_world_stamp(
-                        &world_path,
-                        &manifest_path,
-                        config.include_std,
-                        allow_proc_macros,
-                        &cargo_cfg,
-                    );
-                    if audit.stamp_valid && world_file_sig(&world_path) == Some(sig) {
-                        let (sigs, stale_files, stale_dirs) =
-                            freshness_state_from_audit(&audit, Some(eng.world()));
-                        let eng_state = if audit.is_fresh {
-                            EngineState::Full
+            Some(&cargo_cfg),
+            false,
+        );
+        match compat.status {
+            rsym_index::IndexCompatibility::Fresh
+            | rsym_index::IndexCompatibility::Stale(
+                rsym_index::StaleReason::SourceChanged
+                | rsym_index::StaleReason::GeneratedFileChanged,
+            ) => match open_verified_engine(
+                &world_path,
+                &manifest_path,
+                include_std,
+                allow_proc_macros,
+                &cargo_cfg,
+            ) {
+                VerifiedOpen::Loaded(eng, sig, snap) => {
+                    let shards_ok = compat.status.is_fresh()
+                        || rsym_index::world_required_shards_valid(eng.world());
+                    if shards_ok {
+                        let audit = rsym_index::audit_world_stamp(
+                            &world_path,
+                            &manifest_path,
+                            include_std,
+                            allow_proc_macros,
+                            &cargo_cfg,
+                        );
+                        if audit.stamp_valid && world_file_sig(&world_path) == Some(sig) {
+                            let (sigs, stale_files, stale_dirs) =
+                                freshness_state_from_audit(&audit, Some(eng.world()));
+                            let is_fresh = compat.status.is_fresh() && audit.is_fresh;
+                            let eng_state = if is_fresh {
+                                EngineState::Full
+                            } else {
+                                EngineState::StaleFull
+                            };
+                            (
+                                Some(eng),
+                                eng_state,
+                                Some(sig),
+                                None,
+                                snap,
+                                is_fresh,
+                                sigs,
+                                stale_files,
+                                stale_dirs,
+                            )
                         } else {
-                            EngineState::StaleFull
-                        };
-                        (
-                            Some(eng),
-                            eng_state,
-                            Some(sig),
-                            None,
-                            snap,
-                            audit.is_fresh,
-                            sigs,
-                            stale_files,
-                            stale_dirs,
-                        )
+                            (
+                                None,
+                                EngineState::None,
+                                None,
+                                None,
+                                Vec::new(),
+                                false,
+                                FxHashMap::default(),
+                                FxHashSet::default(),
+                                Vec::new(),
+                            )
+                        }
                     } else {
                         (
                             None,
@@ -1639,32 +1684,47 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             Vec::new(),
                         )
                     }
-                } else {
-                    (
-                        None,
-                        EngineState::None,
-                        None,
-                        None,
-                        Vec::new(),
-                        false,
-                        FxHashMap::default(),
-                        FxHashSet::default(),
-                        Vec::new(),
-                    )
                 }
-            }
-            VerifiedOpen::Incompatible(sig) => (
+                VerifiedOpen::Incompatible(sig) => (
+                    None,
+                    EngineState::None,
+                    None,
+                    Some(sig),
+                    Vec::new(),
+                    false,
+                    FxHashMap::default(),
+                    FxHashSet::default(),
+                    Vec::new(),
+                ),
+                VerifiedOpen::Unavailable => (
+                    None,
+                    EngineState::None,
+                    None,
+                    None,
+                    Vec::new(),
+                    false,
+                    FxHashMap::default(),
+                    FxHashSet::default(),
+                    Vec::new(),
+                ),
+            },
+            rsym_index::IndexCompatibility::Incompatible(_)
+            | rsym_index::IndexCompatibility::Stale(
+                rsym_index::StaleReason::CargoConfigChanged
+                | rsym_index::StaleReason::ToolchainChanged
+                | rsym_index::StaleReason::WorkspaceRootChanged { .. },
+            ) => (
                 None,
                 EngineState::None,
                 None,
-                Some(sig),
+                world_file_sig(&world_path),
                 Vec::new(),
                 false,
                 FxHashMap::default(),
                 FxHashSet::default(),
                 Vec::new(),
             ),
-            VerifiedOpen::Unavailable => (
+            _ => (
                 None,
                 EngineState::None,
                 None,
@@ -1706,12 +1766,14 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         manifest_path,
         world_path,
         shards_dir,
-        include_std: config.include_std,
+        include_std,
+        explicit_include_std,
         allow_proc_macros,
         diagnostics_forced_off: config.diagnostics_forced_off,
         syntax_diagnostics_forced_off: config.syntax_diagnostics_forced_off,
         proc_macros_forced_off: config.proc_macros_forced_off,
         init_cargo_cfg,
+        explicit_cargo_override,
         cargo_cfg,
         threads: config.threads,
         isolate_indexer: config.isolate_indexer,
@@ -2253,6 +2315,20 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                 if let Ok(qr) = item {
                     active_cancels.remove(&qr.id);
                     let _ = connection.sender.send(Message::Response(qr.resp));
+                    if let Some(ref eng) = state.engine
+                        && eng.missing_shard_count() > 0
+                    {
+                        eng.reset_missing_shard_count();
+                        if state.manifest_path.is_file()
+                            && state.next_retry_at.is_none_or(|t| Instant::now() >= t)
+                        {
+                            if !state.indexing_in_flight {
+                                spawn_background_index(connection, &mut state, &index_tx, false);
+                            } else {
+                                state.pending_trailing_reindex = true;
+                            }
+                        }
+                    }
                     if let Some(msg) = qr.log_notice {
                         let _ = connection.sender.send(Message::Notification(Notification::new(
                             "window/logMessage".to_owned(),

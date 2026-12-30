@@ -17,7 +17,7 @@ use crate::plan::{
 };
 
 const PLAN_BIN_MAGIC: &[u8; 4] = b"RSYB";
-const PLAN_BIN_VERSION: u32 = 2;
+pub const PLAN_BIN_VERSION: u32 = 1;
 
 pub(crate) fn plan_bin_path_for(world_path: &Path) -> PathBuf {
     world_path
@@ -393,6 +393,25 @@ pub(crate) fn encode_plan(plan: &IndexPlan, base_plan_json_sig: FileSig) -> Opti
         w.u64(c.shard_bytes);
         w.u64(c.num_lines);
         w.u32(c.num_imports);
+        w.u32(c.included_files.len() as u32);
+        for (p, sig) in &c.included_files {
+            w.path(p)?;
+            w.file_sig(*sig);
+        }
+        w.u32(c.missing_include_files.len() as u32);
+        for p in &c.missing_include_files {
+            w.path(p)?;
+        }
+        w.u32(c.out_dir_watch_dirs.len() as u32);
+        for (p, (sec, nsec)) in &c.out_dir_watch_dirs {
+            w.path(p)?;
+            w.u64(*sec);
+            w.u32(*nsec);
+        }
+        w.u32(c.missing_out_dir_roots.len() as u32);
+        for p in &c.missing_out_dir_roots {
+            w.path(p)?;
+        }
     }
 
     let csum = hash64(&w.buf);
@@ -594,6 +613,31 @@ pub(crate) fn load_plan(world_path: &Path, expected_json_sig: FileSig) -> Option
         let shard_bytes = r.u64()?;
         let num_lines = r.u64()?;
         let num_imports = r.u32()?;
+        let n_inc = r.u32()? as usize;
+        let mut included_files = Vec::with_capacity(n_inc.min(1024));
+        for _ in 0..n_inc {
+            let p = r.path()?;
+            let sig = r.file_sig()?;
+            included_files.push((p, sig));
+        }
+        let n_minc = r.u32()? as usize;
+        let mut missing_include_files = Vec::with_capacity(n_minc.min(1024));
+        for _ in 0..n_minc {
+            missing_include_files.push(r.path()?);
+        }
+        let n_odw = r.u32()? as usize;
+        let mut out_dir_watch_dirs = Vec::with_capacity(n_odw.min(1024));
+        for _ in 0..n_odw {
+            let p = r.path()?;
+            let sec = r.u64()?;
+            let nsec = r.u32()?;
+            out_dir_watch_dirs.push((p, (sec, nsec)));
+        }
+        let n_modr = r.u32()? as usize;
+        let mut missing_out_dir_roots = Vec::with_capacity(n_modr.min(1024));
+        for _ in 0..n_modr {
+            missing_out_dir_roots.push(r.path()?);
+        }
         crates.push(PlanCrate {
             crate_id,
             name,
@@ -610,6 +654,10 @@ pub(crate) fn load_plan(world_path: &Path, expected_json_sig: FileSig) -> Option
             shard_bytes,
             num_lines,
             num_imports,
+            included_files,
+            missing_include_files,
+            out_dir_watch_dirs,
+            missing_out_dir_roots,
         });
     }
 

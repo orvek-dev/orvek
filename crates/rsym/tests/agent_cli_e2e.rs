@@ -2244,7 +2244,9 @@ pub fn local_caller(x: u32) -> u32 {
     // 4. `rsym batch` accepts `"op"` alias (plus `depth`, `docs`, `kind`, `for_trait`, `for_type`,
     //    `blanket`, `all_crates`, `pub_only`, `limit`, `callers`) AND resolves workspace-relative
     //    paths cleanly even from a foreign CWD!
-    let world_s = ws.join(".rsym/world.ridx").to_string_lossy().into_owned();
+    let world_s = rsym_index::default_world_path(&ws)
+        .to_string_lossy()
+        .into_owned();
     let batch_input = concat!(
         "{\"id\":\"b1\",\"op\":\"impact\",\"target\":\"core_a::hot_leaf\",\"depth\":2,\"limit\":20}\n",
         "{\"id\":\"b2\",\"op\":\"def\",\"target\":\"core_a::Widget\",\"docs\":true}\n",

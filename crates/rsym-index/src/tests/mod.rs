@@ -1,5 +1,6 @@
 mod core;
 mod incremental;
+mod lifecycle;
 
 use super::*;
 use std::path::Path;

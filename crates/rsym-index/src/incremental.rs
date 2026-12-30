@@ -16,6 +16,7 @@ use rsym_store::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::config_state::{ConfigIntentSource, infer_config_source, save_workspace_config_state};
 use crate::discovery::{
     CargoConfig, DiscoveredCrate, DiscoveredWorkspace, IndexCompleteness, IndexErrorCategory,
     WsCrateManifestSnapshot, discover_workspace_with_fallback, tag_error_with_category,
@@ -37,7 +38,7 @@ use crate::stamp::{
 use crate::world::{build_world_index_incremental, build_world_index_with_cfg};
 use crate::{
     IndexOptions, IndexReport, VerifiedFileSig, active_rustc_cmd, canonical_manifest_dir,
-    ensure_rsym_dir_markers, purge_allocator, world_dir_for,
+    ensure_rsym_dir_markers, purge_allocator, rsym_root_dir_for, world_dir_for,
 };
 
 const DEGRADED_REUSE_TTL_MS: u64 = 5_000;
@@ -401,11 +402,28 @@ fn clear_degraded_cache_locked(world_path: &Path) {
     let _ = fs::remove_file(shared_world_path);
 }
 
+fn maybe_save_config_state(
+    ws_root: &Path,
+    world_path: &Path,
+    explicit_source: Option<ConfigIntentSource>,
+    cargo_cfg: &CargoConfig,
+    include_std: bool,
+) {
+    let rsym_root = rsym_root_dir_for(world_path);
+    if canonicalize_clean(&rsym_root) == canonicalize_clean(ws_root) {
+        return;
+    }
+    let source = explicit_source
+        .unwrap_or_else(|| infer_config_source(ws_root, &rsym_root, cargo_cfg, include_std));
+    let _ = save_workspace_config_state(ws_root, &rsym_root, source, cargo_cfg, include_std);
+}
+
 pub(crate) fn refresh_workspace_incremental_impl(
     opts: &IndexOptions,
     offline_only: bool,
     degraded_world_path: Option<&Path>,
     allow_degraded_reuse: bool,
+    config_source: Option<ConfigIntentSource>,
 ) -> io::Result<IndexReport> {
     let t0 = Instant::now();
     let world_dir = world_dir_for(&opts.world_path);
@@ -457,6 +475,16 @@ pub(crate) fn refresh_workspace_incremental_impl(
                 _ => {}
             }
         }
+        let ws_root = PathBuf::from(world.workspace_root());
+        if config_source.is_some() {
+            maybe_save_config_state(
+                &ws_root,
+                &opts.world_path,
+                config_source,
+                &opts.cargo_cfg,
+                opts.include_std,
+            );
+        }
         let snap = mem::snapshot();
         return Ok(IndexReport {
             crates_total: h.num_crates as usize,
@@ -471,7 +499,7 @@ pub(crate) fn refresh_workspace_incremental_impl(
             wall_ms: t0.elapsed().as_millis() as u64,
             mem_peak_phys_mb: snap.peak_phys_mb(),
             mem_maxrss_mb: snap.maxrss_mb(),
-            ws_root: PathBuf::from(world.workspace_root()),
+            ws_root,
             incremental: true,
             completeness: IndexCompleteness::Full,
             effective_world_path: opts.world_path.clone(),
@@ -480,6 +508,15 @@ pub(crate) fn refresh_workspace_incremental_impl(
     }
 
     if let Some(mut report) = try_incremental_refresh_locked(opts, t0)? {
+        if config_source.is_some() {
+            maybe_save_config_state(
+                &report.ws_root,
+                &opts.world_path,
+                config_source,
+                &opts.cargo_cfg,
+                opts.include_std,
+            );
+        }
         report.completeness = IndexCompleteness::Full;
         report.effective_world_path = opts.world_path.clone();
         return Ok(report);
@@ -492,7 +529,7 @@ pub(crate) fn refresh_workspace_incremental_impl(
         return Ok(reused);
     }
 
-    index_workspace_locked_impl(opts, offline_only, degraded_world_path)
+    index_workspace_locked_impl(opts, offline_only, degraded_world_path, config_source)
 }
 
 #[cold]
@@ -533,7 +570,7 @@ fn collect_plan_verified_file_sigs(plan: &IndexPlan) -> Vec<VerifiedFileSig> {
         .crates
         .iter()
         .filter(|c| c.is_workspace)
-        .map(|c| c.files.len())
+        .map(|c| c.files.len() + c.included_files.len())
         .sum();
     let mut out = Vec::with_capacity(plan.manifest_sigs.len() + ws_files_cap);
     for (p, sig) in &plan.manifest_sigs {
@@ -545,6 +582,9 @@ fn collect_plan_verified_file_sigs(plan: &IndexPlan) -> Vec<VerifiedFileSig> {
         if c.is_workspace {
             for (f, len, sec, nsec) in &c.files {
                 out.push((f.clone(), (*len, *sec, *nsec)));
+            }
+            for (f, sig) in &c.included_files {
+                out.push((f.clone(), *sig));
             }
         }
     }
@@ -579,10 +619,19 @@ pub(crate) fn try_incremental_refresh_locked_with_reason(
     let Ok(old_world) = MmapWorld::open(&opts.world_path) else {
         return Ok(Err(IncrementalFallbackReason::WorldOpenFailed));
     };
+    if old_world.semantic_version() != SEMANTIC_VERSION {
+        return Ok(Err(IncrementalFallbackReason::ConfigOrToolchainChanged));
+    }
+    let manifest_file = crate::stamp::resolve_manifest_file(&opts.manifest_path);
+    if !manifest_file.is_file()
+        || crate::compat::workspace_root_matches(&old_world, &manifest_file, None).is_err()
+    {
+        return Ok(Err(IncrementalFallbackReason::ManifestChanged));
+    }
     if old_world.crates().len() != plan.crates.len() {
         return Ok(Err(IncrementalFallbackReason::CrateCountMismatch));
     }
-    let toolchain_fp = current_toolchain_fingerprint(&opts.manifest_path);
+    let toolchain_fp = current_toolchain_fingerprint(&manifest_file);
     let old_shards_dir = PathBuf::from(old_world.shards_dir());
     let ws_shards_dir = world_dir_for(&opts.world_path).join("shards");
     let same_shards_dir = opts.shards_dir == old_shards_dir;
@@ -874,6 +923,7 @@ pub(crate) fn try_incremental_refresh_locked_with_reason(
         spec: DiscoveredCrate,
         old_shard_path: Option<PathBuf>,
         file_hashes: &'a [[u8; 32]],
+        has_include_tracking: bool,
         dirty_file_count: usize,
         dirty_bytes: u64,
     }
@@ -897,6 +947,7 @@ pub(crate) fn try_incremental_refresh_locked_with_reason(
             spec,
             old_shard_path,
             file_hashes: &pc.file_hashes,
+            has_include_tracking: pc.has_include_tracking(),
             dirty_file_count,
             dirty_bytes,
         });
@@ -920,6 +971,7 @@ pub(crate) fn try_incremental_refresh_locked_with_reason(
                 &item.spec,
                 item.old_shard_path.as_deref(),
                 item.file_hashes,
+                item.has_include_tracking,
                 patch_ctx,
                 max_threads,
             )?
@@ -1000,6 +1052,7 @@ pub(crate) fn try_incremental_refresh_locked_with_reason(
                             &item.spec,
                             item.old_shard_path.as_deref(),
                             item.file_hashes,
+                            item.has_include_tracking,
                             patch_ctx,
                             threads_for_crate,
                         );
@@ -1015,6 +1068,7 @@ pub(crate) fn try_incremental_refresh_locked_with_reason(
                     &item.spec,
                     item.old_shard_path.as_deref(),
                     item.file_hashes,
+                    item.has_include_tracking,
                     patch_ctx,
                     threads_for_crate,
                 );
@@ -1026,6 +1080,7 @@ pub(crate) fn try_incremental_refresh_locked_with_reason(
                     &item.spec,
                     item.old_shard_path.as_deref(),
                     item.file_hashes,
+                    item.has_include_tracking,
                     patch_ctx,
                     1,
                 );
@@ -1529,14 +1584,16 @@ pub(crate) fn reconcile_extracted_sigs_with_macro_ctx(
 pub(crate) fn index_workspace_locked(
     opts: &IndexOptions,
     offline_only: bool,
+    config_source: Option<ConfigIntentSource>,
 ) -> io::Result<IndexReport> {
-    index_workspace_locked_impl(opts, offline_only, None)
+    index_workspace_locked_impl(opts, offline_only, None, config_source)
 }
 
 fn index_workspace_locked_impl(
     opts: &IndexOptions,
     offline_only: bool,
     degraded_world_path: Option<&Path>,
+    config_source: Option<ConfigIntentSource>,
 ) -> io::Result<IndexReport> {
     let t0 = Instant::now();
     let norm_cfg = opts.cargo_cfg.normalized();
@@ -1665,6 +1722,7 @@ fn index_workspace_locked_impl(
         let drifted = meta
             .extracted_file_sigs
             .iter()
+            .chain(meta.included_files.iter())
             .any(|(p, sig)| stat_file_sig(p) != Some(*sig));
         if drifted {
             let rebuilt = build_or_reuse_shard(
@@ -1797,6 +1855,13 @@ fn index_workspace_locked_impl(
     // Degraded `--no-deps` builds NEVER overwrite full snapshots or get treated as fresh.
     if !is_degraded {
         clear_degraded_cache_locked(&opts.world_path);
+        maybe_save_config_state(
+            &discovered.workspace_root,
+            &opts.world_path,
+            config_source,
+            &opts.cargo_cfg,
+            opts.include_std,
+        );
         if macro_sigs_consistent {
             let _ = write_world_stamp_with_sigs(
                 &opts.world_path,
@@ -1808,6 +1873,7 @@ fn index_workspace_locked_impl(
                 &toolchain_fp,
                 &extracted_file_sigs,
                 &pre_dir_state,
+                &plan_meta_snapshot,
             );
             if let Some(mut plan) = IndexPlan::from_full_build_with_sigs(
                 opts,

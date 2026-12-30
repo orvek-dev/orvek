@@ -14,10 +14,10 @@ use rsym_store::{
     CTX_FIELD, CTX_IMPORT, CTX_METHOD_CALL, CTX_PATH_SEG, CTX_QUALIFIED_SEG, CTX_TYPE,
     DEF_FLAG_HAS_BODY, DEF_FLAG_HAS_SELF_PARAM, DEF_FLAG_OUTLINE_MOD, DEF_FLAG_TRAIT_IMPL_ITEM,
     DefKind, DefRecord, FILE_FLAG_CRATE_ROOT, FORMAT_VERSION, HashingWriter, IMPORT_FLAG_GLOB,
-    IMPORT_FLAG_PUB, ImplRecord, ImportEdge, LineIndex, MmapShard, MmapWorld, SHARD_KIND_EXTERNAL,
-    SHARD_KIND_WORKSPACE, SHARD_MAGIC, ShardFileEntry, ShardHeader, StringPoolBuilder, Visibility,
-    WORLD_MAGIC, WorldCrateDep, WorldCrateEntry, WorldHeader, WsFileEntry, WsFnSpan, encode_varint,
-    hash64_str, pack_kind_flags, pack_sym_target,
+    IMPORT_FLAG_PUB, ImplRecord, ImportEdge, LineIndex, MmapShard, MmapWorld, SEMANTIC_VERSION,
+    SHARD_KIND_EXTERNAL, SHARD_KIND_WORKSPACE, SHARD_MAGIC, ShardFileEntry, ShardHeader,
+    StringPoolBuilder, Visibility, WORLD_MAGIC, WorldCrateDep, WorldCrateEntry, WorldHeader,
+    WsFileEntry, WsFnSpan, encode_varint, hash64_str, pack_kind_flags, pack_sym_target,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1403,7 +1403,7 @@ struct PrivateDetail;
         num_global_impls: global_impls.len() as u32,
         num_ident_keys: ident_hashes.len() as u32,
         num_crate_deps: crate_deps.len() as u32,
-        _pad: 0,
+        semantic_version: SEMANTIC_VERSION,
         ws_root_off,
         shards_dir_off,
         crates_off,

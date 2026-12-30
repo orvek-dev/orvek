@@ -384,11 +384,43 @@ pub fn candidate_json(def: &ResolvedDef, snap: &str, ws_root: &str) -> Value {
     target_ref_json(def, snap, ws_root)
 }
 
+pub fn merge_incomplete(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(base.len() + extra.len());
+    for item in base.iter().chain(extra.iter()) {
+        if !item.is_empty() && !out.iter().any(|existing| existing == item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+pub fn mark_agent_json_missing_shard(json_str: String, max_bytes: usize) -> String {
+    let Ok(mut val) = serde_json::from_str::<Value>(&json_str) else {
+        return json_str;
+    };
+    if let Value::Object(ref mut m) = val {
+        m.insert("fresh".to_owned(), json!(false));
+        if m.contains_key("complete") {
+            m.insert("complete".to_owned(), json!(false));
+        }
+        let arr = m
+            .entry("incomplete".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(items) = arr
+            && !items.iter().any(|v| v.as_str() == Some("missing_shard"))
+        {
+            items.push(Value::String("missing_shard".to_owned()));
+        }
+    }
+    enforce_max_bytes(val, max_bytes)
+}
+
 pub fn build_ambiguous_json(
     snap: &str,
     fresh: bool,
     ws_root: &str,
     candidates: &[ResolvedDef],
+    incomplete: &[String],
     max_bytes: usize,
 ) -> String {
     let items: Vec<Value> = candidates
@@ -397,6 +429,7 @@ pub fn build_ambiguous_json(
         .map(|d| candidate_json(d, snap, ws_root))
         .collect();
     let truncated = candidates.len() > items.len();
+    let incomplete_val = json!(incomplete);
     fit_array_budget(
         &|arr, trunc| {
             json!({
@@ -407,7 +440,7 @@ pub fn build_ambiguous_json(
                 "fresh": fresh,
                 "candidates": arr,
                 "truncated": trunc,
-                "incomplete": [],
+                "incomplete": incomplete_val.clone(),
             })
         },
         &items,
@@ -471,11 +504,23 @@ pub fn build_unresolved_detail_json(
     )
 }
 
-pub fn build_unresolved_json(snap: &str, fresh: bool, reason: &str, max_bytes: usize) -> String {
-    build_unresolved_detail_json(snap, fresh, "", reason, None, &[], &[], max_bytes)
+pub fn build_unresolved_json(
+    snap: &str,
+    fresh: bool,
+    reason: &str,
+    incomplete: &[String],
+    max_bytes: usize,
+) -> String {
+    build_unresolved_detail_json(snap, fresh, "", reason, None, &[], incomplete, max_bytes)
 }
 
-pub fn build_stale_json(expected: &str, actual: &str, reason: &str, max_bytes: usize) -> String {
+pub fn build_stale_json_with_reason(
+    expected: &str,
+    actual: &str,
+    reason: &str,
+    reason_code: &str,
+    max_bytes: usize,
+) -> String {
     enforce_max_bytes(
         json!({
             "v": 1,
@@ -483,12 +528,18 @@ pub fn build_stale_json(expected: &str, actual: &str, reason: &str, max_bytes: u
             "expected_snapshot": expected,
             "resolution": "unresolved",
             "fresh": false,
+            "reason": reason_code,
             "error": reason,
+            "exit_code": EXIT_STALE_SNAPSHOT,
             "truncated": false,
-            "incomplete": ["stale_source"],
+            "incomplete": [reason_code],
         }),
         max_bytes,
     )
+}
+
+pub fn build_stale_json(expected: &str, actual: &str, reason: &str, max_bytes: usize) -> String {
+    build_stale_json_with_reason(expected, actual, reason, "stale_source", max_bytes)
 }
 
 pub fn build_error_agent_json(msg: &str, exit_code: u8, max_bytes: usize) -> String {
@@ -509,6 +560,7 @@ pub struct AgentCtx<'a> {
     pub max_bytes: usize,
     pub stats: Option<Value>,
     pub req_id: Option<Value>,
+    pub extra_incomplete: &'a [String],
 }
 
 pub fn attach_req_id(json_str: String, req_id: Option<&Value>, max_bytes: usize) -> String {
@@ -565,7 +617,7 @@ pub fn build_def_agent_json(
     root.insert("fresh".to_owned(), json!(ctx.fresh));
     root.insert("target".to_owned(), target);
     root.insert("truncated".to_owned(), json!(false));
-    root.insert("incomplete".to_owned(), json!([]));
+    root.insert("incomplete".to_owned(), json!(ctx.extra_incomplete));
     if let Some(ref st) = ctx.stats {
         root.insert("stats".to_owned(), st.clone());
     }
@@ -676,7 +728,7 @@ pub fn build_refs_agent_json(
         } else {
             None
         };
-    let incomplete = report.incomplete.clone();
+    let incomplete = merge_incomplete(&report.incomplete, ctx.extra_incomplete);
 
     fit_refs_file_groups_budget(
         &|arr, trunc| {
@@ -755,7 +807,7 @@ pub fn build_symbols_agent_json(
             m.insert("fresh".to_owned(), json!(ctx.fresh));
             m.insert("items".to_owned(), Value::Array(arr.to_vec()));
             m.insert("truncated".to_owned(), json!(trunc));
-            m.insert("incomplete".to_owned(), json!([]));
+            m.insert("incomplete".to_owned(), json!(ctx.extra_incomplete));
             if let Some(ref st) = ctx.stats {
                 m.insert("stats".to_owned(), st.clone());
             }
@@ -843,7 +895,7 @@ pub fn build_impls_agent_json(
                 m.insert("ext_omitted".to_owned(), json!(ext_omitted));
             }
             m.insert("truncated".to_owned(), json!(trunc));
-            m.insert("incomplete".to_owned(), json!([]));
+            m.insert("incomplete".to_owned(), json!(ctx.extra_incomplete));
             if let Some(ref st) = ctx.stats {
                 m.insert("stats".to_owned(), st.clone());
             }
@@ -910,7 +962,8 @@ fn build_calls_agent_json(
         CallsDirection::Out { unresolved_count } => ("out", Some(unresolved_count)),
     };
     let target_val = target_ref_json(target, ctx.snap, ctx.ws_root);
-    let incomplete_val = json!(incomplete);
+    let merged_incomplete = merge_incomplete(incomplete, ctx.extra_incomplete);
+    let incomplete_val = json!(merged_incomplete);
     let conf_str = confidence_label(confidence);
     fit_array_budget(
         &|arr, trunc| {
@@ -1023,7 +1076,7 @@ pub fn build_outline_agent_json(
         m.insert("target".to_owned(), json!(target_label));
         m.insert("items".to_owned(), Value::Array(arr.to_vec()));
         m.insert("truncated".to_owned(), json!(trunc));
-        m.insert("incomplete".to_owned(), json!([]));
+        m.insert("incomplete".to_owned(), json!(ctx.extra_incomplete));
         if let Some(ref st) = ctx.stats {
             m.insert("stats".to_owned(), st.clone());
         }
@@ -1435,6 +1488,7 @@ pub fn enforce_max_bytes(mut val: Value, max_bytes: usize) -> String {
             "scope",
             "complete",
             "incomplete",
+            "reason",
             "confidence",
             "error",
             "world_bytes",
@@ -1490,6 +1544,7 @@ mod tests {
             max_bytes,
             stats: None,
             req_id: None,
+            extra_incomplete: &[],
         }
     }
 

@@ -342,6 +342,23 @@ impl NavEngine {
         &self.cache
     }
 
+    /// Number of lazy `mmap` shard loads that failed (missing or hash-mismatched) since creation
+    /// or the last [`Self::reset_missing_shard_count`] call.
+    #[inline]
+    pub fn missing_shard_count(&self) -> u64 {
+        self.cache.missing_shard_count()
+    }
+
+    /// Last `(crate_id, shard_path)` that failed to load lazily from `ShardCache`, if any.
+    pub fn last_missing_shard(&self) -> Option<(u16, PathBuf)> {
+        self.cache.last_missing_shard()
+    }
+
+    /// Reset the lazy missing-shard counter and last-missing record on this engine's `ShardCache`.
+    pub fn reset_missing_shard_count(&self) {
+        self.cache.reset_missing_shard_count();
+    }
+
     #[inline]
     pub fn resolver(&self) -> &Resolver {
         &self.resolver

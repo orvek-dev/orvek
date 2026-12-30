@@ -9,20 +9,22 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use rsym_mbe::{
-    MacroDef, MacroRegistry, ProcMacroClient, ProcMacroKind, discover_out_dir, discover_out_dir_in,
-    discover_proc_macro_dylibs_in, resolve_include_path,
+    MacroDef, MacroRegistry, ProcMacroClient, ProcMacroKind, analyze_include_arg, discover_out_dir,
+    discover_out_dir_in, discover_proc_macro_dylibs_in, include_arg_references_out_dir,
 };
 use rsym_parser::{Edition, LexedStr, SyntaxKind};
 use rsym_store::{
     CasFileLock, DEF_FLAG_OUTLINE_MOD, DefKind, DefRecord, FILE_FLAG_INCLUDED, FILE_FLAG_MOD_RS,
     FILE_FLAG_UNATTACHED, FORMAT_VERSION, ImplRecord, ImportEdge, MmapShard, MmapWorld,
     SEMANTIC_VERSION, SHARD_MAGIC, ShardFileEntry, ShardHeader, ShardSliceView, WsFnSpan, align_up,
-    hash64_str, import_cfg_id, publish_cas_shard, read_pool_str, read_sig_entry_meta, unpack_kind,
+    canonicalize_clean, hash64_str, import_cfg_id, publish_cas_shard, read_pool_str,
+    read_sig_entry_meta, unpack_kind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::discovery::DiscoveredCrate;
 use crate::extract::{CrateShardBuilder, WorkspaceCrateIndex, edition_from_u16, normalize_path};
+use crate::plan::{DirSig, FileSig};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -499,6 +501,24 @@ pub(crate) struct WorkspaceCratePatch {
     pub unchanged_defs_slot_identical: bool,
 }
 
+/// Transient per-crate `include!()` and `OUT_DIR` tracking captured during `expand_crate_macros`
+/// for workspace crates. Raw file bytes are dropped immediately after finalizing `crate_blake3`.
+#[derive(Debug, Default)]
+pub(crate) struct CrateIncludeTracking {
+    /// Actually-read `include!()` files: `(canonical_path, content_bytes, verified_sig)`.
+    pub included_entries: Vec<(PathBuf, Vec<u8>, FileSig)>,
+    /// Unresolved relative/manifest/`OUT_DIR` `include!()` candidate paths.
+    pub missing_include_files: Vec<PathBuf>,
+    /// True iff the crate had any reachable `include!()` referencing `OUT_DIR`.
+    pub uses_out_dir: bool,
+    /// Resolved `OUT_DIR` path when `uses_out_dir` is true and an `OUT_DIR` was discovered.
+    pub resolved_out_dir: Option<PathBuf>,
+    /// Existing Cargo build/`OUT_DIR` directories watched ONLY when `uses_out_dir` is true.
+    pub out_dir_watch_dirs: Vec<(PathBuf, DirSig)>,
+    /// Non-existent Cargo build root candidates watched ONLY when `uses_out_dir` is true.
+    pub missing_out_dir_roots: Vec<PathBuf>,
+}
+
 /// Compact metadata returned after building or hitting the CAS cache for one crate shard.
 #[derive(Debug)]
 pub struct BuiltShardMeta {
@@ -536,6 +556,16 @@ pub struct BuiltShardMeta {
     /// True iff an unlinked outline `mod` declaration in this crate resolves to an existing
     /// `.rs` file on disk outside `spec.files` (requires full workspace rediscovery).
     pub(crate) has_unlinked_existing_outline_mod: bool,
+    /// Actually-read `include!()` files and their verified signatures (workspace crates only).
+    pub(crate) included_files: Vec<(PathBuf, (u64, u64, u32))>,
+    /// Unresolved `include!()` candidate paths (workspace crates only).
+    pub(crate) missing_include_files: Vec<PathBuf>,
+    /// Existing Cargo build/`OUT_DIR` directories watched ONLY for crates referencing `OUT_DIR`.
+    pub(crate) out_dir_watch_dirs: Vec<(PathBuf, (u64, u32))>,
+    /// Non-existent Cargo build root candidates watched ONLY for crates referencing `OUT_DIR`.
+    pub(crate) missing_out_dir_roots: Vec<PathBuf>,
+    /// True when include tracking fields were freshly computed by full crate expansion.
+    pub(crate) include_tracking_fresh: bool,
 }
 
 fn metadata_to_file_sig(path: &Path, md: &fs::Metadata) -> io::Result<(u64, u64, u32)> {
@@ -751,6 +781,11 @@ pub fn build_or_reuse_shard(
                 extracted_file_sigs: hashed_file_sigs,
                 exported_macro_files: Vec::new(),
                 has_unlinked_existing_outline_mod: false,
+                included_files: Vec::new(),
+                missing_include_files: Vec::new(),
+                out_dir_watch_dirs: Vec::new(),
+                missing_out_dir_roots: Vec::new(),
+                include_tracking_fresh: false,
             });
         }
         unreachable!("external shard extraction loop always returns or errors")
@@ -803,7 +838,7 @@ pub fn build_or_reuse_shard(
     }
     drop(read_buf);
 
-    let crate_blake3 = compute_ws_crate_blake3(
+    let base_blake3 = compute_ws_crate_blake3(
         spec,
         &root_dir_str,
         &macro_ctx.ws_macro_fingerprint,
@@ -811,11 +846,9 @@ pub fn build_or_reuse_shard(
         &file_hashes,
         &file_lens,
     );
-    let hex = blake3::Hash::from(crate_blake3).to_hex();
-    let final_path = target_dir.join(format!("{hex}.ridx"));
 
     builder.link_module_files();
-    expand_crate_macros(&mut builder, spec, macro_ctx);
+    let (_macro_report, tracking) = expand_crate_macros(&mut builder, spec, macro_ctx);
     builder.check_file_id_capacity()?;
     builder.link_module_files();
     crate::world::sort_impl_records(&mut builder.impls);
@@ -824,6 +857,22 @@ pub fn build_or_reuse_shard(
     let has_unlinked_existing_outline_mod = builder.has_unlinked_existing_outline_mod();
     let exported_macro_files = builder.collect_exported_macro_file_states();
     builder.drop_dedup_maps();
+
+    // CAS Immutability Fix: fold all actually-included file paths + content bytes (and resolved
+    // OUT_DIR) into the final `crate_blake3` BEFORE writing `ShardHeader` and publishing under
+    // `<final_hex>.ridx` so identical CAS keys ALWAYS correspond to bit-for-bit identical shards.
+    let crate_blake3 = finalize_ws_crate_blake3(base_blake3, &tracking);
+    let included_files: Vec<(PathBuf, (u64, u64, u32))> = tracking
+        .included_entries
+        .into_iter()
+        .map(|(p, _bytes, sig)| (p, sig))
+        .collect();
+    let missing_include_files = tracking.missing_include_files;
+    let out_dir_watch_dirs = tracking.out_dir_watch_dirs;
+    let missing_out_dir_roots = tracking.missing_out_dir_roots;
+
+    let hex = blake3::Hash::from(crate_blake3).to_hex();
+    let final_path = target_dir.join(format!("{hex}.ridx"));
 
     let num_files = builder.files.len() as u32;
     let num_lines = builder.stats.lines;
@@ -866,7 +915,45 @@ pub fn build_or_reuse_shard(
         extracted_file_sigs,
         exported_macro_files,
         has_unlinked_existing_outline_mod,
+        included_files,
+        missing_include_files,
+        out_dir_watch_dirs,
+        missing_out_dir_roots,
+        include_tracking_fresh: true,
     })
+}
+
+fn finalize_ws_crate_blake3(base: [u8; 32], tracking: &CrateIncludeTracking) -> [u8; 32] {
+    if tracking.included_entries.is_empty() && tracking.resolved_out_dir.is_none() {
+        return base;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rsym-ws-include-v1\0");
+    hasher.update(&base);
+    if let Some(ref od) = tracking.resolved_out_dir {
+        let norm = normalize_path(&canonicalize_clean(od));
+        let s = norm.to_string_lossy().replace('\\', "/");
+        hasher.update(b"O");
+        hasher.update(&(s.len() as u32).to_le_bytes());
+        hasher.update(s.as_bytes());
+    }
+    let mut sorted: Vec<(String, &[u8])> = tracking
+        .included_entries
+        .iter()
+        .map(|(p, bytes, _sig)| {
+            let norm = normalize_path(p);
+            (norm.to_string_lossy().replace('\\', "/"), bytes.as_slice())
+        })
+        .collect();
+    rsym_store::sort_unstable_by_cmp(&mut sorted, |a, b| a.0.cmp(&b.0));
+    for (path_key, bytes) in sorted {
+        hasher.update(b"I");
+        hasher.update(&(path_key.len() as u32).to_le_bytes());
+        hasher.update(path_key.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 fn compute_ws_crate_blake3(
@@ -915,10 +1002,11 @@ pub(crate) fn build_or_patch_workspace_shard(
     spec: &DiscoveredCrate,
     old_shard_path: Option<&Path>,
     cached_file_hashes: &[[u8; 32]],
+    has_include_tracking: bool,
     ctx: WorkspaceShardPatchCtx<'_>,
     max_file_threads: usize,
 ) -> io::Result<Option<BuiltShardMeta>> {
-    if let Some(old_path) = old_shard_path {
+    if !has_include_tracking && let Some(old_path) = old_shard_path {
         match try_patch_workspace_shard(spec, old_path, cached_file_hashes, ctx, max_file_threads)?
         {
             PatchShardOutcome::Patched(meta) => return Ok(Some(*meta)),
@@ -2366,6 +2454,11 @@ pub(crate) fn try_patch_workspace_shard(
         extracted_file_sigs,
         exported_macro_files: Vec::new(),
         has_unlinked_existing_outline_mod: false,
+        included_files: Vec::new(),
+        missing_include_files: Vec::new(),
+        out_dir_watch_dirs: Vec::new(),
+        missing_out_dir_roots: Vec::new(),
+        include_tracking_fresh: false,
     })))
 }
 
@@ -2472,18 +2565,163 @@ const MAX_MACRO_ROUNDS: usize = 8;
 const MAX_MACRO_EXPANSIONS_PER_CRATE: usize = 8192;
 const MAX_INCLUDE_EXPANSIONS_PER_CRATE: usize = 512;
 
+fn normalize_possibly_missing_path(path: &Path) -> PathBuf {
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return normalize_path(path);
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return normalize_path(path);
+        };
+        if parent.as_os_str().is_empty() {
+            return normalize_path(path);
+        }
+        cur = parent;
+    }
+    let mut out = canonicalize_clean(cur);
+    for comp in missing_tail.into_iter().rev() {
+        out.push(comp);
+    }
+    normalize_path(&out)
+}
+
+fn collect_out_dir_watch_state(
+    target_dir: &Path,
+    ws_root: &Path,
+    pkg_name: &str,
+    resolved_out_dir: Option<&Path>,
+) -> (Vec<(PathBuf, DirSig)>, Vec<PathBuf>) {
+    let mut candidate_roots: Vec<PathBuf> = Vec::with_capacity(9);
+    let mut push_profile_roots = |td: &Path| {
+        for sub in [
+            td.join("debug").join("build"),
+            td.join("rsym-check").join("debug").join("build"),
+            td.join("release").join("build"),
+        ] {
+            let norm = normalize_possibly_missing_path(&sub);
+            if !candidate_roots.contains(&norm) {
+                candidate_roots.push(norm);
+            }
+        }
+    };
+    push_profile_roots(target_dir);
+    let ws_target = ws_root.join("target");
+    if normalize_possibly_missing_path(&ws_target) != normalize_possibly_missing_path(target_dir) {
+        push_profile_roots(&ws_target);
+    }
+    if let Some(env_td) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_td);
+        let td = if p.is_absolute() { p } else { ws_root.join(p) };
+        push_profile_roots(&td);
+    }
+
+    let mut watch_dirs: FxHashMap<PathBuf, (u64, u32)> = FxHashMap::default();
+    let mut missing_roots: FxHashSet<PathBuf> = FxHashSet::default();
+    let normalized_under = pkg_name.replace('-', "_");
+
+    for root in candidate_roots {
+        if let Some(sig) = crate::stat_dir_sig(&root) {
+            watch_dirs.insert(root.clone(), sig);
+            // Also watch matching per-package build directories inside `root`:
+            // - Classic Cargo layout: `<build>/<pkg>-<hexhash>` (so creating `out/` inside an
+            //   already-existing `<pkg>-<hash>` dir triggers invalidation).
+            // - Cargo 1.100+ v2 layout: `<build>/<pkg>` AND its immediate `<hash>` subdirs
+            //   (so creating `out/` or `run/` inside an already-existing `<hash>` dir invalidates).
+            if let Ok(rd) = fs::read_dir(&root) {
+                for entry in rd.flatten() {
+                    let fname = entry.file_name();
+                    let Some(name) = fname.to_str() else {
+                        continue;
+                    };
+                    let is_classic = name.rsplit_once('-').is_some_and(|(pkg, hash)| {
+                        pkg.replace('-', "_") == normalized_under
+                            && hash.len() >= 8
+                            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    });
+                    let is_v2 = name.replace('-', "_") == normalized_under;
+                    if is_classic {
+                        let p = normalize_path(&canonicalize_clean(&entry.path()));
+                        if let Some(psig) = crate::stat_dir_sig(&p) {
+                            watch_dirs.insert(p, psig);
+                        }
+                    } else if is_v2 {
+                        let pkg_p = normalize_path(&canonicalize_clean(&entry.path()));
+                        if let Some(psig) = crate::stat_dir_sig(&pkg_p) {
+                            watch_dirs.insert(pkg_p.clone(), psig);
+                        }
+                        if let Ok(sub_rd) = fs::read_dir(&pkg_p) {
+                            for sub in sub_rd.flatten() {
+                                let sp = normalize_path(&canonicalize_clean(&sub.path()));
+                                if let Some(ssig) = crate::stat_dir_sig(&sp) {
+                                    watch_dirs.insert(sp, ssig);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            missing_roots.insert(root);
+        }
+    }
+
+    if let Some(env_od) = std::env::var_os("OUT_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_od);
+        let norm_env_od = normalize_possibly_missing_path(&p);
+        if let Some(sig) = crate::stat_dir_sig(&norm_env_od) {
+            watch_dirs.insert(norm_env_od, sig);
+        } else {
+            missing_roots.insert(norm_env_od);
+        }
+    }
+
+    if let Some(od) = resolved_out_dir {
+        let norm_od = normalize_possibly_missing_path(od);
+        if let Some(sig) = crate::stat_dir_sig(&norm_od) {
+            watch_dirs.insert(norm_od.clone(), sig);
+        } else {
+            missing_roots.insert(norm_od.clone());
+        }
+        // Cargo 1.100+ v2 layout (`.../<pkg>/<hash>/out`): also watch `<hash>` and `<pkg>` ancestors.
+        if let Some(hash_dir) = norm_od.parent() {
+            if let Some(hsig) = crate::stat_dir_sig(hash_dir) {
+                watch_dirs.insert(normalize_path(hash_dir), hsig);
+            }
+            if let Some(pkg_dir) = hash_dir.parent()
+                && pkg_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.replace('-', "_") == normalized_under)
+                && let Some(psig) = crate::stat_dir_sig(pkg_dir)
+            {
+                watch_dirs.insert(normalize_path(pkg_dir), psig);
+            }
+        }
+    }
+
+    let mut watch_vec: Vec<(PathBuf, (u64, u32))> = watch_dirs.into_iter().collect();
+    rsym_store::sort_unstable_by_cmp(&mut watch_vec, |a, b| a.0.cmp(&b.0));
+    let mut missing_vec: Vec<PathBuf> = missing_roots.into_iter().collect();
+    rsym_store::sort_unstable_by_cmp(&mut missing_vec, |a, b| a.cmp(b));
+    (watch_vec, missing_vec)
+}
+
 fn expand_crate_macros(
     builder: &mut CrateShardBuilder,
     spec: &DiscoveredCrate,
     macro_ctx: &MacroExpandContext,
-) -> MacroExpandReport {
+) -> (MacroExpandReport, CrateIncludeTracking) {
     let calls = std::mem::take(&mut builder.pending_macro_calls);
     let proc_macros = std::mem::take(&mut builder.pending_proc_macros);
     let captured_defs = std::mem::take(&mut builder.captured_macro_defs);
     let mut report = MacroExpandReport::new();
+    let mut tracking = CrateIncludeTracking::default();
 
     if calls.is_empty() && proc_macros.is_empty() {
-        return report;
+        return (report, tracking);
     }
 
     let is_attached = |b: &CrateShardBuilder, fid: u16| -> bool {
@@ -2551,28 +2789,43 @@ fn expand_crate_macros(
         propagate_macro_aliases(&mut reg, builder, ws_exported_macros, &mut init_aliases);
     }
 
-    let out_dir = if spec.is_workspace {
-        discover_out_dir_in(&macro_ctx.target_dir, &spec.name)
-            .or_else(|| discover_out_dir(&macro_ctx.ws_root, &spec.name))
-    } else {
-        None
+    // Lazily discover `OUT_DIR` ONLY when a workspace crate actually encounters an `include!()`
+    // referencing `OUT_DIR` or invokes an opt-in proc-macro dylib, keeping normal crates at
+    // zero `target/` stat syscalls.
+    let mut cached_out_dir: Option<Option<PathBuf>> = None;
+    let mut resolve_out_dir = || -> Option<PathBuf> {
+        if !spec.is_workspace {
+            return None;
+        }
+        cached_out_dir
+            .get_or_insert_with(|| {
+                discover_out_dir_in(&macro_ctx.target_dir, &spec.name)
+                    .or_else(|| discover_out_dir(&macro_ctx.ws_root, &spec.name))
+            })
+            .clone()
     };
 
-    let mut env_pairs: Vec<(String, String)> = Vec::new();
-    if spec.is_workspace {
-        env_pairs.push(("CARGO_PKG_NAME".to_owned(), spec.name.clone()));
-        env_pairs.push((
-            "CARGO_MANIFEST_DIR".to_owned(),
-            spec.root_dir.to_string_lossy().into_owned(),
-        ));
-        if let Some(ref od) = out_dir {
-            env_pairs.push(("OUT_DIR".to_owned(), od.to_string_lossy().into_owned()));
+    let mut cached_env_pairs: Option<Vec<(String, String)>> = None;
+    let build_env_pairs = |out_dir_opt: Option<&Path>| -> Vec<(String, String)> {
+        let mut env_pairs = Vec::new();
+        if spec.is_workspace {
+            env_pairs.push(("CARGO_PKG_NAME".to_owned(), spec.name.clone()));
+            env_pairs.push((
+                "CARGO_MANIFEST_DIR".to_owned(),
+                spec.root_dir.to_string_lossy().into_owned(),
+            ));
+            if let Some(od) = out_dir_opt {
+                env_pairs.push(("OUT_DIR".to_owned(), od.to_string_lossy().into_owned()));
+            }
         }
-    }
+        env_pairs
+    };
 
     // Deduplicate `include!()` per `(effective_mod_def, normalized_path)` with chain cycle protection
     // so two distinct reachable modules may legitimately include the same file while cycles stop.
     let mut included_seen: FxHashSet<(u32, PathBuf)> = FxHashSet::default();
+    let mut recorded_included_paths: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut missing_include_set: FxHashSet<PathBuf> = FxHashSet::default();
     let mut include_count = 0usize;
     let mut total_expanded = 0usize;
     let mut expanded_call_ids: FxHashSet<(u16, u32, u32, u32, u64, u64, u64)> =
@@ -2668,29 +2921,69 @@ fn expand_crate_macros(
                     .file_path(call.file_idx)
                     .or_else(|| spec.files.get(call.file_idx as usize).map(PathBuf::as_path))
                     .unwrap_or(spec.root_file.as_path());
-                let mut inc_buf = Vec::new();
-                if include_count < MAX_INCLUDE_EXPANSIONS_PER_CRATE
-                    && let Some(inc_path) = resolve_include_path(
-                        &call.args_src,
-                        decl_file,
-                        &spec.root_dir,
-                        out_dir.as_deref(),
-                    )
-                    && !builder.include_chain_contains(call.file_idx, &inc_path)
-                    && included_seen.insert((effective_mod_def, inc_path.clone()))
-                    && read_file_with_verified_sig(&inc_path, &mut inc_buf).is_ok()
-                    && let Ok(inc_src) = std::str::from_utf8(&inc_buf)
-                {
-                    include_count += 1;
-                    rstats.add_expanded();
-                    total_expanded += 1;
-                    builder.extract_included_file_from(
-                        call.file_idx,
-                        &inc_path,
-                        inc_src,
-                        effective_mod_def,
-                        &call.cfg_expr,
-                    );
+                let refs_out_dir =
+                    spec.is_workspace && include_arg_references_out_dir(&call.args_src);
+                let out_dir_opt = if refs_out_dir {
+                    let od = resolve_out_dir();
+                    tracking.uses_out_dir = true;
+                    if tracking.resolved_out_dir.is_none() {
+                        tracking.resolved_out_dir = od.clone();
+                    }
+                    od
+                } else {
+                    None
+                };
+                let inc_res = analyze_include_arg(
+                    &call.args_src,
+                    decl_file,
+                    &spec.root_dir,
+                    out_dir_opt.as_deref(),
+                );
+                if spec.is_workspace && inc_res.references_out_dir {
+                    tracking.uses_out_dir = true;
+                }
+                if let Some(inc_path) = inc_res.resolved {
+                    let mut inc_buf = Vec::new();
+                    if include_count < MAX_INCLUDE_EXPANSIONS_PER_CRATE
+                        && !builder.include_chain_contains(call.file_idx, &inc_path)
+                        && included_seen.insert((effective_mod_def, inc_path.clone()))
+                    {
+                        match read_file_with_verified_sig(&inc_path, &mut inc_buf) {
+                            Ok(sig) => {
+                                if spec.is_workspace {
+                                    let canon_inc = normalize_path(&canonicalize_clean(&inc_path));
+                                    if recorded_included_paths.insert(canon_inc.clone()) {
+                                        tracking.included_entries.push((
+                                            canon_inc,
+                                            inc_buf.clone(),
+                                            sig,
+                                        ));
+                                    }
+                                }
+                                if let Ok(inc_src) = std::str::from_utf8(&inc_buf) {
+                                    include_count += 1;
+                                    rstats.add_expanded();
+                                    total_expanded += 1;
+                                    builder.extract_included_file_from(
+                                        call.file_idx,
+                                        &inc_path,
+                                        inc_src,
+                                        effective_mod_def,
+                                        &call.cfg_expr,
+                                    );
+                                }
+                            }
+                            Err(_) if spec.is_workspace => {
+                                missing_include_set
+                                    .insert(normalize_possibly_missing_path(&inc_path));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                } else if spec.is_workspace {
+                    for cand in inc_res.missing_candidates {
+                        missing_include_set.insert(normalize_possibly_missing_path(&cand));
+                    }
                 }
                 continue;
             }
@@ -2724,29 +3017,38 @@ fn expand_crate_macros(
             if spec.is_workspace
                 && let Some(dylib) =
                     macro_ctx.find_proc_macro(call_qual, short, ProcMacroKind::Bang)
-                && let Some(expanded) = macro_ctx.expand_proc_macro(
+            {
+                let env_pairs = if let Some(ref pairs) = cached_env_pairs {
+                    pairs.as_slice()
+                } else {
+                    let od = resolve_out_dir();
+                    cached_env_pairs
+                        .insert(build_env_pairs(od.as_deref()))
+                        .as_slice()
+                };
+                if let Some(expanded) = macro_ctx.expand_proc_macro(
                     dylib,
                     short,
                     ProcMacroKind::Bang,
                     &call.args_src,
                     None,
                     &spec.root_dir,
-                    &env_pairs,
-                )
-            {
-                expanded_call_ids.insert(call_identity);
-                rstats.add_expanded();
-                total_expanded += 1;
-                builder.extract_expanded_snippet(
-                    call.file_idx,
-                    effective_mod_def,
-                    call.enclosing_scope,
-                    call.span_start,
-                    call.span_len,
-                    &call.cfg_expr,
-                    &expanded,
-                );
-                continue;
+                    env_pairs,
+                ) {
+                    expanded_call_ids.insert(call_identity);
+                    rstats.add_expanded();
+                    total_expanded += 1;
+                    builder.extract_expanded_snippet(
+                        call.file_idx,
+                        effective_mod_def,
+                        call.enclosing_scope,
+                        call.span_start,
+                        call.span_len,
+                        &call.cfg_expr,
+                        &expanded,
+                    );
+                    continue;
+                }
             }
 
             // Hold unexpanded calls indexed by macro short name so that if a later round
@@ -2817,6 +3119,16 @@ fn expand_crate_macros(
     // 2. Expand L2 custom derives & attribute proc-macros (opt-in workspace dylibs) PLUS
     //    pure-static zero-execution `#[pin_project]` attribute synthesis (safe for untrusted repos).
     let run_pm_dylibs = spec.is_workspace && !macro_ctx.pm_macros.is_empty();
+    let pm_env_pairs: Vec<(String, String)> = if run_pm_dylibs && !proc_macros.is_empty() {
+        if let Some(pairs) = cached_env_pairs.take() {
+            pairs
+        } else {
+            let od = resolve_out_dir();
+            build_env_pairs(od.as_deref())
+        }
+    } else {
+        Vec::new()
+    };
     for pm in proc_macros {
         let has_static_pin_project = pm.custom_attrs.iter().any(|(q, a, _)| {
             a == "pin_project" && q.as_deref().is_none_or(|qc| qc == "pin_project")
@@ -2850,7 +3162,7 @@ fn expand_crate_macros(
                         &pm.derive_item_src,
                         None,
                         &spec.root_dir,
-                        &env_pairs,
+                        &pm_env_pairs,
                     )
                 {
                     builder.extract_expanded_snippet(
@@ -2877,7 +3189,7 @@ fn expand_crate_macros(
                     &pm.item_src,
                     attr_args.as_deref(),
                     &spec.root_dir,
-                    &env_pairs,
+                    &pm_env_pairs,
                 )
             {
                 builder.extract_expanded_snippet(
@@ -2912,7 +3224,25 @@ fn expand_crate_macros(
             }
         }
     }
-    report
+
+    if spec.is_workspace {
+        let mut missing_inc: Vec<PathBuf> = missing_include_set.into_iter().collect();
+        rsym_store::sort_unstable_by_cmp(&mut missing_inc, |a, b| a.cmp(b));
+        tracking.missing_include_files = missing_inc;
+        rsym_store::sort_unstable_by_cmp(&mut tracking.included_entries, |a, b| a.0.cmp(&b.0));
+
+        if tracking.uses_out_dir {
+            let (watch_dirs, missing_roots) = collect_out_dir_watch_state(
+                &macro_ctx.target_dir,
+                &macro_ctx.ws_root,
+                &spec.name,
+                tracking.resolved_out_dir.as_deref(),
+            );
+            tracking.out_dir_watch_dirs = watch_dirs;
+            tracking.missing_out_dir_roots = missing_roots;
+        }
+    }
+    (report, tracking)
 }
 
 /// Safe, zero-execution static expander for `automod::dir!([pub] "rel/dir")`.
@@ -3136,6 +3466,11 @@ fn make_hit_meta(
         extracted_file_sigs,
         exported_macro_files: Vec::new(),
         has_unlinked_existing_outline_mod: false,
+        included_files: Vec::new(),
+        missing_include_files: Vec::new(),
+        out_dir_watch_dirs: Vec::new(),
+        missing_out_dir_roots: Vec::new(),
+        include_tracking_fresh: false,
     }
 }
 
@@ -3408,7 +3743,7 @@ mod tests {
             rev_deps: Vec::new(),
         };
         let macro_ctx = MacroExpandContext::empty(root_dir);
-        let report = expand_crate_macros(&mut builder, &spec, &macro_ctx);
+        let (report, _tracking) = expand_crate_macros(&mut builder, &spec, &macro_ctx);
 
         assert_eq!(report.rounds.len(), 2, "expected 2 rounds: {report:?}");
         // Round 0: 3 calls pending (expose!, emit!, bad!); 2 deferred (api, orphan);

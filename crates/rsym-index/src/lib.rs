@@ -1,6 +1,9 @@
 //! Streaming Cargo workspace + sysroot discovery, single-pass `SkeletonOnly` extractor,
-//! content-addressed CAS shard writer, and merged `world.ridx` (v4) builder.
+//! content-addressed CAS shard writer, and merged `world.ridx` (v1) builder.
 
+pub mod cache_gc;
+pub mod compat;
+pub mod config_state;
 pub mod discovery;
 pub mod extract;
 mod incremental;
@@ -20,16 +23,31 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rsym_store::{
-    CasFileLock, FORMAT_VERSION, SEMANTIC_VERSION, canonicalize_clean, world_file_sig,
+    CasFileLock, FORMAT_VERSION, MmapWorld, SEMANTIC_VERSION, canonicalize_clean, world_file_sig,
 };
 
+pub use crate::cache_gc::{
+    CacheInfo, DEFAULT_GC_MIN_AGE_SECS, GcOptions, GcReport, InactiveVersionDirInfo,
+    IndexStatusInfo, inspect_cache_info, inspect_index_status, run_cache_gc,
+};
+pub use crate::compat::{
+    IncompatibleReason, IncompleteReason, IndexCompatibility, IndexCompatibilityReport,
+    StaleReason, UnverifiableReason, check_index_compatibility,
+};
+pub use crate::config_state::{
+    CONFIG_STATE_VERSION, ConfigIntentSource, EffectiveIndexConfig, WorkspaceConfigState,
+    config_state_path, load_workspace_config_state, resolve_effective_index_config,
+    save_workspace_config_state,
+};
 pub use crate::discovery::{
     CargoConfig, DirectDepSpec, DiscoveredCrate, IndexCompleteness, IndexErrorCategory,
     WsCrateManifestSnapshot, classify_index_error, load_workspace_rsym_toml,
     resolve_cargo_config_with_file, sanitize_error_summary, stale_full_manifest_still_valid,
 };
-pub use crate::plan::IncrementalFallbackReason;
 use crate::plan::IndexPlan;
+pub use crate::plan::{DirSig, FileSig, IncrementalFallbackReason, PLAN_VERSION};
+pub use crate::plan_bin::PLAN_BIN_VERSION;
+pub use rsym_mbe::{PM_CACHE_VERSION, default_pm_cache_dir};
 
 #[cfg(test)]
 pub(crate) use crate::incremental::try_incremental_refresh_locked_impl;
@@ -38,9 +56,9 @@ pub(crate) use crate::incremental::{
     try_incremental_refresh_locked_with_reason,
 };
 pub use crate::stamp::{
-    WorldStampAudit, audit_world_stamp, current_toolchain_fingerprint, is_world_fresh,
-    is_world_fresh_for_config, is_world_fresh_for_opts, world_non_ws_shards_present,
-    world_required_shards_valid,
+    STAMP_MAGIC, STAMP_VERSION, WorldStampAudit, audit_world_stamp, current_toolchain_fingerprint,
+    is_world_fresh, is_world_fresh_for_config, is_world_fresh_for_opts,
+    world_non_ws_shards_present, world_required_shards_valid,
 };
 pub(crate) use crate::stamp::{
     collect_direct_path_dep_watch_files, resolve_manifest_file, stat_dir_sig, stat_file_sig,
@@ -160,20 +178,31 @@ pub fn check_world_identity(
     let Some(cur_sig) = world_file_sig(world_path) else {
         return WorldIdentityCheck::PendingOrMissing;
     };
-    let expected_tc = current_toolchain_fingerprint(manifest_path);
+    let manifest_file = resolve_manifest_file(manifest_path);
+    if !manifest_file.is_file() {
+        return WorldIdentityCheck::Incompatible { world_sig: cur_sig };
+    }
+    match MmapWorld::open(world_path) {
+        Ok(world) => {
+            if world.semantic_version() != SEMANTIC_VERSION
+                || crate::compat::workspace_root_matches(&world, &manifest_file, None).is_err()
+            {
+                return WorldIdentityCheck::Incompatible { world_sig: cur_sig };
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return WorldIdentityCheck::PendingOrMissing;
+        }
+        Err(_) => {
+            return WorldIdentityCheck::Incompatible { world_sig: cur_sig };
+        }
+    }
+    let expected_tc = current_toolchain_fingerprint(&manifest_file);
     let norm_cfg = cargo_cfg.normalized();
 
     if let Some(plan) = IndexPlan::load_identity(world_path) {
         if plan.world_sig == cur_sig {
-            let req_dir = canonical_manifest_dir(manifest_path);
-            let root_ok = if plan.workspace_root.as_os_str().is_empty() {
-                true
-            } else {
-                let plan_root = canonicalize_clean(&plan.workspace_root);
-                plan_root == req_dir || req_dir.starts_with(&plan_root)
-            };
-            let compatible = root_ok
-                && plan.format_version == FORMAT_VERSION
+            let compatible = plan.format_version == FORMAT_VERSION
                 && plan.semantic_version == SEMANTIC_VERSION
                 && plan.include_std == include_std
                 && (!require_proc_macros || plan.allow_proc_macros)
@@ -230,7 +259,7 @@ fn check_stamp_header_identity(
     let Some(hdr_line) = text.lines().next() else {
         return WorldIdentityCheck::PendingOrMissing;
     };
-    let Some(hdr) = stamp::StampV4Header::parse(hdr_line) else {
+    let Some(hdr) = stamp::StampHeader::parse(hdr_line) else {
         return WorldIdentityCheck::Incompatible { world_sig: cur_sig };
     };
     if !hdr.matches_world_sig(cur_sig) {
@@ -298,6 +327,57 @@ pub struct IndexReport {
     pub verified_file_sigs: Option<Vec<VerifiedFileSig>>,
 }
 
+/// Version-isolated compatibility directory name (`f<FORMAT_VERSION>-s<SEMANTIC_VERSION>`).
+pub fn compat_dir_name() -> String {
+    format!("f{FORMAT_VERSION}-s{SEMANTIC_VERSION}")
+}
+
+/// Default version-isolated workspace index directory (`<ws_root>/.rsym/f<F>-s<S>`).
+pub fn default_world_dir(ws_root: &Path) -> PathBuf {
+    ws_root.join(".rsym").join(compat_dir_name())
+}
+
+/// Default version-isolated workspace super-index path (`<ws_root>/.rsym/f<F>-s<S>/world.ridx`).
+pub fn default_world_path(ws_root: &Path) -> PathBuf {
+    default_world_dir(ws_root).join("world.ridx")
+}
+
+/// Parse a version-isolated directory name (`f<digits>-s<digits>`) into `(format_ver, semantic_ver)`.
+pub fn parse_compat_dir_name(name: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix('f')?;
+    let (f_str, s_str) = rest.split_once("-s")?;
+    if f_str.is_empty()
+        || s_str.is_empty()
+        || !f_str.bytes().all(|b| b.is_ascii_digit())
+        || !s_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((f_str.parse().ok()?, s_str.parse().ok()?))
+}
+
+/// Returns `true` iff `name` strictly matches `f<digits>-s<digits>` (e.g. `f1-s1`).
+pub fn is_compat_dir_name(name: &str) -> bool {
+    parse_compat_dir_name(name).is_some()
+}
+
+/// Root `.rsym/` directory owning cross-version metadata (`.gitignore`, `CACHEDIR.TAG`,
+/// `config-state.json`) for `world_path`.
+///
+/// If `world_path`'s parent is a `f*-s*` directory directly inside `.rsym/`, returns that `.rsym/`
+/// directory; otherwise returns `world_path`'s parent directory.
+pub fn rsym_root_dir_for(world_path: &Path) -> PathBuf {
+    let parent = world_dir_for(world_path);
+    if let Some(name) = parent.file_name().and_then(|s| s.to_str())
+        && is_compat_dir_name(name)
+        && let Some(grandparent) = parent.parent()
+        && grandparent.file_name() == Some(OsStr::new(".rsym"))
+    {
+        return grandparent.to_path_buf();
+    }
+    parent
+}
+
 pub(crate) fn world_dir_for(world_path: &Path) -> PathBuf {
     world_path
         .parent()
@@ -308,10 +388,21 @@ pub(crate) fn world_dir_for(world_path: &Path) -> PathBuf {
 
 /// Automatically mark a `.rsym/` directory as Git-ignored and backup-cache-tagged
 /// without overwriting any user-supplied files or touching custom non-`.rsym` paths.
+///
+/// Handles both `<ws>/.rsym/f<F>-s<S>` (writing markers at `<ws>/.rsym/`) and legacy `<ws>/.rsym`.
 pub(crate) fn ensure_rsym_dir_markers(world_dir: &Path) {
-    if world_dir.file_name() != Some(OsStr::new(".rsym")) {
+    let target_dir = if world_dir.file_name() == Some(OsStr::new(".rsym")) {
+        world_dir
+    } else if let Some(name) = world_dir.file_name().and_then(|s| s.to_str())
+        && is_compat_dir_name(name)
+        && let Some(parent) = world_dir.parent()
+        && parent.file_name() == Some(OsStr::new(".rsym"))
+    {
+        parent
+    } else {
         return;
-    }
+    };
+    let _ = fs::create_dir_all(target_dir);
     let write_if_missing = |path: PathBuf, content: &[u8]| {
         use std::io::Write;
         if let Ok(mut f) = fs::OpenOptions::new()
@@ -323,11 +414,11 @@ pub(crate) fn ensure_rsym_dir_markers(world_dir: &Path) {
         }
     };
     write_if_missing(
-        world_dir.join(".gitignore"),
+        target_dir.join(".gitignore"),
         b"# Automatically generated by rsym.\n*\n",
     );
     write_if_missing(
-        world_dir.join("CACHEDIR.TAG"),
+        target_dir.join("CACHEDIR.TAG"),
         b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by rsym.\n# For information about cache directory tags, see:\n#   https://bford.info/cachedir/\n",
     );
 }
@@ -340,7 +431,21 @@ pub fn index_workspace(opts: &IndexOptions) -> io::Result<IndexReport> {
     fs::create_dir_all(&world_dir)?;
     ensure_rsym_dir_markers(&world_dir);
     let _writer_lock = CasFileLock::acquire(&world_dir, "index")?;
-    index_workspace_locked(opts, false)
+    index_workspace_locked(opts, false, None)
+}
+
+/// Same as [`index_workspace`], explicitly recording `config_source` in
+/// `<rsym_root>/config-state.json` (e.g. `ExplicitCli` when flags were passed on the CLI).
+#[cold]
+pub fn index_workspace_with_config_source(
+    opts: &IndexOptions,
+    config_source: ConfigIntentSource,
+) -> io::Result<IndexReport> {
+    let world_dir = world_dir_for(&opts.world_path);
+    fs::create_dir_all(&world_dir)?;
+    ensure_rsym_dir_markers(&world_dir);
+    let _writer_lock = CasFileLock::acquire(&world_dir, "index")?;
+    index_workspace_locked(opts, false, Some(config_source))
 }
 
 /// Attempt ONLY the zero-Cargo, zero-Rayon `.rs`-only incremental refresh (or fast fresh hit),
@@ -396,7 +501,17 @@ pub fn try_refresh_workspace_incremental_fast_only(
 ///    `#[macro_export]`/proc-macro-dylib changes.
 #[cold]
 pub fn refresh_workspace_incremental(opts: &IndexOptions) -> io::Result<IndexReport> {
-    refresh_workspace_incremental_with_mode(opts, false)
+    refresh_workspace_incremental_with_mode(opts, false, None)
+}
+
+/// Same as [`refresh_workspace_incremental`], explicitly recording `config_source` in
+/// `<rsym_root>/config-state.json`.
+#[cold]
+pub fn refresh_workspace_incremental_with_config_source(
+    opts: &IndexOptions,
+    config_source: ConfigIntentSource,
+) -> io::Result<IndexReport> {
+    refresh_workspace_incremental_with_mode(opts, false, Some(config_source))
 }
 
 /// Same as [`refresh_workspace_incremental`], but enforces strict offline-only metadata
@@ -405,7 +520,7 @@ pub fn refresh_workspace_incremental(opts: &IndexOptions) -> io::Result<IndexRep
 pub fn refresh_workspace_incremental_offline(opts: &IndexOptions) -> io::Result<IndexReport> {
     let mut safe_opts = opts.clone();
     safe_opts.allow_proc_macros = false;
-    refresh_workspace_incremental_with_mode(&safe_opts, true)
+    refresh_workspace_incremental_with_mode(&safe_opts, true, None)
 }
 
 /// LSP-oriented incremental refresh with offline `--no-deps` degraded fallback.
@@ -432,12 +547,19 @@ pub fn refresh_workspace_for_lsp_with_reuse(
     degraded_world_path: &Path,
     allow_degraded_reuse: bool,
 ) -> io::Result<IndexReport> {
-    refresh_workspace_incremental_impl(opts, false, Some(degraded_world_path), allow_degraded_reuse)
+    refresh_workspace_incremental_impl(
+        opts,
+        false,
+        Some(degraded_world_path),
+        allow_degraded_reuse,
+        None,
+    )
 }
 
 fn refresh_workspace_incremental_with_mode(
     opts: &IndexOptions,
     offline_only: bool,
+    config_source: Option<ConfigIntentSource>,
 ) -> io::Result<IndexReport> {
-    refresh_workspace_incremental_impl(opts, offline_only, None, false)
+    refresh_workspace_incremental_impl(opts, offline_only, None, false, config_source)
 }

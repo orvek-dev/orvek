@@ -18,7 +18,10 @@ use rsym_store::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::discovery::{CargoConfig, DiscoveredWorkspace};
-use crate::plan::IndexPlan;
+use crate::plan::{IndexPlan, PlanCrateStats};
+
+pub const STAMP_VERSION: u32 = 1;
+pub const STAMP_MAGIC: &str = "RSYM_STAMP_V1";
 
 pub(crate) fn world_stamp_path(world_path: &Path) -> PathBuf {
     let mut os = world_path.as_os_str().to_os_string();
@@ -515,6 +518,7 @@ pub(crate) fn write_world_stamp_with_sigs(
     toolchain_fp: &str,
     extracted_file_sigs: &FxHashMap<PathBuf, (u64, u64, u32)>,
     pre_dir_state: &FxHashMap<PathBuf, ((u64, u32), [u8; 32])>,
+    crate_stats: &[PlanCrateStats],
 ) -> io::Result<()> {
     let Some((wlen, wsec, wnsec)) = world_file_sig(world_path) else {
         return Ok(());
@@ -550,15 +554,68 @@ pub(crate) fn write_world_stamp_with_sigs(
     }
     collect_direct_path_dep_watch_files(discovered, &mut watched_files, &mut watched_dirs);
 
+    let mut gen_files_map: FxHashMap<PathBuf, (u64, u64, u32)> = FxHashMap::default();
+    let mut build_dirs_map: FxHashMap<PathBuf, (u64, u32)> = FxHashMap::default();
+    let mut missing_gen_set: FxHashSet<PathBuf> = FxHashSet::default();
+    for st in crate_stats {
+        for (p, sig) in &st.included_files {
+            if !watched_files.contains(p) {
+                gen_files_map
+                    .entry(p.clone())
+                    .and_modify(|prev| {
+                        if (sig.1, sig.2, sig.0) < (prev.1, prev.2, prev.0) {
+                            *prev = *sig;
+                        }
+                    })
+                    .or_insert(*sig);
+            }
+        }
+        for (d, sig) in &st.out_dir_watch_dirs {
+            if !watched_dirs.contains(d) {
+                build_dirs_map
+                    .entry(d.clone())
+                    .and_modify(|prev| {
+                        if *sig < *prev {
+                            *prev = *sig;
+                        }
+                    })
+                    .or_insert(*sig);
+            }
+        }
+        for p in &st.missing_include_files {
+            if !watched_files.contains(p) && !gen_files_map.contains_key(p) {
+                missing_gen_set.insert(p.clone());
+            }
+        }
+        for d in &st.missing_out_dir_roots {
+            if !watched_dirs.contains(d) && !build_dirs_map.contains_key(d) {
+                missing_gen_set.insert(d.clone());
+            }
+        }
+    }
+
     let mut files_sorted: Vec<PathBuf> = watched_files.into_iter().collect();
     rsym_store::sort_unstable_by_cmp(&mut files_sorted, |a, b| a.cmp(b));
     let mut dirs_sorted: Vec<PathBuf> = watched_dirs.into_iter().collect();
     rsym_store::sort_unstable_by_cmp(&mut dirs_sorted, |a, b| a.cmp(b));
+    let mut gen_sorted: Vec<(PathBuf, (u64, u64, u32))> = gen_files_map.into_iter().collect();
+    rsym_store::sort_unstable_by_cmp(&mut gen_sorted, |a, b| a.0.cmp(&b.0));
+    let mut build_dirs_sorted: Vec<(PathBuf, (u64, u32))> = build_dirs_map.into_iter().collect();
+    rsym_store::sort_unstable_by_cmp(&mut build_dirs_sorted, |a, b| a.0.cmp(&b.0));
+    let mut missing_gen_sorted: Vec<PathBuf> = missing_gen_set.into_iter().collect();
+    rsym_store::sort_unstable_by_cmp(&mut missing_gen_sorted, |a, b| a.cmp(b));
 
     let cfg_fp = cargo_cfg.fingerprint_str();
-    let mut buf = String::with_capacity(files_sorted.len() * 80 + dirs_sorted.len() * 64 + 128);
+    let mut buf = String::with_capacity(
+        files_sorted.len() * 80
+            + dirs_sorted.len() * 64
+            + gen_sorted.len() * 80
+            + build_dirs_sorted.len() * 64
+            + missing_gen_sorted.len() * 64
+            + 128,
+    );
     buf.push_str(&format!(
-        "RSYM_STAMP_V4 {FORMAT_VERSION} {SEMANTIC_VERSION} {} {} {wlen} {wsec} {wnsec} {cfg_fp} {toolchain_fp}\n",
+        "{STAMP_MAGIC} {FORMAT_VERSION} {SEMANTIC_VERSION} {} {} {wlen} {wsec} {wnsec} {cfg_fp} {toolchain_fp}\n",
         u8::from(include_std),
         u8::from(allow_proc_macros),
     ));
@@ -594,6 +651,30 @@ pub(crate) fn write_world_stamp_with_sigs(
             buf.push_str(&format!("D {sec} {nsec} {s}\n"));
             entry_count += 1;
         }
+    }
+    for (g, (len, sec, nsec)) in &gen_sorted {
+        let s = g.to_string_lossy();
+        if s.contains('\n') || s.contains('\r') {
+            return Ok(());
+        }
+        buf.push_str(&format!("G {len} {sec} {nsec} {s}\n"));
+        entry_count += 1;
+    }
+    for (b, (sec, nsec)) in &build_dirs_sorted {
+        let s = b.to_string_lossy();
+        if s.contains('\n') || s.contains('\r') {
+            return Ok(());
+        }
+        buf.push_str(&format!("B {sec} {nsec} {s}\n"));
+        entry_count += 1;
+    }
+    for mg in &missing_gen_sorted {
+        let s = mg.to_string_lossy();
+        if s.contains('\n') || s.contains('\r') {
+            return Ok(());
+        }
+        buf.push_str(&format!("MG {s}\n"));
+        entry_count += 1;
     }
     buf.push_str(&format!("END {entry_count}\n"));
 
@@ -637,6 +718,11 @@ pub(crate) fn write_world_stamp_from_plan(world_path: &Path, plan: &IndexPlan) -
     }
     let mut files_map: rustc_hash::FxHashMap<&Path, Option<(u64, u64, u32)>> =
         rustc_hash::FxHashMap::default();
+    let watched_dirs_set: FxHashSet<&Path> = plan
+        .watched_dir_sigs
+        .iter()
+        .map(|(d, _)| d.as_path())
+        .collect();
     for (p, sig) in &plan.manifest_sigs {
         files_map.insert(p.as_path(), *sig);
     }
@@ -647,17 +733,73 @@ pub(crate) fn write_world_stamp_from_plan(world_path: &Path, plan: &IndexPlan) -
             }
         }
     }
+    let mut gen_files_map: FxHashMap<&Path, (u64, u64, u32)> = FxHashMap::default();
+    let mut build_dirs_map: FxHashMap<&Path, (u64, u32)> = FxHashMap::default();
+    let mut missing_gen_set: FxHashSet<&Path> = FxHashSet::default();
+    for c in &plan.crates {
+        if !c.is_workspace {
+            continue;
+        }
+        for (p, sig) in &c.included_files {
+            if !files_map.contains_key(p.as_path()) {
+                gen_files_map
+                    .entry(p.as_path())
+                    .and_modify(|prev| {
+                        if (sig.1, sig.2, sig.0) < (prev.1, prev.2, prev.0) {
+                            *prev = *sig;
+                        }
+                    })
+                    .or_insert(*sig);
+            }
+        }
+        for (d, sig) in &c.out_dir_watch_dirs {
+            if !watched_dirs_set.contains(d.as_path()) {
+                build_dirs_map
+                    .entry(d.as_path())
+                    .and_modify(|prev| {
+                        if *sig < *prev {
+                            *prev = *sig;
+                        }
+                    })
+                    .or_insert(*sig);
+            }
+        }
+        for p in &c.missing_include_files {
+            if !files_map.contains_key(p.as_path()) && !gen_files_map.contains_key(p.as_path()) {
+                missing_gen_set.insert(p.as_path());
+            }
+        }
+        for d in &c.missing_out_dir_roots {
+            if !watched_dirs_set.contains(d.as_path()) && !build_dirs_map.contains_key(d.as_path())
+            {
+                missing_gen_set.insert(d.as_path());
+            }
+        }
+    }
+
     let mut files_sorted: Vec<(&Path, Option<crate::plan::FileSig>)> =
         files_map.into_iter().collect();
     rsym_store::sort_unstable_by_cmp(&mut files_sorted, |a, b| a.0.cmp(b.0));
+    let mut gen_sorted: Vec<(&Path, crate::plan::FileSig)> = gen_files_map.into_iter().collect();
+    rsym_store::sort_unstable_by_cmp(&mut gen_sorted, |a, b| a.0.cmp(b.0));
+    let mut build_dirs_sorted: Vec<(&Path, (u64, u32))> = build_dirs_map.into_iter().collect();
+    rsym_store::sort_unstable_by_cmp(&mut build_dirs_sorted, |a, b| a.0.cmp(b.0));
+    let mut missing_gen_sorted: Vec<&Path> = missing_gen_set.into_iter().collect();
+    rsym_store::sort_unstable_by_cmp(&mut missing_gen_sorted, |a, b| a.cmp(b));
 
     use std::fmt::Write as _;
     let cfg_fp = plan.cargo_cfg.fingerprint_str();
-    let mut buf =
-        String::with_capacity(files_sorted.len() * 80 + plan.watched_dir_sigs.len() * 64 + 128);
+    let mut buf = String::with_capacity(
+        files_sorted.len() * 80
+            + plan.watched_dir_sigs.len() * 64
+            + gen_sorted.len() * 80
+            + build_dirs_sorted.len() * 64
+            + missing_gen_sorted.len() * 64
+            + 128,
+    );
     let _ = writeln!(
         buf,
-        "RSYM_STAMP_V4 {FORMAT_VERSION} {SEMANTIC_VERSION} {} {} {wlen} {wsec} {wnsec} {cfg_fp} {}",
+        "{STAMP_MAGIC} {FORMAT_VERSION} {SEMANTIC_VERSION} {} {} {wlen} {wsec} {wnsec} {cfg_fp} {}",
         u8::from(plan.include_std),
         u8::from(plan.allow_proc_macros),
         plan.toolchain_fp,
@@ -681,6 +823,30 @@ pub(crate) fn write_world_stamp_from_plan(world_path: &Path, plan: &IndexPlan) -
             return Ok(());
         }
         let _ = writeln!(buf, "D {sec} {nsec} {s}");
+        entry_count += 1;
+    }
+    for (g, (len, sec, nsec)) in &gen_sorted {
+        let s = g.to_string_lossy();
+        if s.contains('\n') || s.contains('\r') {
+            return Ok(());
+        }
+        let _ = writeln!(buf, "G {len} {sec} {nsec} {s}");
+        entry_count += 1;
+    }
+    for (b, (sec, nsec)) in &build_dirs_sorted {
+        let s = b.to_string_lossy();
+        if s.contains('\n') || s.contains('\r') {
+            return Ok(());
+        }
+        let _ = writeln!(buf, "B {sec} {nsec} {s}");
+        entry_count += 1;
+    }
+    for mg in &missing_gen_sorted {
+        let s = mg.to_string_lossy();
+        if s.contains('\n') || s.contains('\r') {
+            return Ok(());
+        }
+        let _ = writeln!(buf, "MG {s}");
         entry_count += 1;
     }
     let _ = writeln!(buf, "END {entry_count}");
@@ -874,8 +1040,8 @@ pub fn is_world_fresh_for_config(
     .is_fresh
 }
 
-/// Parsed 10-field `RSYM_STAMP_V4` header line.
-pub(crate) struct StampV4Header<'a> {
+/// Parsed 10-field `RSYM_STAMP_V1` header line.
+pub(crate) struct StampHeader<'a> {
     pub ver: &'a str,
     pub sem: &'a str,
     pub std_flag: &'a str,
@@ -887,11 +1053,25 @@ pub(crate) struct StampV4Header<'a> {
     pub toolchain_fp: &'a str,
 }
 
-impl StampV4Header<'_> {
-    pub(crate) fn parse(hdr: &str) -> Option<StampV4Header<'_>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StampHeaderParseError {
+    VersionMismatch(String),
+    Malformed,
+}
+
+impl StampHeader<'_> {
+    pub(crate) fn parse_with_error(hdr: &str) -> Result<StampHeader<'_>, StampHeaderParseError> {
         let mut parts = hdr.split_whitespace();
+        let Some(magic) = parts.next() else {
+            return Err(StampHeaderParseError::Malformed);
+        };
+        if magic != STAMP_MAGIC {
+            if magic.starts_with("RSYM_STAMP_") {
+                return Err(StampHeaderParseError::VersionMismatch(magic.to_owned()));
+            }
+            return Err(StampHeaderParseError::Malformed);
+        }
         let (
-            Some("RSYM_STAMP_V4"),
             Some(ver),
             Some(sem),
             Some(std_flag),
@@ -913,12 +1093,14 @@ impl StampV4Header<'_> {
             parts.next(),
             parts.next(),
             parts.next(),
-            parts.next(),
         )
         else {
-            return None;
+            return Err(StampHeaderParseError::Malformed);
         };
-        Some(StampV4Header {
+        if !matches!(std_flag, "0" | "1") || !matches!(pm_s, "0" | "1") {
+            return Err(StampHeaderParseError::Malformed);
+        }
+        Ok(StampHeader {
             ver,
             sem,
             std_flag,
@@ -929,6 +1111,15 @@ impl StampV4Header<'_> {
             cfg_fp,
             toolchain_fp,
         })
+    }
+
+    pub(crate) fn parse(hdr: &str) -> Option<StampHeader<'_>> {
+        Self::parse_with_error(hdr).ok()
+    }
+
+    #[inline]
+    pub(crate) fn include_std(&self) -> bool {
+        self.std_flag != "0"
     }
 
     pub(crate) fn matches_world_sig(&self, sig: (u64, u64, u32)) -> bool {
@@ -970,7 +1161,7 @@ fn audit_world_stamp_inner(
         return audit;
     };
     let mut lines = text.lines();
-    let Some(hdr) = lines.next().and_then(StampV4Header::parse) else {
+    let Some(hdr) = lines.next().and_then(StampHeader::parse) else {
         return audit;
     };
     let expected_fp = cargo_cfg.fingerprint_str();
@@ -980,11 +1171,22 @@ fn audit_world_stamp_inner(
         return audit;
     }
 
-    // Also confirm requested manifest still exists before probing toolchain fingerprint.
+    // Confirm requested manifest still exists and matches the indexed workspace root + semantic version.
     let manifest = resolve_manifest_file(manifest_path);
     if !manifest.is_file() {
         return audit;
     }
+    let Ok(world) = MmapWorld::open(world_path) else {
+        return audit;
+    };
+    if world.semantic_version() != SEMANTIC_VERSION {
+        return audit;
+    }
+    if crate::compat::workspace_root_matches(&world, &manifest, None).is_err() {
+        return audit;
+    }
+    drop(world);
+
     if hdr.toolchain_fp != current_toolchain_fingerprint(&manifest) {
         return audit;
     }
@@ -998,6 +1200,35 @@ fn audit_world_stamp_inner(
             return WorldStampAudit::default();
         }
         if let Some(rest) = line.strip_prefix("F ") {
+            let mut parts = rest.splitn(4, ' ');
+            let (Some(len_s), Some(sec_s), Some(nsec_s), Some(path_s)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return WorldStampAudit::default();
+            };
+            let (Ok(len), Ok(sec), Ok(nsec)) = (
+                len_s.parse::<u64>(),
+                sec_s.parse::<u64>(),
+                nsec_s.parse::<u32>(),
+            ) else {
+                return WorldStampAudit::default();
+            };
+            let path = Path::new(path_s);
+            if !stop_on_mismatch {
+                audit
+                    .recorded_file_sigs
+                    .insert(path.to_path_buf(), (len, sec, nsec));
+            }
+            if stat_file_sig(path) != Some((len, sec, nsec)) {
+                all_match = false;
+                if stop_on_mismatch {
+                    return WorldStampAudit::default();
+                }
+                audit.changed_files.push(path.to_path_buf());
+            }
+            entry_count += 1;
+            saw_file_or_missing = true;
+        } else if let Some(rest) = line.strip_prefix("G ") {
             let mut parts = rest.splitn(4, ' ');
             let (Some(len_s), Some(sec_s), Some(nsec_s), Some(path_s)) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
@@ -1043,6 +1274,34 @@ fn audit_world_stamp_inner(
                 }
             }
             entry_count += 1;
+        } else if let Some(rest) = line.strip_prefix("B ") {
+            let mut parts = rest.splitn(3, ' ');
+            let (Some(sec_s), Some(nsec_s), Some(path_s)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return WorldStampAudit::default();
+            };
+            let (Ok(sec), Ok(nsec)) = (sec_s.parse::<u64>(), nsec_s.parse::<u32>()) else {
+                return WorldStampAudit::default();
+            };
+            if stat_dir_sig(Path::new(path_s)) != Some((sec, nsec)) {
+                all_match = false;
+                if stop_on_mismatch {
+                    return WorldStampAudit::default();
+                }
+            }
+            entry_count += 1;
+        } else if let Some(path_s) = line.strip_prefix("MG ") {
+            let path = Path::new(path_s);
+            if path.exists() {
+                all_match = false;
+                if stop_on_mismatch {
+                    return WorldStampAudit::default();
+                }
+                audit.changed_files.push(path.to_path_buf());
+            }
+            entry_count += 1;
+            saw_file_or_missing = true;
         } else if let Some(path_s) = line.strip_prefix("M ") {
             let path = Path::new(path_s);
             if path.exists() {

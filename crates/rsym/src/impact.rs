@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::agent::{
     AgentCtx, TargetSpec, confidence_label, def_full_path, enforce_max_bytes, insert_req_id,
-    make_handle, rel_path, target_ref_json,
+    make_handle, merge_incomplete, rel_path, target_ref_json,
 };
 
 /// Upper bound on BFS traversal depth so cycles / deep hubs stay bounded.
@@ -539,7 +539,8 @@ pub fn build_impact_agent_json(ctx: &AgentCtx<'_>, report: &ImpactReport) -> Str
 
     let target_val = target_ref_json(&report.target, ctx.snap, ctx.ws_root);
     let conf_str = confidence_label(report.confidence);
-    let incomplete_val = json!(report.incomplete);
+    let merged_incomplete = merge_incomplete(&report.incomplete, ctx.extra_incomplete);
+    let incomplete_val = json!(merged_incomplete);
 
     let build = |d: &[Value],
                  tr: &[Value],
@@ -548,7 +549,7 @@ pub fn build_impact_agent_json(ctx: &AgentCtx<'_>, report: &ImpactReport) -> Str
                  ts: &[Value],
                  trunc: bool|
      -> Value {
-        let is_complete = !trunc && report.incomplete.is_empty();
+        let is_complete = !trunc && merged_incomplete.is_empty();
         let mut m = Map::new();
         m.insert("v".to_owned(), json!(1));
         insert_req_id(&mut m, &ctx.req_id);
@@ -853,6 +854,7 @@ mod tests {
             max_bytes,
             stats: None,
             req_id: None,
+            extra_incomplete: &[],
         }
     }
 

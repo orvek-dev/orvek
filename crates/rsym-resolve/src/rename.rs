@@ -125,6 +125,8 @@ fn blake3_hash_bytes(bytes: &[u8]) -> [u8; 32] {
     tail.buf
 }
 
+const STAMP_MAGIC: &str = "RSYM_STAMP_V1";
+
 fn load_matching_stamp_sigs(
     world_path: &Path,
     expected_world_sig: (u64, u64, u32),
@@ -136,7 +138,7 @@ fn load_matching_stamp_sigs(
     let hdr = lines.next()?;
     let mut parts = hdr.split_whitespace();
     let (
-        Some("RSYM_STAMP_V4"),
+        Some(STAMP_MAGIC),
         Some(_ver),
         Some(_sem),
         Some(_std_flag),
@@ -173,7 +175,7 @@ fn load_matching_stamp_sigs(
     }
     let mut sigs: FxHashMap<String, (u64, u64, u32)> = FxHashMap::default();
     for line in lines {
-        if let Some(rest) = line.strip_prefix("F ") {
+        if let Some(rest) = line.strip_prefix("F ").or_else(|| line.strip_prefix("G ")) {
             let mut fp = rest.splitn(4, ' ');
             let (Some(len_s), Some(sec_s), Some(nsec_s), Some(path_s)) =
                 (fp.next(), fp.next(), fp.next(), fp.next())

@@ -1,6 +1,6 @@
 //! `rsym batch` — stdin JSONL / CLI-line multi-query runner.
 //!
-//! Opens `.rsym/world.ridx` ONCE, reads one request per non-empty line from stdin
+//! Opens `.rsym/f1-s1/world.ridx` ONCE, reads one request per non-empty line from stdin
 //! (JSON object, JSON string array, or CLI-style command line), and writes exactly one
 //! valid single-line compact agent JSON response per line to stdout, strictly honoring
 //! `--max-bytes` per line.
@@ -16,14 +16,15 @@ use rsym_resolve::{
 use rsym_store::mem;
 use serde_json::{Value, json};
 
+use crate::OpenedWorld;
 use crate::agent::{
-    AgentCtx, EXIT_IO_ERROR, EXIT_USAGE, MIN_AGENT_MAX_BYTES, OutputFormat, ResolvedTarget,
-    TargetSpec, attach_req_id, build_ambiguous_json, build_calls_in_agent_json,
+    AgentCtx, EXIT_IO_ERROR, EXIT_USAGE, FreshMode, MIN_AGENT_MAX_BYTES, OutputFormat,
+    ResolvedTarget, TargetSpec, attach_req_id, build_ambiguous_json, build_calls_in_agent_json,
     build_calls_out_agent_json, build_def_agent_json, build_error_agent_json,
     build_impls_agent_json, build_outline_agent_json, build_refs_agent_json, build_stale_json,
-    build_symbols_agent_json, build_unresolved_detail_json, build_unresolved_json,
-    filter_and_sort_impls, filter_refs_report_in_place, parse_target_spec, rel_path,
-    resolve_target,
+    build_stale_json_with_reason, build_symbols_agent_json, build_unresolved_detail_json,
+    build_unresolved_json, filter_and_sort_impls, filter_refs_report_in_place,
+    mark_agent_json_missing_shard, merge_incomplete, parse_target_spec, rel_path, resolve_target,
 };
 use crate::impact::{build_impact_agent_json, compute_impact};
 
@@ -78,14 +79,14 @@ struct BatchReq {
     op: BatchOp,
 }
 
-pub fn run_batch(
-    engine: &NavEngine,
-    is_fresh: bool,
+pub(crate) fn run_batch(
+    opened: &mut OpenedWorld,
+    fresh_mode: FreshMode,
     default_max_bytes: usize,
     show_stats: bool,
 ) -> io::Result<()> {
-    let snap = engine.snapshot_id();
-    let ws_root = engine.workspace_root().to_owned();
+    let mut snap = opened.engine.snapshot_id();
+    let mut ws_root = opened.engine.workspace_root().to_owned();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -98,9 +99,15 @@ pub fn run_batch(
         }
         let line_t0 = Instant::now();
         let response = match parse_batch_line(trimmed, default_max_bytes) {
-            Ok(req) => {
-                execute_batch_req(engine, &snap, &ws_root, is_fresh, &req, show_stats, line_t0)
-            }
+            Ok(req) => execute_batch_req(
+                opened,
+                &mut snap,
+                &mut ws_root,
+                fresh_mode,
+                &req,
+                show_stats,
+                line_t0,
+            ),
             Err((msg, req_id, budget)) => {
                 let err_budget = if budget > 0 && budget < MIN_AGENT_MAX_BYTES {
                     0
@@ -134,11 +141,12 @@ fn batch_stats(t0: Instant, include: bool, engine: &NavEngine) -> Option<Value> 
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_batch_req(
-    engine: &NavEngine,
-    snap: &str,
-    ws_root: &str,
-    is_fresh: bool,
+    opened: &mut OpenedWorld,
+    snap: &mut String,
+    ws_root: &mut String,
+    fresh_mode: FreshMode,
     req: &BatchReq,
     show_stats: bool,
     t0: Instant,
@@ -155,8 +163,55 @@ fn execute_batch_req(
         );
     }
 
-    let res = execute_batch_op(engine, snap, ws_root, is_fresh, req, show_stats, t0);
+    opened.engine.reset_missing_shard_count();
+    let mut res = execute_batch_op(
+        &opened.engine,
+        snap,
+        ws_root,
+        opened.is_fresh,
+        &opened.compat_incomplete,
+        req,
+        show_stats,
+        t0,
+    );
+    let mut saw_missing_shard = opened.engine.missing_shard_count() > 0;
+    if saw_missing_shard {
+        if fresh_mode == FreshMode::Check {
+            opened.mark_missing_shard();
+            let detail = match opened.engine.last_missing_shard() {
+                Some((_, path)) => format!("missing shard at {}", path.display()),
+                None => "one or more required crate shards could not be mapped".to_owned(),
+            };
+            return attach_req_id(
+                build_stale_json_with_reason(snap, snap, &detail, "missing_shard", req.max_bytes),
+                req.id.as_ref(),
+                req.max_bytes,
+            );
+        }
+        if fresh_mode == FreshMode::Auto && opened.try_repair_once() {
+            *snap = opened.engine.snapshot_id();
+            *ws_root = opened.engine.workspace_root().to_owned();
+            opened.engine.reset_missing_shard_count();
+            res = execute_batch_op(
+                &opened.engine,
+                snap,
+                ws_root,
+                opened.is_fresh,
+                &opened.compat_incomplete,
+                req,
+                show_stats,
+                t0,
+            );
+            saw_missing_shard = opened.engine.missing_shard_count() > 0;
+            if saw_missing_shard {
+                opened.mark_missing_shard();
+            }
+        } else {
+            opened.mark_missing_shard();
+        }
+    }
     match res {
+        Ok(s) if saw_missing_shard => mark_agent_json_missing_shard(s, req.max_bytes),
         Ok(s) => s,
         Err((code, msg)) => attach_req_id(
             build_error_agent_json(&msg, code, req.max_bytes),
@@ -187,11 +242,13 @@ fn normalize_spec_path(spec: TargetSpec, ws_root: &str) -> TargetSpec {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_batch_op(
     engine: &NavEngine,
     snap: &str,
     ws_root: &str,
     is_fresh: bool,
+    base_incomplete: &[String],
     req: &BatchReq,
     show_stats: bool,
     t0: Instant,
@@ -205,6 +262,7 @@ fn execute_batch_op(
         max_bytes: mb,
         stats: batch_stats(t0, show_stats, engine),
         req_id: req.id.clone(),
+        extra_incomplete: base_incomplete,
     };
 
     match &req.op {
@@ -248,7 +306,7 @@ fn execute_batch_op(
                 let Some(info) = info_opt else {
                     let msg = format!("no definition found at {}:{}:{}", file.display(), line, col);
                     return Ok(attach_req_id(
-                        build_unresolved_json(snap, is_fresh, &msg, mb),
+                        build_unresolved_json(snap, is_fresh, &msg, base_incomplete, mb),
                         id,
                         mb,
                     ));
@@ -278,7 +336,13 @@ fn execute_batch_op(
                     Ok(build_def_agent_json(&ctx, resolution, &info, *docs))
                 }
                 other => Ok(batch_non_unique_target_json(
-                    other, snap, is_fresh, ws_root, id, mb,
+                    other,
+                    snap,
+                    is_fresh,
+                    ws_root,
+                    base_incomplete,
+                    id,
+                    mb,
                 )),
             }
         }
@@ -322,7 +386,13 @@ fn execute_batch_op(
                     }
                     other => {
                         return Ok(batch_non_unique_target_json(
-                            other, snap, is_fresh, ws_root, id, mb,
+                            other,
+                            snap,
+                            is_fresh,
+                            ws_root,
+                            base_incomplete,
+                            id,
+                            mb,
                         ));
                     }
                 },
@@ -391,7 +461,13 @@ fn execute_batch_op(
                     ))
                 }
                 other => Ok(batch_non_unique_target_json(
-                    other, snap, is_fresh, ws_root, id, mb,
+                    other,
+                    snap,
+                    is_fresh,
+                    ws_root,
+                    base_incomplete,
+                    id,
+                    mb,
                 )),
             }
         }
@@ -414,7 +490,13 @@ fn execute_batch_op(
                     } => (def, confidence),
                     other => {
                         return Ok(batch_non_unique_target_json(
-                            other, snap, is_fresh, ws_root, id, mb,
+                            other,
+                            snap,
+                            is_fresh,
+                            ws_root,
+                            base_incomplete,
+                            id,
+                            mb,
                         ));
                     }
                 };
@@ -521,7 +603,13 @@ fn execute_batch_op(
                     } => (def, confidence),
                     other => {
                         return Ok(batch_non_unique_target_json(
-                            other, snap, is_fresh, ws_root, id, mb,
+                            other,
+                            snap,
+                            is_fresh,
+                            ws_root,
+                            base_incomplete,
+                            id,
+                            mb,
                         ));
                     }
                 };
@@ -539,6 +627,7 @@ fn batch_non_unique_target_json(
     snap: &str,
     is_fresh: bool,
     ws_root: &str,
+    base_incomplete: &[String],
     id: Option<&Value>,
     mb: usize,
 ) -> String {
@@ -549,7 +638,7 @@ fn batch_non_unique_target_json(
             mb,
         ),
         ResolvedTarget::Ambiguous { candidates, .. } => attach_req_id(
-            build_ambiguous_json(snap, is_fresh, ws_root, &candidates, mb),
+            build_ambiguous_json(snap, is_fresh, ws_root, &candidates, base_incomplete, mb),
             id,
             mb,
         ),
@@ -558,20 +647,23 @@ fn batch_non_unique_target_json(
             confidence,
             candidates,
             incomplete,
-        } => attach_req_id(
-            build_unresolved_detail_json(
-                snap,
-                is_fresh,
-                ws_root,
-                &reason,
-                confidence,
-                &candidates,
-                &incomplete,
+        } => {
+            let merged = merge_incomplete(&incomplete, base_incomplete);
+            attach_req_id(
+                build_unresolved_detail_json(
+                    snap,
+                    is_fresh,
+                    ws_root,
+                    &reason,
+                    confidence,
+                    &candidates,
+                    &merged,
+                    mb,
+                ),
+                id,
                 mb,
-            ),
-            id,
-            mb,
-        ),
+            )
+        }
         ResolvedTarget::Unique { .. } => unreachable!(),
     }
 }

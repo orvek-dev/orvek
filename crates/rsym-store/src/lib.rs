@@ -17,7 +17,7 @@ pub use mem::{
     MemSnapshot, configure_low_memory_allocator, disable_linux_thp, mimalloc_collect, snapshot,
 };
 pub use shard::{MmapShard, ShardSliceView, SiblingModRebinds};
-pub use world::{MmapWorld, ShardCache};
+pub use world::{MmapWorld, ShardCache, WorldHeaderInfo, inspect_world_header};
 
 /// Compact, zero-allocation, worst-case `O(N log N)` unstable sort (iterative heapsort) via a
 /// type-erased comparator reference. Avoids Rust stdlib's ~6 KiB per-type `ipnsort`

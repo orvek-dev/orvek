@@ -1,7 +1,7 @@
 //! `rsym` — ultra-low-memory, instant-cold-start Rust semantic navigation CLI (humans & AI agents).
 //!
 //! Powered by zero-copy `mmap` CAS shards (`~/.cache/rsym/shards/*.ridx`) and
-//! merged routing super-index (`.rsym/world.ridx`), configured with `mimalloc v2`
+//! merged routing super-index (`.rsym/f1-s1/world.ridx`), configured with `mimalloc v2`
 //! aggressive OS page purging.
 
 #[global_allocator]
@@ -16,14 +16,19 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
+use clap::CommandFactory;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rsym_index::{
-    CargoConfig, IndexOptions, IndexReport, current_toolchain_fingerprint, index_workspace,
-    is_world_fresh_for_config, read_plan_cargo_config, read_verified_world_plan_for_sig,
-    refresh_workspace_incremental, refresh_workspace_incremental_offline,
-    resolve_cargo_config_with_file,
+    CacheInfo, CargoConfig, ConfigIntentSource, DEFAULT_GC_MIN_AGE_SECS, EffectiveIndexConfig,
+    GcOptions, GcReport, IncompatibleReason, IndexCompatibility, IndexCompatibilityReport,
+    IndexOptions, IndexReport, IndexStatusInfo, PLAN_BIN_VERSION, PLAN_VERSION, PM_CACHE_VERSION,
+    STAMP_VERSION, StaleReason, UnverifiableReason, check_index_compatibility, compat_dir_name,
+    default_world_path, index_workspace_with_config_source, inspect_cache_info,
+    inspect_index_status, read_verified_world_plan_for_sig, refresh_workspace_incremental_offline,
+    refresh_workspace_incremental_with_config_source, resolve_effective_index_config,
+    rsym_root_dir_for, run_cache_gc,
 };
 use rsym_lsp::LspConfig;
 use rsym_resolve::{
@@ -31,7 +36,8 @@ use rsym_resolve::{
     NESTED_FN_LOCAL_DEF, NavEngine, OutlineNode, ResolutionConfidence, is_synthetic_local_def,
 };
 use rsym_store::{
-    FORMAT_VERSION, SEMANTIC_VERSION, default_global_shards_dir, mem, stat_file_sig, world_file_sig,
+    FORMAT_VERSION, SEMANTIC_VERSION, default_global_shards_dir, mem, resolve_world_data_path,
+    world_file_sig,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -41,10 +47,11 @@ use crate::agent::{
     EXIT_STALE_SNAPSHOT, EXIT_USAGE, FreshMode, MIN_AGENT_MAX_BYTES, OutputFormat, ResolvedTarget,
     TargetSpec, build_ambiguous_json, build_calls_in_agent_json, build_calls_out_agent_json,
     build_def_agent_json, build_error_agent_json, build_impls_agent_json, build_outline_agent_json,
-    build_refs_agent_json, build_stale_json, build_symbols_agent_json,
-    build_unresolved_detail_json, build_unresolved_json, confidence_label, def_full_path,
-    enforce_max_bytes, filter_and_sort_impls, filter_refs_report_in_place, make_handle,
-    parse_target_spec, rel_path, resolve_target,
+    build_refs_agent_json, build_stale_json, build_stale_json_with_reason,
+    build_symbols_agent_json, build_unresolved_detail_json, build_unresolved_json,
+    confidence_label, def_full_path, enforce_max_bytes, filter_and_sort_impls,
+    filter_refs_report_in_place, make_handle, merge_incomplete, parse_target_spec, rel_path,
+    resolve_target,
 };
 use crate::batch::run_batch;
 use crate::impact::{build_impact_agent_json, compute_impact, print_impact_text};
@@ -72,10 +79,18 @@ enum CallDirection {
 #[derive(Parser, Debug)]
 #[command(
     name = "rsym",
-    version,
+    disable_version_flag = true,
     about = "Ultra-low-memory, instant-cold-start Rust semantic navigation engine (humans & AI agents)"
 )]
 struct Cli {
+    /// Print version information (combine with `--verbose` / `-v` for build & index format metadata).
+    #[arg(short = 'V', long = "version", global = true)]
+    version: bool,
+
+    /// Verbose output (with `--version`, prints build target, git commit, and format versions).
+    #[arg(short = 'v', long = "verbose", global = true)]
+    verbose: bool,
+
     /// Emit structured JSON output (alias for `--format json`).
     #[arg(long, global = true)]
     json: bool,
@@ -85,7 +100,7 @@ struct Cli {
     format: Option<CliFormat>,
 
     /// Freshness policy for read queries: `auto` (offline incremental refresh if stale),
-    /// `check` (fail exit 4 if stale/missing), or `allow` (read existing snapshot without refresh).
+    /// `check` (fail exit 4 if stale/missing/incompatible), or `allow` (read existing snapshot without refresh).
     #[arg(long, value_enum, global = true, default_value = "auto")]
     fresh: CliFresh,
 
@@ -97,12 +112,12 @@ struct Cli {
     #[arg(long, global = true)]
     stats: bool,
 
-    /// Explicit path to `.rsym/world.ridx` (auto-discovered upward from target/CWD if omitted).
+    /// Explicit path to `world.ridx` (auto-discovered upward in `.rsym/f<F>-s<S>/world.ridx` if omitted).
     #[arg(long, global = true)]
     world: Option<PathBuf>,
 
-    /// Explicit path to workspace `Cargo.toml` or workspace root directory.
-    #[arg(long, global = true)]
+    /// Explicit path to workspace `Cargo.toml`, `rust-project.json`, or workspace root directory.
+    #[arg(long, alias = "manifest", global = true)]
     manifest_path: Option<PathBuf>,
 
     /// Global CAS shards cache directory (defaults to `$RSYM_CACHE_DIR` or `~/.cache/rsym/shards`).
@@ -110,14 +125,53 @@ struct Cli {
     cache_dir: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum IndexSubcommand {
+    /// Inspect index version, compatibility status, build timestamp, and cache sizes.
+    Status,
+}
+
+#[derive(Subcommand, Debug)]
+enum CacheSubcommand {
+    /// Inspect workspace-local, version-isolated, global CAS, and proc-macro disk caches.
+    Info,
+
+    /// Safely garbage-collect unreferenced workspace shards, stale locks, inactive version dirs,
+    /// and optionally global CAS / proc-macro caches.
+    Gc {
+        /// Preview reclaimable artifacts without deleting any files.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Also prune unreferenced global CAS shards and proc-macro cache entries.
+        #[arg(long)]
+        global: bool,
+
+        /// Evict oldest unprotected global cache entries until total size is <= MB MiB.
+        #[arg(long, value_name = "MB")]
+        max_mb: Option<u64>,
+
+        /// Evict unprotected global cache entries older than DAYS days.
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+
+        /// Minimum file/directory age in seconds before GC eligibility (default: 600s).
+        #[arg(long, value_name = "SECS", default_value_t = DEFAULT_GC_MIN_AGE_SECS)]
+        min_age_secs: u64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Index a Cargo workspace (+ optional sysroot std) into CAS shards and `.rsym/world.ridx`
-    /// (uses fast incremental refresh by default; pass `--force` for a full rebuild).
+    /// Index a Cargo workspace (+ optional sysroot std) into CAS shards and `.rsym/f1-s1/world.ridx`
+    /// (uses fast incremental refresh by default; pass `--force` for a full rebuild, or `status` to inspect).
     Index {
+        #[command(subcommand)]
+        subcommand: Option<IndexSubcommand>,
+
         /// Force a full rebuild from scratch instead of incremental refresh.
         #[arg(long)]
         force: bool,
@@ -264,7 +318,7 @@ enum Commands {
     },
 
     /// Run multiple semantic queries from stdin (one JSON object or CLI-style line per query),
-    /// opening `.rsym/world.ridx` once and emitting one valid single-line JSON response per line.
+    /// opening `.rsym/f1-s1/world.ridx` once and emitting one valid single-line JSON response per line.
     Batch,
 
     /// Print zero-body semantic skeleton outline of a `.rs` file or crate name.
@@ -297,8 +351,13 @@ enum Commands {
         samples: usize,
     },
 
+    /// Inspect or garbage-collect workspace and global `rsym` caches (`info`, `gc`).
+    Cache {
+        #[command(subcommand)]
+        subcommand: CacheSubcommand,
+    },
+
     /// Run standard LSP 3.17 server over stdio (for Zed, Neovim, VS Code, Helix, Claude Code, OpenCode).
-    #[command(version)]
     Lsp(LspOptions),
 }
 
@@ -371,15 +430,23 @@ struct LspOptions {
 #[derive(Parser, Debug)]
 #[command(
     name = "rsym-lsp",
-    version,
+    disable_version_flag = true,
     about = "rsym Rust Navigation LSP server (stdio) — diagnostics and proc-macros are opt-in for trusted workspaces"
 )]
 struct RsymLspCli {
+    /// Print version information (combine with `--verbose` / `-v` for build & index format metadata).
+    #[arg(short = 'V', long = "version")]
+    version: bool,
+
+    /// Verbose output (with `--version`, prints build target, git commit, and format versions).
+    #[arg(short = 'v', long = "verbose")]
+    verbose: bool,
+
     /// Explicit path to workspace `Cargo.toml` or workspace root directory (auto-detected from LSP `rootUri` if omitted).
-    #[arg(long)]
+    #[arg(long, alias = "manifest")]
     manifest_path: Option<PathBuf>,
 
-    /// Explicit path to `.rsym/world.ridx` (defaults to `<ws_root>/.rsym/world.ridx`).
+    /// Explicit path to `world.ridx` (defaults to `<ws_root>/.rsym/f1-s1/world.ridx`).
     #[arg(long)]
     world: Option<PathBuf>,
 
@@ -551,8 +618,7 @@ fn run_lsp_entrypoint(
             resolve_workspace_manifest(manifest_path)?
         };
         let ws_hint = manifest.parent().unwrap_or_else(|| Path::new("."));
-        let cargo_cfg = resolve_cargo_config_with_file(ws_hint, &explicit_cargo_cfg);
-        let world_path = world.unwrap_or_else(|| ws_hint.join(".rsym").join("world.ridx"));
+        let world_path = world.unwrap_or_else(|| default_world_path(ws_hint));
         let shards_dir = cache_dir.unwrap_or_else(default_global_shards_dir);
         rsym_lsp::run_internal_index_for_lsp(
             &IndexOptions {
@@ -563,7 +629,7 @@ fn run_lsp_entrypoint(
                 threads: opts.threads,
                 allow_proc_macros: (opts.trust_workspace || opts.proc_macros)
                     && !opts.no_proc_macros,
-                cargo_cfg,
+                cargo_cfg: explicit_cargo_cfg,
             },
             opts.degraded_world.as_deref(),
         )?;
@@ -608,10 +674,31 @@ fn run_lsp_entrypoint(
     Ok(EXIT_OK)
 }
 
+fn print_verbose_version() {
+    println!("rsym version: {}", env!("CARGO_PKG_VERSION"));
+    println!("git commit: {}", env!("RSYM_GIT_COMMIT"));
+    println!("build target: {}", env!("RSYM_BUILD_TARGET"));
+    println!("FORMAT_VERSION: {FORMAT_VERSION}");
+    println!("SEMANTIC_VERSION: {SEMANTIC_VERSION}");
+    println!("PLAN_VERSION: {PLAN_VERSION}");
+    println!("PLAN_BIN_VERSION: {PLAN_BIN_VERSION}");
+    println!("STAMP_VERSION: {STAMP_VERSION}");
+    println!("PM_CACHE_VERSION: {PM_CACHE_VERSION}");
+    println!("compat dir: {}", compat_dir_name());
+}
+
 fn main() -> ExitCode {
     if invoked_as_rsym_lsp() {
         rsym_store::disable_linux_thp();
         let args = RsymLspCli::parse();
+        if args.version {
+            if args.verbose {
+                print_verbose_version();
+            } else {
+                println!("rsym-lsp {}", env!("CARGO_PKG_VERSION"));
+            }
+            return ExitCode::SUCCESS;
+        }
         let cache_dir = resolve_cache_dir_opt(args.cache_dir);
         return match run_lsp_entrypoint(args.lsp, args.manifest_path, args.world, cache_dir, true) {
             Ok(code) => ExitCode::from(code),
@@ -650,6 +737,16 @@ fn main() -> ExitCode {
             err.exit();
         }
     };
+    if cli.version {
+        if cli.verbose {
+            print_verbose_version();
+        } else if matches!(cli.command, Some(Commands::Lsp(_))) {
+            println!("rsym-lsp {}", env!("CARGO_PKG_VERSION"));
+        } else {
+            println!("rsym {}", env!("CARGO_PKG_VERSION"));
+        }
+        return ExitCode::SUCCESS;
+    }
     let format = resolve_output_format(&cli);
     let max_bytes = cli.max_bytes;
     let err_budget = if max_bytes > 0 && max_bytes < MIN_AGENT_MAX_BYTES {
@@ -657,6 +754,19 @@ fn main() -> ExitCode {
     } else {
         max_bytes
     };
+    if cli.command.is_none() {
+        if format == OutputFormat::Agent {
+            println!(
+                "{}",
+                build_error_agent_json("a subcommand is required", EXIT_USAGE, err_budget)
+            );
+        } else {
+            let mut cmd = Cli::command();
+            let _ = cmd.print_help();
+            eprintln!();
+        }
+        return ExitCode::from(EXIT_USAGE);
+    }
     match run(cli, format) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
@@ -747,296 +857,331 @@ fn open_nav_engine(world_path: &Path) -> io::Result<NavEngine> {
     })
 }
 
-struct ParsedStamp {
-    raw_text: String,
-    include_std: bool,
-    proc_macros: Option<bool>,
-}
-
-fn parse_stamp_header_flags(text: &str) -> Option<(bool, Option<bool>)> {
-    let hdr = text.lines().next()?;
-    let mut parts = hdr.split_whitespace();
-    let magic = parts.next()?;
-    let _ver = parts.next()?;
-    if magic == "RSYM_STAMP_V4" {
-        let _sem_ver = parts.next()?;
-        let std_flag = parts.next()?;
-        let pm_flag = parts.next();
-        Some((std_flag != "0", pm_flag.map(|p| p != "0")))
-    } else {
-        let std_flag = parts.next()?;
-        Some((std_flag != "0", None))
-    }
-}
-
-fn stat_dir_sig_local(path: &Path) -> Option<(u64, u32)> {
-    let md = fs::metadata(path).ok()?;
-    if !md.is_dir() {
-        return None;
-    }
-    let dur = md
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    Some((dur.as_secs(), dur.subsec_nanos()))
-}
-
-fn resolve_manifest_file_local(manifest_path: &Path) -> PathBuf {
-    if manifest_path.is_dir() {
-        let cargo_toml = manifest_path.join("Cargo.toml");
-        if cargo_toml.is_file() {
-            cargo_toml
-        } else {
-            let rp = manifest_path.join("rust-project.json");
-            if rp.is_file() { rp } else { cargo_toml }
-        }
-    } else {
-        manifest_path.to_path_buf()
-    }
-}
-
-impl ParsedStamp {
-    fn read(world_path: &Path) -> Option<Self> {
-        let mut os = world_path.as_os_str().to_os_string();
-        os.push(".stamp");
-        let raw_text = fs::read_to_string(PathBuf::from(os)).ok()?;
-        let (include_std, proc_macros) = parse_stamp_header_flags(&raw_text)?;
-        Some(Self {
-            raw_text,
-            include_std,
-            proc_macros,
-        })
-    }
-
-    /// Evaluate freshness directly from the single already-read `world.ridx.stamp` text bound to
-    /// the exact verified `world_sig` of the opened `NavEngine` (never re-reads `.stamp`).
-    fn is_fresh_for_world_sig(
-        &self,
-        world_path: &Path,
-        world_sig: (u64, u64, u32),
-        manifest_path: &Path,
-        include_std: bool,
-        require_proc_macros: bool,
-        cargo_cfg: &CargoConfig,
-    ) -> bool {
-        let mut lines = self.raw_text.lines();
-        let Some(hdr_line) = lines.next() else {
-            return false;
-        };
-        let mut parts = hdr_line.split_whitespace();
-        let Some(magic) = parts.next() else {
-            return false;
-        };
-        if magic != "RSYM_STAMP_V4" {
-            // Forward-compatibility fallback if a newer stamp format appears.
-            if magic.starts_with("RSYM_STAMP_V") {
-                return is_world_fresh_for_config(
-                    world_path,
-                    manifest_path,
-                    include_std,
-                    require_proc_macros,
-                    cargo_cfg,
-                );
-            }
-            return false;
-        }
-        let (
-            Some(ver),
-            Some(sem),
-            Some(std_flag),
-            Some(pm_s),
-            Some(wlen_s),
-            Some(wsec_s),
-            Some(wnsec_s),
-            Some(cfg_fp),
-            Some(tc_fp),
-            None,
-        ) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        )
-        else {
-            return false;
-        };
-        let (wlen, wsec, wnsec) = world_sig;
-        if wlen_s.parse::<u64>().ok() != Some(wlen)
-            || wsec_s.parse::<u64>().ok() != Some(wsec)
-            || wnsec_s.parse::<u32>().ok() != Some(wnsec)
-        {
-            return false;
-        }
-        let expected_fp = cargo_cfg.fingerprint_str();
-        if ver != FORMAT_VERSION.to_string()
-            || sem != SEMANTIC_VERSION.to_string()
-            || std_flag != u8::from(include_std).to_string()
-            || (require_proc_macros && pm_s == "0")
-            || cfg_fp != expected_fp
-        {
-            return false;
-        }
-        let manifest = resolve_manifest_file_local(manifest_path);
-        if !manifest.is_file() {
-            return false;
-        }
-        if tc_fp != current_toolchain_fingerprint(&manifest) {
-            return false;
-        }
-
-        let mut entry_count = 0usize;
-        let mut saw_file_or_missing = false;
-        let mut saw_end = false;
-        for line in lines {
-            if saw_end {
-                return false;
-            }
-            if let Some(rest) = line.strip_prefix("F ") {
-                let mut p = rest.splitn(4, ' ');
-                let (Some(len_s), Some(sec_s), Some(nsec_s), Some(path_s)) =
-                    (p.next(), p.next(), p.next(), p.next())
-                else {
-                    return false;
-                };
-                let (Ok(len), Ok(sec), Ok(nsec)) = (
-                    len_s.parse::<u64>(),
-                    sec_s.parse::<u64>(),
-                    nsec_s.parse::<u32>(),
-                ) else {
-                    return false;
-                };
-                if stat_file_sig(Path::new(path_s)) != Some((len, sec, nsec)) {
-                    return false;
-                }
-                entry_count += 1;
-                saw_file_or_missing = true;
-            } else if let Some(rest) = line.strip_prefix("D ") {
-                let mut p = rest.splitn(3, ' ');
-                let (Some(sec_s), Some(nsec_s), Some(path_s)) = (p.next(), p.next(), p.next())
-                else {
-                    return false;
-                };
-                let (Ok(sec), Ok(nsec)) = (sec_s.parse::<u64>(), nsec_s.parse::<u32>()) else {
-                    return false;
-                };
-                if stat_dir_sig_local(Path::new(path_s)) != Some((sec, nsec)) {
-                    return false;
-                }
-                entry_count += 1;
-            } else if let Some(path_s) = line.strip_prefix("M ") {
-                if Path::new(path_s).exists() {
-                    return false;
-                }
-                entry_count += 1;
-                saw_file_or_missing = true;
-            } else if let Some(count_s) = line.strip_prefix("END ") {
-                if count_s.trim().parse::<usize>().ok() != Some(entry_count) {
-                    return false;
-                }
-                saw_end = true;
-            } else {
-                // Unknown stamp record kind: fall back to library auditor.
-                return is_world_fresh_for_config(
-                    world_path,
-                    manifest_path,
-                    include_std,
-                    require_proc_macros,
-                    cargo_cfg,
-                );
-            }
-        }
-        saw_end && saw_file_or_missing && entry_count > 0
-    }
-}
-
-struct OpenedWorld {
-    engine: NavEngine,
+pub(crate) struct OpenedWorld {
+    pub(crate) engine: NavEngine,
     world_path: PathBuf,
     world_sig: Option<(u64, u64, u32)>,
-    is_fresh: bool,
+    pub(crate) is_fresh: bool,
     include_std: bool,
     proc_macros: bool,
     active_cargo_cfg: CargoConfig,
+    pub(crate) compat_incomplete: Vec<String>,
+    repair_manifest: Option<PathBuf>,
+    repair_shards_dir: PathBuf,
 }
 
-fn resolve_active_cargo_cfg(world_path: &Path, manifest_opt: Option<&Path>) -> CargoConfig {
-    let ws_dir_opt = manifest_opt.and_then(Path::parent);
-    match (read_plan_cargo_config(world_path), ws_dir_opt) {
-        (Some(pc), Some(ws)) if pc.is_default() => {
-            resolve_cargo_config_with_file(ws, &CargoConfig::default())
+impl OpenedWorld {
+    pub(crate) fn mark_missing_shard(&mut self) {
+        self.is_fresh = false;
+        if !self.compat_incomplete.iter().any(|s| s == "missing_shard") {
+            self.compat_incomplete.push("missing_shard".to_owned());
         }
-        (Some(pc), _) => pc,
-        (None, Some(ws)) => resolve_cargo_config_with_file(ws, &CargoConfig::default()),
-        (None, None) => CargoConfig::default(),
+    }
+
+    /// Attempt a single offline repair when a lazy `mmap` shard load fails mid-query under
+    /// `--fresh auto`. Never marks `is_fresh = true` unless the rebuilt snapshot opens cleanly
+    /// and verifies fresh.
+    pub(crate) fn try_repair_once(&mut self) -> bool {
+        let Some(ref manifest) = self.repair_manifest else {
+            return false;
+        };
+        let opts = IndexOptions {
+            manifest_path: manifest.clone(),
+            world_path: self.world_path.clone(),
+            shards_dir: self.repair_shards_dir.clone(),
+            include_std: self.include_std,
+            threads: 0,
+            allow_proc_macros: false,
+            cargo_cfg: self.active_cargo_cfg.clone(),
+        };
+        if refresh_workspace_isolated_offline(&opts).is_err() {
+            return false;
+        }
+        let ws_root_opt = manifest.parent().filter(|p| !p.as_os_str().is_empty());
+        let eff = EffectiveIndexConfig {
+            cargo_cfg: self.active_cargo_cfg.clone(),
+            include_std: self.include_std,
+            source: ConfigIntentSource::Default,
+        };
+        match open_world_bound_once(
+            &self.world_path,
+            Some(manifest.as_path()),
+            ws_root_opt,
+            &eff,
+            &self.repair_shards_dir,
+        ) {
+            Ok(BoundOpen::Opened(new_opened, _)) => {
+                *self = *new_opened;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
-/// Open `world_path` and bind a single `world.ridx.stamp` read + freshness check to the exact
+enum BoundOpen {
+    Opened(Box<OpenedWorld>, IndexCompatibilityReport),
+    Unreadable(IndexCompatibilityReport),
+}
+
+fn legacy_plan_hint_for(world_path: &Path) -> Option<PathBuf> {
+    let world_plan = world_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("plan.json");
+    if world_plan.is_file() {
+        return Some(world_plan);
+    }
+    let root_plan = rsym_root_dir_for(world_path).join("plan.json");
+    if root_plan.is_file() {
+        return Some(root_plan);
+    }
+    None
+}
+
+fn resolve_query_effective_config(
+    world_path: &Path,
+    manifest_opt: Option<&Path>,
+) -> EffectiveIndexConfig {
+    let ws_root_opt = manifest_opt.and_then(|m| m.parent().filter(|p| !p.as_os_str().is_empty()));
+    let rsym_root = rsym_root_dir_for(world_path);
+    let legacy_hint = legacy_plan_hint_for(world_path);
+    match ws_root_opt {
+        Some(ws) => {
+            resolve_effective_index_config(ws, &rsym_root, None, None, legacy_hint.as_deref())
+        }
+        None => EffectiveIndexConfig {
+            cargo_cfg: CargoConfig::default(),
+            include_std: true,
+            source: ConfigIntentSource::Default,
+        },
+    }
+}
+
+fn compat_incomplete_reasons(status: &IndexCompatibility) -> Vec<String> {
+    match status {
+        IndexCompatibility::Fresh | IndexCompatibility::Missing => Vec::new(),
+        IndexCompatibility::Incomplete(_)
+        | IndexCompatibility::Unverifiable(_)
+        | IndexCompatibility::Incompatible(_)
+        | IndexCompatibility::Stale(StaleReason::WorkspaceRootChanged { .. }) => {
+            vec![status.reason_code().to_owned()]
+        }
+        IndexCompatibility::Stale(_) => Vec::new(),
+    }
+}
+
+fn format_compat_error(
+    world_path: &Path,
+    report: &IndexCompatibilityReport,
+    fresh_mode: FreshMode,
+    format: OutputFormat,
+    max_bytes: usize,
+) -> CliErr {
+    let reason_code = report.status.reason_code();
+    let snap = report.snapshot_id.as_deref().unwrap_or("");
+    match &report.status {
+        IndexCompatibility::Incompatible(IncompatibleReason::BinaryFormatMismatch {
+            found,
+            expected,
+        }) => {
+            let msg = format!(
+                "incompatible index binary format at {} (found v{found}, expected v{expected}); run `rsym index` to rebuild",
+                world_path.display()
+            );
+            let js = (format == OutputFormat::Agent)
+                .then(|| build_stale_json_with_reason(snap, snap, &msg, reason_code, max_bytes));
+            CliErr::stale(msg, js)
+        }
+        IndexCompatibility::Missing if fresh_mode == FreshMode::Allow => {
+            CliErr::io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "index not found at {}; run 'rsym index' first",
+                    world_path.display()
+                ),
+            ))
+        }
+        IndexCompatibility::Incompatible(IncompatibleReason::CorruptHeader(detail))
+            if fresh_mode == FreshMode::Allow =>
+        {
+            CliErr::io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt index at {} ({detail}); run `rsym index` to rebuild",
+                    world_path.display()
+                ),
+            ))
+        }
+        _ => {
+            let suffix = if fresh_mode == FreshMode::Check {
+                " (--fresh=check)"
+            } else {
+                ""
+            };
+            let msg = format!(
+                "index {} at {} ({reason_code}: {}){suffix}",
+                report.status.status_label(),
+                world_path.display(),
+                report.reason_detail
+            );
+            let js = (format == OutputFormat::Agent)
+                .then(|| build_stale_json_with_reason(snap, snap, &msg, reason_code, max_bytes));
+            CliErr::stale(msg, js)
+        }
+    }
+}
+
+/// Open `world_path` and bind a single `check_index_compatibility` verification to the exact
 /// opened `MmapWorld` generation (`sig_before == sig_after && byte_len == sig.0`), retrying up to
 /// 3 times if a concurrent writer atomically swaps `world.ridx` mid-open.
 fn open_world_bound_once(
     world_path: &Path,
     manifest_opt: Option<&Path>,
-) -> io::Result<OpenedWorld> {
+    ws_root_opt: Option<&Path>,
+    eff_cfg: &EffectiveIndexConfig,
+    shards_dir: &Path,
+) -> io::Result<BoundOpen> {
     const MAX_BIND_RETRIES: usize = 3;
+    let expected_include_std = manifest_opt.map(|_| eff_cfg.include_std);
+    let expected_cargo_cfg = manifest_opt.map(|_| &eff_cfg.cargo_cfg);
+
     for attempt in 0..MAX_BIND_RETRIES {
         let sig_before = world_file_sig(world_path);
-        let engine = open_nav_engine(world_path)?;
-        let stamp = ParsedStamp::read(world_path);
-        let include_std = stamp.as_ref().map(|s| s.include_std).unwrap_or(true);
-        let proc_macros = stamp.as_ref().and_then(|s| s.proc_macros).unwrap_or(false);
-        let active_cargo_cfg = resolve_active_cargo_cfg(world_path, manifest_opt);
+        let report = check_index_compatibility(
+            world_path,
+            manifest_opt,
+            ws_root_opt,
+            expected_include_std,
+            false,
+            expected_cargo_cfg,
+            false,
+        );
+        match &report.status {
+            IndexCompatibility::Missing
+            | IndexCompatibility::Incompatible(
+                IncompatibleReason::BinaryFormatMismatch { .. }
+                | IncompatibleReason::CorruptHeader(_),
+            ) => return Ok(BoundOpen::Unreadable(report)),
+            IndexCompatibility::Unverifiable(UnverifiableReason::ConcurrentWriteChurn)
+                if attempt + 1 < MAX_BIND_RETRIES =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+
+        let engine = if attempt + 1 < MAX_BIND_RETRIES {
+            match open_nav_engine(world_path) {
+                Ok(eng) => eng,
+                Err(_) => continue,
+            }
+        } else {
+            open_nav_engine(world_path)?
+        };
         let sig_after = world_file_sig(world_path);
+        let include_std = if eff_cfg.source == ConfigIntentSource::Default {
+            report.include_std.unwrap_or(eff_cfg.include_std)
+        } else {
+            eff_cfg.include_std
+        };
+        let proc_macros = report.proc_macros.unwrap_or(false);
 
         if let Some(bound_sig) = sig_before
             && Some(bound_sig) == sig_after
             && engine.world().byte_len() as u64 == bound_sig.0
         {
-            let is_fresh = match manifest_opt {
-                Some(m) => stamp.as_ref().is_some_and(|s| {
-                    s.is_fresh_for_world_sig(
-                        world_path,
-                        bound_sig,
-                        m,
-                        include_std,
-                        false,
-                        &active_cargo_cfg,
-                    )
+            let is_fresh = report.status.is_fresh();
+            let compat_incomplete = compat_incomplete_reasons(&report.status);
+            return Ok(BoundOpen::Opened(
+                Box::new(OpenedWorld {
+                    engine,
+                    world_path: world_path.to_path_buf(),
+                    world_sig: Some(bound_sig),
+                    is_fresh,
+                    include_std,
+                    proc_macros,
+                    active_cargo_cfg: eff_cfg.cargo_cfg.clone(),
+                    compat_incomplete,
+                    repair_manifest: manifest_opt.map(Path::to_path_buf),
+                    repair_shards_dir: shards_dir.to_path_buf(),
                 }),
-                None => true,
-            };
-            return Ok(OpenedWorld {
-                engine,
-                world_path: world_path.to_path_buf(),
-                world_sig: Some(bound_sig),
-                is_fresh,
-                include_std,
-                proc_macros,
-                active_cargo_cfg,
-            });
+                report,
+            ));
         }
+
         if attempt + 1 == MAX_BIND_RETRIES {
-            // Concurrent writer churn prevented binding a single stable signature; return the
-            // mapped snapshot honestly marked `is_fresh = false`.
-            return Ok(OpenedWorld {
-                engine,
-                world_path: world_path.to_path_buf(),
-                world_sig: None,
-                is_fresh: false,
-                include_std,
-                proc_macros,
-                active_cargo_cfg,
-            });
+            let mut compat_incomplete = compat_incomplete_reasons(&report.status);
+            if !compat_incomplete
+                .iter()
+                .any(|r| r == "concurrent_write_churn")
+            {
+                compat_incomplete.push("concurrent_write_churn".to_owned());
+            }
+            return Ok(BoundOpen::Opened(
+                Box::new(OpenedWorld {
+                    engine,
+                    world_path: world_path.to_path_buf(),
+                    world_sig: None,
+                    is_fresh: false,
+                    include_std,
+                    proc_macros,
+                    active_cargo_cfg: eff_cfg.cargo_cfg.clone(),
+                    compat_incomplete,
+                    repair_manifest: manifest_opt.map(Path::to_path_buf),
+                    repair_shards_dir: shards_dir.to_path_buf(),
+                }),
+                report,
+            ));
         }
     }
     unreachable!("MAX_BIND_RETRIES >= 1")
+}
+
+/// Resolve `(world_path, manifest_opt)` cleanly without ever cross-clobbering CWD's index when
+/// `--manifest-path` / `--manifest` points to a different workspace.
+fn resolve_world_and_manifest(
+    explicit_world: Option<&Path>,
+    explicit_manifest: Option<&Path>,
+    hint_file: Option<&Path>,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    if let Some(p) = explicit_world {
+        let manifest_opt =
+            resolve_workspace_manifest_opt(explicit_manifest, hint_file, None, Some(p));
+        return Some((p.to_path_buf(), manifest_opt));
+    }
+    if let Some(m) = explicit_manifest {
+        let manifest_opt = resolve_workspace_manifest_opt(Some(m), None, None, None);
+        let ws_dir = if let Some(ref resolved) = manifest_opt {
+            resolved
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        } else if m.is_dir() {
+            m.to_path_buf()
+        } else {
+            m.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        };
+        return Some((default_world_path(&ws_dir), manifest_opt));
+    }
+    let existing_world = find_world_path(None, hint_file).ok();
+    let manifest_opt =
+        resolve_workspace_manifest_opt(None, hint_file, existing_world.as_deref(), None);
+    if let Some(existing) = existing_world {
+        Some((existing, manifest_opt))
+    } else if let Some(ref m) = manifest_opt {
+        Some((
+            default_world_path(m.parent().unwrap_or_else(|| Path::new("."))),
+            manifest_opt,
+        ))
+    } else {
+        None
+    }
 }
 
 fn open_engine_with_freshness_full(
@@ -1048,133 +1193,226 @@ fn open_engine_with_freshness_full(
     format: OutputFormat,
     max_bytes: usize,
 ) -> Result<OpenedWorld, CliErr> {
-    // 1. Determine workspace manifest + `world.ridx` path uniformly with `rsym-lsp`.
-    let existing_world = find_world_path(explicit_world, hint_file).ok();
-    let manifest_opt = resolve_workspace_manifest_opt(
-        explicit_manifest,
-        hint_file,
-        existing_world.as_deref(),
-        explicit_world.is_some(),
-    );
-
-    let world_path = if let Some(p) = explicit_world {
-        p.to_path_buf()
-    } else if let Some(existing) = existing_world {
-        existing
-    } else if let Some(ref m) = manifest_opt {
-        m.parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(".rsym")
-            .join("world.ridx")
-    } else {
+    // 1. Determine workspace manifest + version-isolated `world.ridx` path uniformly with `rsym-lsp`.
+    let Some((world_path, manifest_opt)) =
+        resolve_world_and_manifest(explicit_world, explicit_manifest, hint_file)
+    else {
         return Err(CliErr::io(io::Error::new(
             io::ErrorKind::NotFound,
-            "no `.rsym/world.ridx` or `Cargo.toml` found in current or parent directories",
+            format!(
+                "no `.rsym/{}/world.ridx` or `Cargo.toml` found in current or parent directories",
+                compat_dir_name()
+            ),
         )));
     };
+    let ws_root_opt = manifest_opt
+        .as_deref()
+        .and_then(|m| m.parent().filter(|p| !p.as_os_str().is_empty()));
+    let shards_dir = explicit_cache
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_global_shards_dir);
+    let eff_cfg = resolve_query_effective_config(&world_path, manifest_opt.as_deref());
 
     match fresh_mode {
-        FreshMode::Allow => Ok(open_world_bound_once(&world_path, manifest_opt.as_deref())?),
-        FreshMode::Check => {
-            if !world_path.is_file() {
-                let js = (format == OutputFormat::Agent).then(|| {
-                    build_stale_json("", "", "world.ridx missing under --fresh=check", max_bytes)
-                });
-                return Err(CliErr::stale(
-                    format!("index missing at {} (--fresh=check)", world_path.display()),
-                    js,
-                ));
-            }
-            let opened = open_world_bound_once(&world_path, manifest_opt.as_deref())?;
-            if !opened.is_fresh {
-                let snap = opened.engine.snapshot_id();
-                let js = (format == OutputFormat::Agent).then(|| {
-                    build_stale_json(&snap, &snap, "index stale under --fresh=check", max_bytes)
-                });
-                return Err(CliErr::stale(
-                    format!("index stale at {} (--fresh=check)", world_path.display()),
-                    js,
-                ));
-            }
-            Ok(opened)
-        }
+        FreshMode::Allow => match open_world_bound_once(
+            &world_path,
+            manifest_opt.as_deref(),
+            ws_root_opt,
+            &eff_cfg,
+            &shards_dir,
+        )? {
+            BoundOpen::Opened(opened, _) => Ok(*opened),
+            BoundOpen::Unreadable(report) => Err(format_compat_error(
+                &world_path,
+                &report,
+                fresh_mode,
+                format,
+                max_bytes,
+            )),
+        },
+        FreshMode::Check => match open_world_bound_once(
+            &world_path,
+            manifest_opt.as_deref(),
+            ws_root_opt,
+            &eff_cfg,
+            &shards_dir,
+        )? {
+            BoundOpen::Opened(opened, _) if opened.is_fresh => Ok(*opened),
+            BoundOpen::Opened(_, report) | BoundOpen::Unreadable(report) => Err(
+                format_compat_error(&world_path, &report, fresh_mode, format, max_bytes),
+            ),
+        },
         FreshMode::Auto => {
-            let (include_std, active_cargo_cfg) = if world_path.is_file() {
-                match open_world_bound_once(&world_path, manifest_opt.as_deref()) {
-                    Ok(opened) if opened.is_fresh => return Ok(opened),
-                    Ok(opened) => {
-                        let cfg = (opened.include_std, opened.active_cargo_cfg);
-                        drop(opened.engine);
-                        cfg
+            let world_exists = world_path.exists() && resolve_world_data_path(&world_path).exists();
+            let mut fallback_report: Option<IndexCompatibilityReport> = None;
+            let mut refresh_include_std = eff_cfg.include_std;
+
+            if world_exists {
+                match open_world_bound_once(
+                    &world_path,
+                    manifest_opt.as_deref(),
+                    ws_root_opt,
+                    &eff_cfg,
+                    &shards_dir,
+                ) {
+                    Ok(BoundOpen::Opened(opened, _)) if opened.is_fresh => return Ok(*opened),
+                    Ok(BoundOpen::Opened(opened, report)) => {
+                        refresh_include_std = opened.include_std;
+                        drop(opened);
+                        fallback_report = Some(report);
                     }
-                    Err(_) => (
-                        detect_stamp_include_std(&world_path).unwrap_or(true),
-                        resolve_active_cargo_cfg(&world_path, manifest_opt.as_deref()),
-                    ),
+                    Ok(BoundOpen::Unreadable(report)) => {
+                        if eff_cfg.source == ConfigIntentSource::Default
+                            && let Some(inc) = report.include_std
+                        {
+                            refresh_include_std = inc;
+                        }
+                        fallback_report = Some(report);
+                    }
+                    Err(_) => {}
                 }
-            } else {
-                (
-                    detect_stamp_include_std(&world_path).unwrap_or(true),
-                    resolve_active_cargo_cfg(&world_path, manifest_opt.as_deref()),
-                )
-            };
+            }
 
             if let Some(ref manifest) = manifest_opt {
                 let opts = IndexOptions {
                     manifest_path: manifest.clone(),
                     world_path: world_path.clone(),
-                    shards_dir: explicit_cache
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(default_global_shards_dir),
-                    include_std,
+                    shards_dir: shards_dir.clone(),
+                    include_std: refresh_include_std,
                     threads: 0,
                     allow_proc_macros: false,
-                    cargo_cfg: active_cargo_cfg.clone(),
+                    cargo_cfg: eff_cfg.cargo_cfg.clone(),
                 };
                 match refresh_workspace_isolated_offline(&opts) {
                     Ok(_) => {
-                        return Ok(open_world_bound_once(&world_path, manifest_opt.as_deref())?);
+                        let refreshed_eff =
+                            resolve_query_effective_config(&world_path, manifest_opt.as_deref());
+                        match open_world_bound_once(
+                            &world_path,
+                            manifest_opt.as_deref(),
+                            ws_root_opt,
+                            &refreshed_eff,
+                            &shards_dir,
+                        )? {
+                            BoundOpen::Opened(opened, _) => return Ok(*opened),
+                            BoundOpen::Unreadable(report) => {
+                                return Err(format_compat_error(
+                                    &world_path,
+                                    &report,
+                                    fresh_mode,
+                                    format,
+                                    max_bytes,
+                                ));
+                            }
+                        }
                     }
                     Err(e) => {
-                        // Never silently crash if an older valid snapshot exists on disk; open it
-                        // honestly with `fresh: false`!
+                        // Never silently crash if an older readable snapshot exists on disk; open it
+                        // honestly with `fresh: false` (and any missing_shard/compat reasons).
                         if world_path.is_file()
-                            && let Ok(mut opened) =
-                                open_world_bound_once(&world_path, manifest_opt.as_deref())
+                            && let Ok(BoundOpen::Opened(mut opened, _)) = open_world_bound_once(
+                                &world_path,
+                                manifest_opt.as_deref(),
+                                ws_root_opt,
+                                &eff_cfg,
+                                &shards_dir,
+                            )
                         {
                             opened.is_fresh = false;
-                            return Ok(opened);
+                            return Ok(*opened);
+                        }
+                        if let Some(ref report) = fallback_report
+                            && matches!(
+                                report.status,
+                                IndexCompatibility::Incompatible(
+                                    IncompatibleReason::BinaryFormatMismatch { .. }
+                                )
+                            )
+                        {
+                            return Err(format_compat_error(
+                                &world_path,
+                                report,
+                                FreshMode::Allow,
+                                format,
+                                max_bytes,
+                            ));
                         }
                         return Err(CliErr::io(e));
                     }
                 }
             }
-            let mut opened = open_world_bound_once(&world_path, manifest_opt.as_deref())?;
-            opened.is_fresh = false;
-            Ok(opened)
+
+            // No verified workspace manifest available (e.g. missing `Cargo.toml` or foreign custom
+            // `--world`): NEVER rebuild against an unrelated CWD; allow reading an existing
+            // compatible snapshot honestly marked `fresh = false`!
+            match open_world_bound_once(&world_path, None, None, &eff_cfg, &shards_dir)? {
+                BoundOpen::Opened(mut opened, _) => {
+                    opened.is_fresh = false;
+                    if !opened
+                        .compat_incomplete
+                        .iter()
+                        .any(|s| s == "missing_manifest")
+                    {
+                        opened.compat_incomplete.push("missing_manifest".to_owned());
+                    }
+                    Ok(*opened)
+                }
+                BoundOpen::Unreadable(report) => Err(format_compat_error(
+                    &world_path,
+                    &report,
+                    FreshMode::Allow,
+                    format,
+                    max_bytes,
+                )),
+            }
         }
     }
 }
 
-fn open_engine_with_freshness(
-    explicit_world: Option<&Path>,
-    explicit_manifest: Option<&Path>,
-    explicit_cache: Option<&Path>,
-    hint_file: Option<&Path>,
+/// Run a query closure against `opened.engine`, detecting lazy `mmap` shard failures
+/// (`missing_shard_count() > 0`). Under `--fresh auto` (with verified workspace identity),
+/// repairs and retries ONCE; under `--fresh check`, returns `EXIT_STALE_SNAPSHOT` (`missing_shard`);
+/// under `--fresh allow` (or failed repair), marks `opened.is_fresh = false` and appends
+/// `"missing_shard"` to `opened.compat_incomplete`.
+fn run_query_with_shard_repair<T, F>(
+    opened: &mut OpenedWorld,
     fresh_mode: FreshMode,
     format: OutputFormat,
     max_bytes: usize,
-) -> Result<(NavEngine, PathBuf, bool), CliErr> {
-    let opened = open_engine_with_freshness_full(
-        explicit_world,
-        explicit_manifest,
-        explicit_cache,
-        hint_file,
-        fresh_mode,
-        format,
-        max_bytes,
-    )?;
-    Ok((opened.engine, opened.world_path, opened.is_fresh))
+    mut f: F,
+) -> Result<T, CliErr>
+where
+    F: FnMut(&NavEngine) -> Result<T, CliErr>,
+{
+    opened.engine.reset_missing_shard_count();
+    let res = f(&opened.engine)?;
+    if opened.engine.missing_shard_count() > 0 {
+        if fresh_mode == FreshMode::Check {
+            let snap = opened.engine.snapshot_id();
+            let detail = match opened.engine.last_missing_shard() {
+                Some((_, path)) => format!("missing shard at {}", path.display()),
+                None => "one or more required crate shards could not be mapped".to_owned(),
+            };
+            let msg = format!(
+                "index incomplete at {} (missing_shard: {detail}) (--fresh=check)",
+                opened.world_path.display()
+            );
+            let js = (format == OutputFormat::Agent).then(|| {
+                build_stale_json_with_reason(&snap, &snap, &msg, "missing_shard", max_bytes)
+            });
+            return Err(CliErr::stale(msg, js));
+        }
+        if fresh_mode == FreshMode::Auto && opened.try_repair_once() {
+            opened.engine.reset_missing_shard_count();
+            let retry_res = f(&opened.engine)?;
+            if opened.engine.missing_shard_count() > 0 {
+                opened.mark_missing_shard();
+            }
+            return Ok(retry_res);
+        }
+        opened.mark_missing_shard();
+    }
+    Ok(res)
 }
 
 fn refresh_workspace_isolated_offline(opts: &IndexOptions) -> io::Result<()> {
@@ -1232,15 +1470,6 @@ fn refresh_workspace_isolated_offline(opts: &IndexOptions) -> io::Result<()> {
     }
 }
 
-fn detect_stamp_include_std(world_path: &Path) -> Option<bool> {
-    ParsedStamp::read(world_path).map(|s| s.include_std)
-}
-
-#[cfg(test)]
-fn detect_stamp_proc_macros(world_path: &Path) -> Option<bool> {
-    ParsedStamp::read(world_path).and_then(|s| s.proc_macros)
-}
-
 #[cold]
 fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
     let t0 = Instant::now();
@@ -1264,8 +1493,25 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
         t0,
     };
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        return Err(CliErr::usage("a subcommand is required"));
+    };
+
+    match command {
         Commands::Index {
+            subcommand: Some(IndexSubcommand::Status),
+            ..
+        } => run_index_status(
+            cli.world.as_deref(),
+            cli.manifest_path.as_deref(),
+            cache_dir.as_deref(),
+            format,
+            max_bytes,
+            t0,
+        ),
+
+        Commands::Index {
+            subcommand: None,
             force,
             no_std,
             trust_workspace,
@@ -1282,9 +1528,11 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             let world_path = cli
                 .world
                 .clone()
-                .unwrap_or_else(|| ws_hint.join(".rsym").join("world.ridx"));
+                .unwrap_or_else(|| default_world_path(ws_hint));
             let shards_dir = cache_dir.clone().unwrap_or_else(default_global_shards_dir);
 
+            let has_explicit_cargo =
+                target.is_some() || !features.is_empty() || no_default_features || all_features;
             let explicit_cfg = CargoConfig {
                 target,
                 features,
@@ -1292,29 +1540,74 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 all_features,
             }
             .normalized();
-            let cargo_cfg = if offline_refresh {
-                explicit_cfg
+
+            if offline_refresh {
+                let opts = IndexOptions {
+                    manifest_path: manifest,
+                    world_path: world_path.clone(),
+                    shards_dir: shards_dir.clone(),
+                    include_std: !no_std,
+                    threads,
+                    allow_proc_macros: trust_workspace || proc_macros,
+                    cargo_cfg: explicit_cfg,
+                };
+                refresh_workspace_incremental_offline(&opts)?;
+                return Ok(EXIT_OK);
+            }
+
+            let rsym_root = rsym_root_dir_for(&world_path);
+            let legacy_hint = legacy_plan_hint_for(&world_path);
+            let (cargo_cfg, include_std, config_source) = if has_explicit_cargo || no_std {
+                let eff = resolve_effective_index_config(
+                    ws_hint,
+                    &rsym_root,
+                    has_explicit_cargo.then_some(&explicit_cfg),
+                    Some(!no_std),
+                    legacy_hint.as_deref(),
+                );
+                (
+                    eff.cargo_cfg,
+                    eff.include_std,
+                    ConfigIntentSource::ExplicitCli,
+                )
             } else {
-                resolve_cargo_config_with_file(ws_hint, &explicit_cfg)
+                let eff = resolve_effective_index_config(
+                    ws_hint,
+                    &rsym_root,
+                    None,
+                    None,
+                    legacy_hint.as_deref(),
+                );
+                // Explicit `rsym index` without `--no-std` enables `std` cleanly so users are
+                // never permanently trapped in `--no-std`, while inheriting explicit Cargo
+                // features/target and honoring live `.rsym.toml` edits.
+                let src = if eff.source == ConfigIntentSource::ExplicitCli
+                    && eff.cargo_cfg.is_default()
+                {
+                    if ws_hint.join(".rsym.toml").is_file() {
+                        ConfigIntentSource::ConfigFile
+                    } else {
+                        ConfigIntentSource::Default
+                    }
+                } else {
+                    eff.source
+                };
+                (eff.cargo_cfg, true, src)
             };
 
             let opts = IndexOptions {
                 manifest_path: manifest,
                 world_path: world_path.clone(),
                 shards_dir: shards_dir.clone(),
-                include_std: !no_std,
+                include_std,
                 threads,
                 allow_proc_macros: trust_workspace || proc_macros,
                 cargo_cfg,
             };
-            if offline_refresh {
-                refresh_workspace_incremental_offline(&opts)?;
-                return Ok(EXIT_OK);
-            }
             let report = if force {
-                index_workspace(&opts)?
+                index_workspace_with_config_source(&opts, config_source)?
             } else {
-                refresh_workspace_incremental(&opts)?
+                refresh_workspace_incremental_with_config_source(&opts, config_source)?
             };
             emit_index_report(&report, &world_path, &shards_dir, format, max_bytes);
             if opts.include_std && report.sysroot_crates == 0 {
@@ -1334,6 +1627,38 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             Ok(EXIT_OK)
         }
 
+        Commands::Cache { subcommand } => match subcommand {
+            CacheSubcommand::Info => run_cache_info_cmd(
+                cli.world.as_deref(),
+                cli.manifest_path.as_deref(),
+                cache_dir.as_deref(),
+                format,
+                max_bytes,
+                t0,
+            ),
+            CacheSubcommand::Gc {
+                dry_run,
+                global,
+                max_mb,
+                older_than,
+                min_age_secs,
+            } => run_cache_gc_cmd(
+                cli.world.as_deref(),
+                cli.manifest_path.as_deref(),
+                cache_dir.as_deref(),
+                GcOptions {
+                    dry_run,
+                    include_global: global,
+                    max_bytes: max_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+                    max_age_secs: older_than.map(|days| days.saturating_mul(86_400)),
+                    min_age_secs,
+                },
+                format,
+                max_bytes,
+                t0,
+            ),
+        },
+
         Commands::Symbols {
             query,
             workspace_only,
@@ -1344,7 +1669,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             } else {
                 50
             });
-            let (engine, _, is_fresh) = open_engine_with_freshness(
+            let mut opened = open_engine_with_freshness_full(
                 cli.world.as_deref(),
                 cli.manifest_path.as_deref(),
                 cache_dir.as_deref(),
@@ -1353,16 +1678,16 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 format,
                 max_bytes,
             )?;
+            let req_limit = if eff_limit == 0 {
+                0
+            } else {
+                eff_limit.saturating_add(1)
+            };
             // Request `eff_limit + 1` to detect exact truncation cleanly.
-            let mut hits = engine.search_symbols(
-                &query,
-                workspace_only,
-                if eff_limit == 0 {
-                    0
-                } else {
-                    eff_limit.saturating_add(1)
-                },
-            );
+            let mut hits =
+                run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
+                    Ok(eng.search_symbols(&query, workspace_only, req_limit))
+                })?;
             let was_limited = eff_limit > 0 && hits.len() > eff_limit;
             if was_limited {
                 hits.truncate(eff_limit);
@@ -1370,14 +1695,15 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match format {
                 OutputFormat::Agent => {
-                    let snap = engine.snapshot_id();
+                    let snap = opened.engine.snapshot_id();
                     let ctx = AgentCtx {
                         snap: &snap,
-                        fresh: is_fresh,
-                        ws_root: engine.workspace_root(),
+                        fresh: opened.is_fresh,
+                        ws_root: opened.engine.workspace_root(),
                         max_bytes,
-                        stats: opt_stats(t0, show_stats, Some(&engine)),
+                        stats: opt_stats(t0, show_stats, Some(&opened.engine)),
                         req_id: None,
+                        extra_incomplete: &opened.compat_incomplete,
                     };
                     println!("{}", build_symbols_agent_json(&ctx, &hits, was_limited));
                     Ok(if hits.is_empty() {
@@ -1394,7 +1720,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                     if hits.is_empty() {
                         println!("No symbols matching `{query}` ({elapsed_ms:.2} ms)");
                     } else {
-                        let snap = engine.snapshot_id();
+                        let snap = opened.engine.snapshot_id();
                         for h in &hits {
                             println!(
                                 "{}  {}:{}:{}  [{} {}] {}",
@@ -1440,34 +1766,51 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                     "invalid --kind `{k}` (expected one of: call, type, import, read, write)"
                 )));
             }
-            let (spec, engine, is_fresh) = rt.open_target(&target)?;
+            let (spec, mut opened) = rt.open_target(&target)?;
             let eff_limit = rt.default_limit(limit);
             // When `--kind` is specified, collect full reference set BEFORE filtering by kind so
             // matching hits aren't dropped behind earlier non-matching reference kinds!
             let search_limit = if kind.is_some() { 0 } else { eff_limit };
-            let snap = engine.snapshot_id();
-            let ws_root = engine.workspace_root().to_owned();
-
             let include_snippets = format != OutputFormat::Agent;
-            let mut report = match &spec {
-                TargetSpec::Position { file, line, col } => {
-                    engine.find_refs_opts(file, *line, *col, search_limit, include_snippets)?
+
+            enum RefsOutcome {
+                Report(rsym_resolve::RefsReport),
+                NonUnique(ResolvedTarget),
+            }
+
+            let outcome =
+                run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
+                    match &spec {
+                        TargetSpec::Position { file, line, col } => Ok(RefsOutcome::Report(
+                            eng.find_refs_opts(file, *line, *col, search_limit, include_snippets)?,
+                        )),
+                        _ => match resolve_target(eng, &spec)? {
+                            ResolvedTarget::Unique { def, .. } => {
+                                let gid = GlobalDefId {
+                                    crate_id: def.crate_id,
+                                    local_def: def.local_def,
+                                };
+                                Ok(RefsOutcome::Report(eng.find_refs_for_def_opts(
+                                    gid,
+                                    search_limit,
+                                    include_snippets,
+                                )?))
+                            }
+                            other => Ok(RefsOutcome::NonUnique(other)),
+                        },
+                    }
+                })?;
+
+            let snap = opened.engine.snapshot_id();
+            let ws_root = opened.engine.workspace_root().to_owned();
+            let mut report = match outcome {
+                RefsOutcome::Report(r) => r,
+                RefsOutcome::NonUnique(other) => {
+                    return emit_non_unique_target(
+                        other,
+                        rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete),
+                    );
                 }
-                _ => match resolve_target(&engine, &spec)? {
-                    ResolvedTarget::Unique { def, .. } => {
-                        let gid = GlobalDefId {
-                            crate_id: def.crate_id,
-                            local_def: def.local_def,
-                        };
-                        engine.find_refs_for_def_opts(gid, search_limit, include_snippets)?
-                    }
-                    other => {
-                        return emit_non_unique_target(
-                            other,
-                            rt.emit_ctx(&snap, is_fresh, &ws_root),
-                        );
-                    }
-                },
             };
 
             filter_refs_report_in_place(&mut report, kind.as_deref(), eff_limit);
@@ -1483,11 +1826,12 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                     };
                     let ctx = AgentCtx {
                         snap: &snap,
-                        fresh: is_fresh,
+                        fresh: opened.is_fresh,
                         ws_root: &ws_root,
                         max_bytes,
-                        stats: opt_stats(t0, show_stats, Some(&engine)),
+                        stats: opt_stats(t0, show_stats, Some(&opened.engine)),
                         req_id: None,
+                        extra_incomplete: &opened.compat_incomplete,
                     };
                     println!(
                         "{}",
@@ -1544,7 +1888,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             all_crates,
             limit,
         } => {
-            let (spec, engine, is_fresh) = rt.open_target(&target)?;
+            let (spec, mut opened) = rt.open_target(&target)?;
             let filter = if for_trait {
                 ImplFilter::ForTrait
             } else if for_type {
@@ -1554,63 +1898,86 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             };
             let eff_limit = rt.default_limit(limit);
             let include_blanket = blanket || format != OutputFormat::Agent;
-            let snap = engine.snapshot_id();
-            let ws_root = engine.workspace_root().to_owned();
 
-            let (resolved_target, raw_impls, res_str, target_conf) = match &spec {
-                TargetSpec::Handle { .. }
-                | TargetSpec::Position { .. }
-                | TargetSpec::Qualified(_) => match resolve_target(&engine, &spec)? {
-                    ResolvedTarget::Unique {
-                        def,
-                        resolution,
-                        confidence,
-                    } => {
-                        let list = if is_synthetic_local_def(def.local_def) {
-                            Vec::new()
-                        } else {
-                            let gid = GlobalDefId {
-                                crate_id: def.crate_id,
-                                local_def: def.local_def,
-                            };
-                            engine.find_impls_for_def(gid, filter, include_blanket, 0)
-                        };
-                        (Some(def), list, resolution, Some(confidence))
-                    }
-                    other => {
-                        return emit_non_unique_target(
-                            other,
-                            rt.emit_ctx(&snap, is_fresh, &ws_root),
-                        );
-                    }
-                },
-                TargetSpec::Bare(sym) => {
-                    if format == OutputFormat::Agent {
-                        match resolve_target(&engine, &spec)? {
+            enum ImplsOutcome {
+                Resolved(
+                    Option<rsym_resolve::ResolvedDef>,
+                    Vec<rsym_resolve::ImplInfo>,
+                    &'static str,
+                    Option<ResolutionConfidence>,
+                ),
+                NonUnique(ResolvedTarget),
+            }
+
+            let outcome =
+                run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
+                    match &spec {
+                        TargetSpec::Handle { .. }
+                        | TargetSpec::Position { .. }
+                        | TargetSpec::Qualified(_) => match resolve_target(eng, &spec)? {
                             ResolvedTarget::Unique {
                                 def,
                                 resolution,
                                 confidence,
                             } => {
-                                let gid = GlobalDefId {
-                                    crate_id: def.crate_id,
-                                    local_def: def.local_def,
+                                let list = if is_synthetic_local_def(def.local_def) {
+                                    Vec::new()
+                                } else {
+                                    let gid = GlobalDefId {
+                                        crate_id: def.crate_id,
+                                        local_def: def.local_def,
+                                    };
+                                    eng.find_impls_for_def(gid, filter, include_blanket, 0)
                                 };
-                                let list =
-                                    engine.find_impls_for_def(gid, filter, include_blanket, 0);
-                                (Some(def), list, resolution, Some(confidence))
+                                Ok(ImplsOutcome::Resolved(
+                                    Some(def),
+                                    list,
+                                    resolution,
+                                    Some(confidence),
+                                ))
                             }
-                            other => {
-                                return emit_non_unique_target(
-                                    other,
-                                    rt.emit_ctx(&snap, is_fresh, &ws_root),
-                                );
+                            other => Ok(ImplsOutcome::NonUnique(other)),
+                        },
+                        TargetSpec::Bare(sym) => {
+                            if format == OutputFormat::Agent {
+                                match resolve_target(eng, &spec)? {
+                                    ResolvedTarget::Unique {
+                                        def,
+                                        resolution,
+                                        confidence,
+                                    } => {
+                                        let gid = GlobalDefId {
+                                            crate_id: def.crate_id,
+                                            local_def: def.local_def,
+                                        };
+                                        let list =
+                                            eng.find_impls_for_def(gid, filter, include_blanket, 0);
+                                        Ok(ImplsOutcome::Resolved(
+                                            Some(def),
+                                            list,
+                                            resolution,
+                                            Some(confidence),
+                                        ))
+                                    }
+                                    other => Ok(ImplsOutcome::NonUnique(other)),
+                                }
+                            } else {
+                                let list = eng.find_impls(sym, filter, 0);
+                                Ok(ImplsOutcome::Resolved(None, list, "unique", None))
                             }
                         }
-                    } else {
-                        let list = engine.find_impls(sym, filter, 0);
-                        (None, list, "unique", None)
                     }
+                })?;
+
+            let snap = opened.engine.snapshot_id();
+            let ws_root = opened.engine.workspace_root().to_owned();
+            let (resolved_target, raw_impls, res_str, target_conf) = match outcome {
+                ImplsOutcome::Resolved(t, list, r, c) => (t, list, r, c),
+                ImplsOutcome::NonUnique(other) => {
+                    return emit_non_unique_target(
+                        other,
+                        rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete),
+                    );
                 }
             };
 
@@ -1631,11 +1998,12 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 OutputFormat::Agent => {
                     let ctx = AgentCtx {
                         snap: &snap,
-                        fresh: is_fresh,
+                        fresh: opened.is_fresh,
                         ws_root: &ws_root,
                         max_bytes,
-                        stats: opt_stats(t0, show_stats, Some(&engine)),
+                        stats: opt_stats(t0, show_stats, Some(&opened.engine)),
                         req_id: None,
+                        extra_incomplete: &opened.compat_incomplete,
                     };
                     println!(
                         "{}",
@@ -1690,117 +2058,162 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             target,
             limit,
         } => {
-            let (spec, engine, is_fresh) = rt.open_target(&target)?;
+            let (spec, mut opened) = rt.open_target(&target)?;
             let eff_limit = rt.default_limit(limit);
             let fetch_lim = if eff_limit == 0 {
                 0
             } else {
                 eff_limit.saturating_add(1)
             };
-            let snap = engine.snapshot_id();
-            let ws_root = engine.workspace_root().to_owned();
 
-            let (target_def, target_conf) = match resolve_target(&engine, &spec)? {
-                ResolvedTarget::Unique {
-                    def, confidence, ..
-                } => (def, confidence),
-                other => {
-                    return emit_non_unique_target(other, rt.emit_ctx(&snap, is_fresh, &ws_root));
-                }
-            };
-            let gid = GlobalDefId {
-                crate_id: target_def.crate_id,
-                local_def: target_def.local_def,
-            };
-            let elapsed_ms;
+            enum CallsOutcome {
+                In {
+                    target_def: rsym_resolve::ResolvedDef,
+                    target_conf: ResolutionConfidence,
+                    report: rsym_resolve::IncomingCallsReport,
+                },
+                Out {
+                    target_def: rsym_resolve::ResolvedDef,
+                    target_conf: ResolutionConfidence,
+                    report: rsym_resolve::OutgoingCallsReport,
+                },
+                NonUnique(ResolvedTarget),
+            }
 
-            match direction {
-                CallDirection::In => {
-                    let report = if target_def.local_def == NESTED_FN_LOCAL_DEF {
-                        match &spec {
-                            TargetSpec::Position { file, line, col } => engine
-                                .incoming_calls_report_for_nested_at_position(
-                                    file,
-                                    *line,
-                                    *col,
-                                    &target_def,
-                                    eff_limit,
-                                )?,
-                            _ => rsym_resolve::IncomingCallsReport {
-                                calls: Vec::new(),
-                                truncated: false,
-                                incomplete: Vec::new(),
-                            },
-                        }
-                    } else {
-                        engine.incoming_calls_report_for_def_with_overlay(gid, None, eff_limit)?
+            let outcome =
+                run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
+                    let (target_def, target_conf) = match resolve_target(eng, &spec)? {
+                        ResolvedTarget::Unique {
+                            def, confidence, ..
+                        } => (def, confidence),
+                        other => return Ok(CallsOutcome::NonUnique(other)),
                     };
-                    elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    match format {
-                        OutputFormat::Agent => {
-                            let ctx = AgentCtx {
-                                snap: &snap,
-                                fresh: is_fresh,
-                                ws_root: &ws_root,
-                                max_bytes,
-                                stats: opt_stats(t0, show_stats, Some(&engine)),
-                                req_id: None,
+                    let gid = GlobalDefId {
+                        crate_id: target_def.crate_id,
+                        local_def: target_def.local_def,
+                    };
+                    match direction {
+                        CallDirection::In => {
+                            let report = if target_def.local_def == NESTED_FN_LOCAL_DEF {
+                                match &spec {
+                                    TargetSpec::Position { file, line, col } => eng
+                                        .incoming_calls_report_for_nested_at_position(
+                                            file,
+                                            *line,
+                                            *col,
+                                            &target_def,
+                                            eff_limit,
+                                        )?,
+                                    _ => rsym_resolve::IncomingCallsReport {
+                                        calls: Vec::new(),
+                                        truncated: false,
+                                        incomplete: Vec::new(),
+                                    },
+                                }
+                            } else {
+                                eng.incoming_calls_report_for_def_with_overlay(
+                                    gid, None, eff_limit,
+                                )?
                             };
-                            println!(
-                                "{}",
-                                build_calls_in_agent_json(
-                                    &ctx,
-                                    target_conf,
-                                    &target_def,
-                                    &report.calls,
-                                    report.truncated,
-                                    &report.incomplete,
-                                )
-                            );
+                            Ok(CallsOutcome::In {
+                                target_def,
+                                target_conf,
+                                report,
+                            })
                         }
-                        OutputFormat::Json => print_json(elapsed_ms, &report.calls),
-                        OutputFormat::Text => {
-                            println!("Incoming callers of {}:", def_full_path(&target_def));
-                            for c in &report.calls {
-                                println!(
-                                    "  {}  {}:{}:{}  ({})",
-                                    display_handle_or_local(
-                                        &snap,
-                                        c.caller.crate_id,
-                                        c.caller.local_def
-                                    ),
-                                    rel_path(&ws_root, &c.caller.location.file),
-                                    c.caller.location.line,
-                                    c.caller.location.col,
-                                    def_full_path(&c.caller),
-                                );
-                            }
+                        CallDirection::Out => {
+                            let report = if target_def.local_def == NESTED_FN_LOCAL_DEF {
+                                eng.outgoing_calls_report_for_nested_def(&target_def, fetch_lim)?
+                            } else {
+                                eng.outgoing_calls_report_for_def_with_overlay(
+                                    gid, None, None, fetch_lim,
+                                )?
+                            };
+                            Ok(CallsOutcome::Out {
+                                target_def,
+                                target_conf,
+                                report,
+                            })
                         }
                     }
+                })?;
+
+            let snap = opened.engine.snapshot_id();
+            let ws_root = opened.engine.workspace_root().to_owned();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match outcome {
+                CallsOutcome::NonUnique(other) => {
+                    return emit_non_unique_target(
+                        other,
+                        rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete),
+                    );
                 }
-                CallDirection::Out => {
-                    let mut report = if target_def.local_def == NESTED_FN_LOCAL_DEF {
-                        engine.outgoing_calls_report_for_nested_def(&target_def, fetch_lim)?
-                    } else {
-                        engine.outgoing_calls_report_for_def_with_overlay(
-                            gid, None, None, fetch_lim,
-                        )?
-                    };
+                CallsOutcome::In {
+                    target_def,
+                    target_conf,
+                    report,
+                } => match format {
+                    OutputFormat::Agent => {
+                        let ctx = AgentCtx {
+                            snap: &snap,
+                            fresh: opened.is_fresh,
+                            ws_root: &ws_root,
+                            max_bytes,
+                            stats: opt_stats(t0, show_stats, Some(&opened.engine)),
+                            req_id: None,
+                            extra_incomplete: &opened.compat_incomplete,
+                        };
+                        println!(
+                            "{}",
+                            build_calls_in_agent_json(
+                                &ctx,
+                                target_conf,
+                                &target_def,
+                                &report.calls,
+                                report.truncated,
+                                &report.incomplete,
+                            )
+                        );
+                    }
+                    OutputFormat::Json => print_json(elapsed_ms, &report.calls),
+                    OutputFormat::Text => {
+                        println!("Incoming callers of {}:", def_full_path(&target_def));
+                        for c in &report.calls {
+                            println!(
+                                "  {}  {}:{}:{}  ({})",
+                                display_handle_or_local(
+                                    &snap,
+                                    c.caller.crate_id,
+                                    c.caller.local_def
+                                ),
+                                rel_path(&ws_root, &c.caller.location.file),
+                                c.caller.location.line,
+                                c.caller.location.col,
+                                def_full_path(&c.caller),
+                            );
+                        }
+                    }
+                },
+                CallsOutcome::Out {
+                    target_def,
+                    target_conf,
+                    mut report,
+                } => {
                     let was_limited =
                         report.truncated || (eff_limit > 0 && report.calls.len() > eff_limit);
                     if eff_limit > 0 && report.calls.len() > eff_limit {
                         report.calls.truncate(eff_limit);
                     }
-                    elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     match format {
                         OutputFormat::Agent => {
                             let ctx = AgentCtx {
                                 snap: &snap,
-                                fresh: is_fresh,
+                                fresh: opened.is_fresh,
                                 ws_root: &ws_root,
                                 max_bytes,
-                                stats: opt_stats(t0, show_stats, Some(&engine)),
+                                stats: opt_stats(t0, show_stats, Some(&opened.engine)),
                                 req_id: None,
+                                extra_incomplete: &opened.compat_incomplete,
                             };
                             println!(
                                 "{}",
@@ -1844,32 +2257,49 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             depth,
             limit,
         } => {
-            let (spec, engine, is_fresh) = rt.open_target(&target)?;
+            let (spec, mut opened) = rt.open_target(&target)?;
             let eff_limit = rt.default_limit(limit);
-            let snap = engine.snapshot_id();
-            let ws_root = engine.workspace_root().to_owned();
 
-            let (target_def, target_conf) = match resolve_target(&engine, &spec)? {
-                ResolvedTarget::Unique {
-                    def, confidence, ..
-                } => (def, confidence),
-                other => {
-                    return emit_non_unique_target(other, rt.emit_ctx(&snap, is_fresh, &ws_root));
+            enum ImpactOutcome {
+                Report(crate::impact::ImpactReport),
+                NonUnique(ResolvedTarget),
+            }
+
+            let outcome =
+                run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
+                    let (target_def, target_conf) = match resolve_target(eng, &spec)? {
+                        ResolvedTarget::Unique {
+                            def, confidence, ..
+                        } => (def, confidence),
+                        other => return Ok(ImpactOutcome::NonUnique(other)),
+                    };
+                    let report =
+                        compute_impact(eng, &spec, &target_def, target_conf, depth, eff_limit)?;
+                    Ok(ImpactOutcome::Report(report))
+                })?;
+
+            let snap = opened.engine.snapshot_id();
+            let ws_root = opened.engine.workspace_root().to_owned();
+            let report = match outcome {
+                ImpactOutcome::Report(r) => r,
+                ImpactOutcome::NonUnique(other) => {
+                    return emit_non_unique_target(
+                        other,
+                        rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete),
+                    );
                 }
             };
-
-            let report =
-                compute_impact(&engine, &spec, &target_def, target_conf, depth, eff_limit)?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match format {
                 OutputFormat::Agent => {
                     let ctx = AgentCtx {
                         snap: &snap,
-                        fresh: is_fresh,
+                        fresh: opened.is_fresh,
                         ws_root: &ws_root,
                         max_bytes,
-                        stats: opt_stats(t0, show_stats, Some(&engine)),
+                        stats: opt_stats(t0, show_stats, Some(&opened.engine)),
                         req_id: None,
+                        extra_incomplete: &opened.compat_incomplete,
                     };
                     println!("{}", build_impact_agent_json(&ctx, &report));
                 }
@@ -1885,7 +2315,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                     "--max-bytes must be 0 (unlimited) or >= {MIN_AGENT_MAX_BYTES}"
                 )));
             }
-            let (engine, _, is_fresh) = open_engine_with_freshness(
+            let mut opened = open_engine_with_freshness_full(
                 cli.world.as_deref(),
                 cli.manifest_path.as_deref(),
                 cache_dir.as_deref(),
@@ -1894,14 +2324,14 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 format,
                 max_bytes,
             )?;
-            run_batch(&engine, is_fresh, max_bytes, show_stats)?;
+            run_batch(&mut opened, fresh_mode, max_bytes, show_stats)?;
             Ok(EXIT_OK)
         }
 
         Commands::Outline { target, pub_only } => {
             let target_path = PathBuf::from(&target);
             let is_file = target.ends_with(".rs") || target_path.is_file();
-            let (engine, _, is_fresh) = open_engine_with_freshness(
+            let mut opened = open_engine_with_freshness_full(
                 cli.world.as_deref(),
                 cli.manifest_path.as_deref(),
                 cache_dir.as_deref(),
@@ -1910,27 +2340,31 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 format,
                 max_bytes,
             )?;
-            let nodes = if is_file {
-                engine.outline_file(&target_path, pub_only)?
-            } else {
-                engine.outline_crate(&target, pub_only)?
-            };
+            let nodes =
+                run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
+                    if is_file {
+                        Ok(eng.outline_file(&target_path, pub_only)?)
+                    } else {
+                        Ok(eng.outline_crate(&target, pub_only)?)
+                    }
+                })?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match format {
                 OutputFormat::Agent => {
-                    let snap = engine.snapshot_id();
+                    let snap = opened.engine.snapshot_id();
                     let label = if is_file {
-                        rel_path(engine.workspace_root(), &target)
+                        rel_path(opened.engine.workspace_root(), &target)
                     } else {
                         target
                     };
                     let ctx = AgentCtx {
                         snap: &snap,
-                        fresh: is_fresh,
-                        ws_root: engine.workspace_root(),
+                        fresh: opened.is_fresh,
+                        ws_root: opened.engine.workspace_root(),
                         max_bytes,
-                        stats: opt_stats(t0, show_stats, Some(&engine)),
+                        stats: opt_stats(t0, show_stats, Some(&opened.engine)),
                         req_id: None,
+                        extra_incomplete: &opened.compat_incomplete,
                     };
                     println!("{}", build_outline_agent_json(&ctx, &label, &nodes));
                 }
@@ -1957,7 +2391,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             samples,
         } => {
             let t_open = Instant::now();
-            let opened = open_engine_with_freshness_full(
+            let mut opened = open_engine_with_freshness_full(
                 cli.world.as_deref(),
                 cli.manifest_path.as_deref(),
                 cache_dir.as_deref(),
@@ -1966,34 +2400,60 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 format,
                 max_bytes,
             )?;
-            let engine = opened.engine;
-            let world_path = opened.world_path;
-            let is_fresh = opened.is_fresh;
             let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-            let vp_opt = opened
-                .world_sig
-                .and_then(|sig| read_verified_world_plan_for_sig(&world_path, sig));
-            if let Some(vp) = vp_opt
-                && let Some(ref raw) = vp.host_cfg_raw
-            {
-                engine.set_world_cfg_raw(raw, vp.ws_crate_features);
-            }
-            let proc_macros_enabled = opened.proc_macros;
-            let opts = AnalysisStatsOptions {
-                crate_filter: crate_name,
-                top,
-                limit_files,
-                samples_per_reason: samples,
-                max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-                proc_macros_enabled,
-            };
-            let report = engine.analysis_stats(&opts).map_err(|e| {
-                if e.kind() == io::ErrorKind::InvalidInput {
-                    CliErr::usage(e.to_string())
-                } else {
-                    CliErr::io(e)
+            let world_path = opened.world_path.clone();
+            let attach_world_cfg = |ow: &mut OpenedWorld| {
+                if let Some(sig) = ow.world_sig
+                    && let Some(vp) = read_verified_world_plan_for_sig(&ow.world_path, sig)
+                    && let Some(ref raw) = vp.host_cfg_raw
+                {
+                    ow.engine.set_world_cfg_raw(raw, vp.ws_crate_features);
                 }
-            })?;
+            };
+            attach_world_cfg(&mut opened);
+            let run_stats_once = |ow: &OpenedWorld| {
+                let opts = AnalysisStatsOptions {
+                    crate_filter: crate_name.clone(),
+                    top,
+                    limit_files,
+                    samples_per_reason: samples,
+                    max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                    proc_macros_enabled: ow.proc_macros,
+                };
+                ow.engine.analysis_stats(&opts).map_err(|e| {
+                    if e.kind() == io::ErrorKind::InvalidInput {
+                        CliErr::usage(e.to_string())
+                    } else {
+                        CliErr::io(e)
+                    }
+                })
+            };
+            opened.engine.reset_missing_shard_count();
+            let mut report = run_stats_once(&opened)?;
+            if opened.engine.missing_shard_count() > 0 {
+                if fresh_mode == FreshMode::Check {
+                    let snap = opened.engine.snapshot_id();
+                    let msg = format!(
+                        "index incomplete at {} (missing_shard) (--fresh=check)",
+                        opened.world_path.display()
+                    );
+                    let js = (format == OutputFormat::Agent).then(|| {
+                        build_stale_json_with_reason(&snap, &snap, &msg, "missing_shard", max_bytes)
+                    });
+                    return Err(CliErr::stale(msg, js));
+                }
+                if fresh_mode == FreshMode::Auto && opened.try_repair_once() {
+                    attach_world_cfg(&mut opened);
+                    opened.engine.reset_missing_shard_count();
+                    report = run_stats_once(&opened)?;
+                    if opened.engine.missing_shard_count() > 0 {
+                        opened.mark_missing_shard();
+                    }
+                } else {
+                    opened.mark_missing_shard();
+                }
+            }
+            let is_fresh = opened.is_fresh;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match format {
                 OutputFormat::Agent => {
@@ -2001,6 +2461,9 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                     root.insert("v".to_owned(), json!(1));
                     root.insert("snapshot".to_owned(), json!(report.world.snapshot));
                     root.insert("fresh".to_owned(), json!(is_fresh));
+                    if !opened.compat_incomplete.is_empty() {
+                        root.insert("incomplete".to_owned(), json!(opened.compat_incomplete));
+                    }
                     root.insert(
                         "data".to_owned(),
                         json!({
@@ -2077,16 +2540,17 @@ struct EmitCtx<'a> {
     is_fresh: bool,
     ws_root: &'a str,
     max_bytes: usize,
+    extra_incomplete: &'a [String],
 }
 
 impl CliRuntime<'_> {
-    fn open_target(&self, target: &str) -> Result<(TargetSpec, NavEngine, bool), CliErr> {
+    fn open_target(&self, target: &str) -> Result<(TargetSpec, OpenedWorld), CliErr> {
         let spec = parse_target_spec(target).map_err(CliErr::usage)?;
         let hint_file = match &spec {
             TargetSpec::Position { file, .. } => Some(file.as_path()),
             _ => None,
         };
-        let (engine, _, is_fresh) = open_engine_with_freshness(
+        let opened = open_engine_with_freshness_full(
             self.explicit_world,
             self.explicit_manifest,
             self.explicit_cache,
@@ -2095,7 +2559,7 @@ impl CliRuntime<'_> {
             self.format,
             self.max_bytes,
         )?;
-        Ok((spec, engine, is_fresh))
+        Ok((spec, opened))
     }
 
     fn default_limit(&self, limit: Option<usize>) -> usize {
@@ -2106,13 +2570,20 @@ impl CliRuntime<'_> {
         })
     }
 
-    fn emit_ctx<'a>(&self, snap: &'a str, is_fresh: bool, ws_root: &'a str) -> EmitCtx<'a> {
+    fn emit_ctx<'a>(
+        &self,
+        snap: &'a str,
+        is_fresh: bool,
+        ws_root: &'a str,
+        extra_incomplete: &'a [String],
+    ) -> EmitCtx<'a> {
         EmitCtx {
             format: self.format,
             snap,
             is_fresh,
             ws_root,
             max_bytes: self.max_bytes,
+            extra_incomplete,
         }
     }
 }
@@ -2123,10 +2594,7 @@ fn run_def_or_hover(
     include_docs: bool,
     legacy_hover_json: bool,
 ) -> Result<u8, CliErr> {
-    let (spec, engine, is_fresh) = rt.open_target(target)?;
-    let snap = engine.snapshot_id();
-    let ws_root = engine.workspace_root().to_owned();
-    let emit = rt.emit_ctx(&snap, is_fresh, &ws_root);
+    let (spec, mut opened) = rt.open_target(target)?;
 
     // Legacy `rsym def <pos> --json` and `rsym hover <pos> --json` preserve exact schema!
     if rt.format == OutputFormat::Json
@@ -2136,14 +2604,25 @@ fn run_def_or_hover(
             col,
         } = spec
     {
-        let elapsed_ms;
         if legacy_hover_json {
-            let info = engine.hover(file, line, col)?;
-            elapsed_ms = rt.t0.elapsed().as_secs_f64() * 1000.0;
+            let info = run_query_with_shard_repair(
+                &mut opened,
+                rt.fresh_mode,
+                rt.format,
+                rt.max_bytes,
+                |engine| Ok(engine.hover(file, line, col)?),
+            )?;
+            let elapsed_ms = rt.t0.elapsed().as_secs_f64() * 1000.0;
             print_json(elapsed_ms, &info);
         } else {
-            let defs = engine.goto_def(file, line, col)?;
-            elapsed_ms = rt.t0.elapsed().as_secs_f64() * 1000.0;
+            let defs = run_query_with_shard_repair(
+                &mut opened,
+                rt.fresh_mode,
+                rt.format,
+                rt.max_bytes,
+                |engine| Ok(engine.goto_def(file, line, col)?),
+            )?;
+            let elapsed_ms = rt.t0.elapsed().as_secs_f64() * 1000.0;
             print_json(elapsed_ms, &defs);
         }
         return Ok(EXIT_OK);
@@ -2157,7 +2636,16 @@ fn run_def_or_hover(
         col,
     } = spec
     {
-        let info_opt = engine.hover(file, line, col)?;
+        let info_opt = run_query_with_shard_repair(
+            &mut opened,
+            rt.fresh_mode,
+            rt.format,
+            rt.max_bytes,
+            |eng| Ok(eng.hover(file, line, col)?),
+        )?;
+        let snap = opened.engine.snapshot_id();
+        let ws_root = opened.engine.workspace_root().to_owned();
+        let emit = rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete);
         let elapsed_ms = rt.t0.elapsed().as_secs_f64() * 1000.0;
         let Some(info) = info_opt else {
             return Ok(emit_unresolved(
@@ -2173,27 +2661,45 @@ fn run_def_or_hover(
             rt.t0,
             elapsed_ms,
             rt.show_stats,
-            Some(&engine),
+            Some(&opened.engine),
         ));
     }
 
-    match resolve_target(&engine, &spec)? {
-        ResolvedTarget::Unique {
-            def, resolution, ..
-        } => {
-            let gid = GlobalDefId {
-                crate_id: def.crate_id,
-                local_def: def.local_def,
-            };
-            let info = engine
-                .hover_for_def(gid, include_docs)
-                .unwrap_or(rsym_resolve::HoverInfo {
-                    def,
-                    doc: None,
-                    container: None,
-                    instantiated_type: None,
-                    span: None,
-                });
+    enum DefOutcome {
+        Unique(&'static str, rsym_resolve::HoverInfo),
+        NonUnique(ResolvedTarget),
+    }
+
+    let outcome =
+        run_query_with_shard_repair(&mut opened, rt.fresh_mode, rt.format, rt.max_bytes, |eng| {
+            match resolve_target(eng, &spec)? {
+                ResolvedTarget::Unique {
+                    def, resolution, ..
+                } => {
+                    let gid = GlobalDefId {
+                        crate_id: def.crate_id,
+                        local_def: def.local_def,
+                    };
+                    let info =
+                        eng.hover_for_def(gid, include_docs)
+                            .unwrap_or(rsym_resolve::HoverInfo {
+                                def,
+                                doc: None,
+                                container: None,
+                                instantiated_type: None,
+                                span: None,
+                            });
+                    Ok(DefOutcome::Unique(resolution, info))
+                }
+                other => Ok(DefOutcome::NonUnique(other)),
+            }
+        })?;
+
+    let snap = opened.engine.snapshot_id();
+    let ws_root = opened.engine.workspace_root().to_owned();
+    let emit = rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete);
+    match outcome {
+        DefOutcome::Unique(resolution, info) => {
             let elapsed_ms = rt.t0.elapsed().as_secs_f64() * 1000.0;
             Ok(emit_def_info(
                 emit,
@@ -2203,10 +2709,10 @@ fn run_def_or_hover(
                 rt.t0,
                 elapsed_ms,
                 rt.show_stats,
-                Some(&engine),
+                Some(&opened.engine),
             ))
         }
-        other => emit_non_unique_target(other, emit),
+        DefOutcome::NonUnique(other) => emit_non_unique_target(other, emit),
     }
 }
 
@@ -2266,6 +2772,7 @@ fn emit_def_info(
                 max_bytes: emit.max_bytes,
                 stats: opt_stats(t0, show_stats, engine),
                 req_id: None,
+                extra_incomplete: emit.extra_incomplete,
             };
             println!(
                 "{}",
@@ -2317,6 +2824,7 @@ fn emit_ambiguous(emit: EmitCtx<'_>, cands: &[rsym_resolve::ResolvedDef]) -> u8 
                     emit.is_fresh,
                     emit.ws_root,
                     cands,
+                    emit.extra_incomplete,
                     emit.max_bytes
                 )
             );
@@ -2359,6 +2867,7 @@ fn emit_unresolved_detail(
     candidates: &[rsym_resolve::ResolvedDef],
     incomplete: &[String],
 ) -> u8 {
+    let merged_incomplete = merge_incomplete(incomplete, emit.extra_incomplete);
     match emit.format {
         OutputFormat::Agent => {
             println!(
@@ -2370,7 +2879,7 @@ fn emit_unresolved_detail(
                     reason,
                     confidence,
                     candidates,
-                    incomplete,
+                    &merged_incomplete,
                     emit.max_bytes,
                 )
             );
@@ -2386,8 +2895,8 @@ fn emit_unresolved_detail(
             if !candidates.is_empty() {
                 obj.insert("candidates".to_owned(), json!(candidates));
             }
-            if !incomplete.is_empty() {
-                obj.insert("incomplete".to_owned(), json!(incomplete));
+            if !merged_incomplete.is_empty() {
+                obj.insert("incomplete".to_owned(), json!(merged_incomplete));
             }
             println!(
                 "{}",
@@ -2406,18 +2915,26 @@ fn emit_unresolved(emit: EmitCtx<'_>, reason: &str) -> u8 {
         OutputFormat::Agent => {
             println!(
                 "{}",
-                build_unresolved_json(emit.snap, emit.is_fresh, reason, emit.max_bytes)
+                build_unresolved_json(
+                    emit.snap,
+                    emit.is_fresh,
+                    reason,
+                    emit.extra_incomplete,
+                    emit.max_bytes
+                )
             );
         }
         OutputFormat::Json => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("resolution".to_owned(), json!("unresolved"));
+            obj.insert("snapshot".to_owned(), json!(emit.snap));
+            obj.insert("error".to_owned(), json!(reason));
+            if !emit.extra_incomplete.is_empty() {
+                obj.insert("incomplete".to_owned(), json!(emit.extra_incomplete));
+            }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({
-                    "resolution": "unresolved",
-                    "snapshot": emit.snap,
-                    "error": reason,
-                }))
-                .unwrap_or_default()
+                serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_default()
             );
         }
         OutputFormat::Text => {
@@ -2690,11 +3207,359 @@ fn resolve_workspace_manifest(explicit: Option<PathBuf>) -> io::Result<PathBuf> 
     })
 }
 
+#[derive(Serialize)]
+struct IndexStatusCliReport {
+    rsym_version: &'static str,
+    git_commit: &'static str,
+    build_target: &'static str,
+    plan_version: u32,
+    plan_bin_version: u32,
+    stamp_version: u32,
+    pm_cache_version: u32,
+    status: &'static str,
+    reason: &'static str,
+    reason_detail: String,
+    last_built_unix_secs: Option<u64>,
+    #[serde(flatten)]
+    index: IndexStatusInfo,
+    cache: CacheInfo,
+}
+
+fn resolve_cache_context(
+    explicit_world: Option<&Path>,
+    explicit_manifest: Option<&Path>,
+    explicit_cache: Option<&Path>,
+) -> io::Result<(PathBuf, PathBuf, Option<PathBuf>, PathBuf)> {
+    let cwd = std::env::current_dir()?;
+    let (world_path, manifest_opt) =
+        match resolve_world_and_manifest(explicit_world, explicit_manifest, None) {
+            Some(pair) => pair,
+            None => (default_world_path(&cwd), None),
+        };
+    let ws_root = if let Some(ref m) = manifest_opt {
+        m.parent().unwrap_or(&cwd).to_path_buf()
+    } else {
+        let rr = rsym_root_dir_for(&world_path);
+        if rr.file_name() == Some(OsStr::new(".rsym"))
+            && let Some(parent) = rr.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            parent.to_path_buf()
+        } else {
+            cwd
+        }
+    };
+    let shards_dir = explicit_cache
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_global_shards_dir);
+    Ok((ws_root, world_path, manifest_opt, shards_dir))
+}
+
+fn format_mib(bytes: u64) -> String {
+    format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+#[cold]
+fn run_index_status(
+    explicit_world: Option<&Path>,
+    explicit_manifest: Option<&Path>,
+    explicit_cache: Option<&Path>,
+    format: OutputFormat,
+    max_bytes: usize,
+    t0: Instant,
+) -> Result<u8, CliErr> {
+    let (ws_root, world_path, manifest_opt, shards_dir) =
+        resolve_cache_context(explicit_world, explicit_manifest, explicit_cache)?;
+    let eff_cfg = resolve_query_effective_config(&world_path, manifest_opt.as_deref());
+    let expected_include_std = manifest_opt.as_ref().map(|_| eff_cfg.include_std);
+    let expected_cargo_cfg = manifest_opt.as_ref().map(|_| &eff_cfg.cargo_cfg);
+
+    let index_info = inspect_index_status(
+        &ws_root,
+        &world_path,
+        manifest_opt.as_deref(),
+        expected_include_std,
+        false,
+        expected_cargo_cfg,
+        false,
+    );
+    let cache_info = inspect_cache_info(
+        &ws_root,
+        &world_path,
+        &shards_dir,
+        None,
+        manifest_opt.as_deref(),
+        expected_include_std,
+        expected_cargo_cfg,
+    );
+    let payload = IndexStatusCliReport {
+        rsym_version: env!("CARGO_PKG_VERSION"),
+        git_commit: env!("RSYM_GIT_COMMIT"),
+        build_target: env!("RSYM_BUILD_TARGET"),
+        plan_version: PLAN_VERSION,
+        plan_bin_version: PLAN_BIN_VERSION,
+        stamp_version: STAMP_VERSION,
+        pm_cache_version: PM_CACHE_VERSION,
+        status: index_info.compatibility.status.status_label(),
+        reason: index_info.compatibility.status.reason_code(),
+        reason_detail: index_info.compatibility.reason_detail.clone(),
+        last_built_unix_secs: cache_info.last_built_unix_secs,
+        index: index_info,
+        cache: cache_info,
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match format {
+        OutputFormat::Json => print_json(elapsed_ms, &payload),
+        OutputFormat::Agent => {
+            let val = json!({
+                "v": 1,
+                "data": payload,
+            });
+            println!("{}", enforce_max_bytes(val, max_bytes));
+        }
+        OutputFormat::Text => {
+            println!(
+                "rsym {} ({}) | format=v{FORMAT_VERSION} semantic=v{SEMANTIC_VERSION} plan=v{PLAN_VERSION}/bin=v{PLAN_BIN_VERSION} stamp=v{STAMP_VERSION} pm_cache=v{PM_CACHE_VERSION} ({})",
+                payload.rsym_version, payload.git_commit, payload.index.compat_dir
+            );
+            println!("Workspace      : {}", payload.index.ws_root.display());
+            println!("Index          : {}", payload.index.world_path.display());
+            println!(
+                "Status         : {} ({}) — {}",
+                payload.status, payload.reason, payload.reason_detail
+            );
+            if let Some(ts) = payload.last_built_unix_secs {
+                println!("Last built     : {ts} (unix secs)");
+            } else {
+                println!("Last built     : never");
+            }
+            if let (Some(total), Some(ws_c), Some(ws_f), Some(wb)) = (
+                payload.index.crates_total,
+                payload.index.ws_crates,
+                payload.index.ws_files,
+                payload.index.world_bytes,
+            ) {
+                println!(
+                    "Snapshot       : {} crates ({} workspace, {} files) | world.ridx = {}",
+                    total,
+                    ws_c,
+                    ws_f,
+                    format_mib(wb)
+                );
+            }
+            println!(
+                "WS shards      : {} total ({}) | {} referenced, {} reclaimable ({}) | {} lock(s)",
+                payload.cache.ws_shards_total,
+                format_mib(payload.cache.ws_shards_bytes),
+                payload.cache.ws_shards_referenced,
+                payload.cache.ws_shards_reclaimable,
+                format_mib(payload.cache.ws_shards_reclaimable_bytes),
+                payload.cache.ws_lock_files
+            );
+            if !payload.cache.inactive_version_dirs.is_empty()
+                || payload.cache.legacy_root_bytes > 0
+            {
+                let inactive_bytes: u64 = payload
+                    .cache
+                    .inactive_version_dirs
+                    .iter()
+                    .map(|d| d.bytes)
+                    .sum();
+                println!(
+                    "Other versions : {} inactive dir(s) ({}), legacy root = {}",
+                    payload.cache.inactive_version_dirs.len(),
+                    format_mib(inactive_bytes),
+                    format_mib(payload.cache.legacy_root_bytes)
+                );
+            }
+            println!(
+                "Global CAS     : {} total ({}) | {} referenced by workspace | {} lock(s) [{}]",
+                payload.cache.global_shards_total,
+                format_mib(payload.cache.global_shards_bytes),
+                payload.cache.global_shards_referenced_by_ws,
+                payload.cache.global_lock_files,
+                payload.cache.global_shards_dir.display()
+            );
+            println!(
+                "Proc-macro     : {} file(s) ({}) [{}]",
+                payload.cache.pm_cache_files,
+                format_mib(payload.cache.pm_cache_bytes),
+                payload.cache.pm_cache_dir.display()
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+#[cold]
+fn run_cache_info_cmd(
+    explicit_world: Option<&Path>,
+    explicit_manifest: Option<&Path>,
+    explicit_cache: Option<&Path>,
+    format: OutputFormat,
+    max_bytes: usize,
+    t0: Instant,
+) -> Result<u8, CliErr> {
+    let (ws_root, world_path, manifest_opt, shards_dir) =
+        resolve_cache_context(explicit_world, explicit_manifest, explicit_cache)?;
+    let eff_cfg = resolve_query_effective_config(&world_path, manifest_opt.as_deref());
+    let expected_include_std = manifest_opt.as_ref().map(|_| eff_cfg.include_std);
+    let expected_cargo_cfg = manifest_opt.as_ref().map(|_| &eff_cfg.cargo_cfg);
+
+    let info = inspect_cache_info(
+        &ws_root,
+        &world_path,
+        &shards_dir,
+        None,
+        manifest_opt.as_deref(),
+        expected_include_std,
+        expected_cargo_cfg,
+    );
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match format {
+        OutputFormat::Json => print_json(elapsed_ms, &info),
+        OutputFormat::Agent => {
+            let val = json!({
+                "v": 1,
+                "data": info,
+            });
+            println!("{}", enforce_max_bytes(val, max_bytes));
+        }
+        OutputFormat::Text => {
+            println!("Workspace      : {}", info.ws_root.display());
+            println!(
+                "Active index   : {} ({}, {})",
+                info.active_world_path.display(),
+                info.compat_dir_name,
+                format_mib(info.world_bytes)
+            );
+            println!(
+                "Compatibility  : {} ({}) — {}",
+                info.compatibility.status.status_label(),
+                info.compatibility.status.reason_code(),
+                info.compatibility.reason_detail
+            );
+            if let Some(ts) = info.last_built_unix_secs {
+                println!("Last built     : {ts} (unix secs)");
+            }
+            println!(
+                "WS shards      : {} total ({}) | {} referenced, {} reclaimable ({}) | {} lock(s)",
+                info.ws_shards_total,
+                format_mib(info.ws_shards_bytes),
+                info.ws_shards_referenced,
+                info.ws_shards_reclaimable,
+                format_mib(info.ws_shards_reclaimable_bytes),
+                info.ws_lock_files
+            );
+            if !info.inactive_version_dirs.is_empty() {
+                println!("Inactive dirs  :");
+                for d in &info.inactive_version_dirs {
+                    println!(
+                        "  - {} ({} files, {}) [{}]",
+                        d.name,
+                        d.files,
+                        format_mib(d.bytes),
+                        d.path.display()
+                    );
+                }
+            }
+            if info.legacy_root_bytes > 0 {
+                println!(
+                    "Legacy root    : {} (pre-v1 artifacts in {})",
+                    format_mib(info.legacy_root_bytes),
+                    info.rsym_root.display()
+                );
+            }
+            println!(
+                "Global CAS     : {} total ({}) | {} referenced by workspace | {} lock(s) [{}]",
+                info.global_shards_total,
+                format_mib(info.global_shards_bytes),
+                info.global_shards_referenced_by_ws,
+                info.global_lock_files,
+                info.global_shards_dir.display()
+            );
+            println!(
+                "Proc-macro     : {} file(s) ({}) [{}]",
+                info.pm_cache_files,
+                format_mib(info.pm_cache_bytes),
+                info.pm_cache_dir.display()
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+#[cold]
+fn run_cache_gc_cmd(
+    explicit_world: Option<&Path>,
+    explicit_manifest: Option<&Path>,
+    explicit_cache: Option<&Path>,
+    opts: GcOptions,
+    format: OutputFormat,
+    max_bytes: usize,
+    t0: Instant,
+) -> Result<u8, CliErr> {
+    let (_ws_root, world_path, _manifest_opt, shards_dir) =
+        resolve_cache_context(explicit_world, explicit_manifest, explicit_cache)?;
+    let report: GcReport = run_cache_gc(&world_path, &shards_dir, None, &opts)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match format {
+        OutputFormat::Json => print_json(elapsed_ms, &report),
+        OutputFormat::Agent => {
+            let val = json!({
+                "v": 1,
+                "data": report,
+            });
+            println!("{}", enforce_max_bytes(val, max_bytes));
+        }
+        OutputFormat::Text => {
+            let mode = if report.dry_run {
+                "Cache GC dry-run (no files deleted)"
+            } else {
+                "Cache GC complete"
+            };
+            println!("{mode}:");
+            println!(
+                "  WS shards     : {} removed ({}) | {} lock(s) removed | {} active protected",
+                report.ws_shards_removed,
+                format_mib(report.ws_shards_bytes_freed),
+                report.ws_locks_removed,
+                report.protected_active_shards
+            );
+            if report.inactive_dirs_removed > 0 || report.legacy_files_removed > 0 {
+                println!(
+                    "  Old versions  : {} inactive dir(s) ({}), {} legacy file(s) ({})",
+                    report.inactive_dirs_removed,
+                    format_mib(report.inactive_dirs_bytes_freed),
+                    report.legacy_files_removed,
+                    format_mib(report.legacy_bytes_freed)
+                );
+            }
+            if opts.include_global || opts.max_bytes.is_some() || opts.max_age_secs.is_some() {
+                println!(
+                    "  Global CAS    : {} shard(s) ({}), {} lock(s) | pm-cache: {} file(s) ({})",
+                    report.global_shards_removed,
+                    format_mib(report.global_shards_bytes_freed),
+                    report.global_locks_removed,
+                    report.pm_cache_removed,
+                    format_mib(report.pm_cache_bytes_freed)
+                );
+            }
+            println!(
+                "  Total freed   : {} ({} bytes)",
+                format_mib(report.total_bytes_freed),
+                report.total_bytes_freed
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
 fn resolve_workspace_manifest_opt(
     explicit: Option<&Path>,
     hint_file: Option<&Path>,
     existing_world: Option<&Path>,
-    explicit_world_passed: bool,
+    explicit_world: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(p) = explicit {
         let m = if p.is_dir() {
@@ -2711,28 +3576,13 @@ fn resolve_workspace_manifest_opt(
         if m.is_file() {
             return Some(rsym_store::canonicalize_clean(&m));
         }
+        return None;
     }
-    if let Some(wp) = existing_world {
-        if let Some(rsym_dir) = wp.parent()
-            && rsym_dir.file_name().and_then(|s| s.to_str()) == Some(".rsym")
-            && let Some(ws_dir) = rsym_dir.parent()
-        {
-            let m = ws_dir.join("Cargo.toml");
-            if m.is_file() {
-                return Some(m);
-            }
-            let rp = ws_dir.join("rust-project.json");
-            if rp.is_file() {
-                return Some(rp);
-            }
-        }
-        // For custom `--world /path/to/custom/world.ridx` (outside `<ws>/.rsym/`),
-        // read the world's own recorded `workspace_root` rather than falling back to an
-        // unrelated CWD manifest (which would let `--fresh=auto` overwrite a foreign world).
-        if let Ok(world) = rsym_store::MmapWorld::open(wp) {
-            let ws_root = world.workspace_root();
-            if !ws_root.is_empty() {
-                let ws_dir = Path::new(ws_root);
+
+    if let Some(wp) = existing_world.or(explicit_world) {
+        let rsym_dir = rsym_root_dir_for(wp);
+        if rsym_dir.file_name() == Some(OsStr::new(".rsym")) {
+            if let Some(ws_dir) = rsym_dir.parent() {
                 let m = ws_dir.join("Cargo.toml");
                 if m.is_file() {
                     return Some(rsym_store::canonicalize_clean(&m));
@@ -2742,11 +3592,36 @@ fn resolve_workspace_manifest_opt(
                     return Some(rsym_store::canonicalize_clean(&rp));
                 }
             }
+            // The world lives inside `<ws>/.rsym/...` whose manifest was removed/moved away:
+            // NEVER fall back to an unrelated ancestor or CWD manifest!
+            if wp.exists() || explicit_world.is_some() {
+                return None;
+            }
         }
-        if explicit_world_passed {
-            return None;
+        // For custom `--world /path/to/custom/world.ridx` (outside `<ws>/.rsym/`),
+        // read the world's own recorded `workspace_root` rather than falling back to an
+        // unrelated CWD manifest (which would let `--fresh=auto` overwrite a foreign world).
+        if wp.is_file() {
+            if let Ok(world) = rsym_store::MmapWorld::open(wp) {
+                let ws_root = world.workspace_root();
+                if !ws_root.is_empty() {
+                    let ws_dir = Path::new(ws_root);
+                    let m = ws_dir.join("Cargo.toml");
+                    if m.is_file() {
+                        return Some(rsym_store::canonicalize_clean(&m));
+                    }
+                    let rp = ws_dir.join("rust-project.json");
+                    if rp.is_file() {
+                        return Some(rsym_store::canonicalize_clean(&rp));
+                    }
+                }
+            }
+            if explicit_world.is_some() {
+                return None;
+            }
         }
     }
+
     if let Some(f) = hint_file {
         let abs = if f.is_absolute() {
             f.to_path_buf()
@@ -2822,7 +3697,9 @@ fn find_world_path(explicit: Option<&Path>, hint_file: Option<&Path>) -> io::Res
     for root in search_roots {
         let mut cur = root.as_path();
         loop {
-            let candidate = cur.join(".rsym").join("world.ridx");
+            // Look ONLY for this binary's version-isolated `.rsym/f<F>-s<S>/world.ridx` so we
+            // never silently clobber legacy `.rsym/world.ridx` or another version's directory.
+            let candidate = default_world_path(cur);
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -2835,7 +3712,10 @@ fn find_world_path(explicit: Option<&Path>, hint_file: Option<&Path>) -> io::Res
 
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "no `.rsym/world.ridx` found in current or parent directories; run `rsym index` first",
+        format!(
+            "no `.rsym/{}/world.ridx` found in current or parent directories; run `rsym index` first",
+            compat_dir_name()
+        ),
     ))
 }
 
@@ -2876,34 +3756,6 @@ mod tests {
     }
 
     #[test]
-    fn detect_stamp_include_std_handles_v4_and_legacy() {
-        let dir = std::env::temp_dir().join(format!("rsym-cli-stamp-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let world = dir.join("world.ridx");
-        let stamp = dir.join("world.ridx.stamp");
-
-        fs::write(
-            &stamp,
-            "RSYM_STAMP_V4 4 2 0 0 100 1 2 default 0123456789abcdef\n",
-        )
-        .unwrap();
-        assert_eq!(detect_stamp_include_std(&world), Some(false));
-
-        fs::write(
-            &stamp,
-            "RSYM_STAMP_V4 4 2 1 0 100 1 2 default 0123456789abcdef\n",
-        )
-        .unwrap();
-        assert_eq!(detect_stamp_include_std(&world), Some(true));
-
-        fs::write(&stamp, "RSYM_STAMP_V3 4 0 0 100 1 2 default\n").unwrap();
-        assert_eq!(detect_stamp_include_std(&world), Some(false));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn is_rsym_lsp_argv0_detects_unix_and_windows_paths() {
         assert!(is_rsym_lsp_argv0(OsStr::new("rsym-lsp")));
         assert!(is_rsym_lsp_argv0(OsStr::new("/usr/local/bin/rsym-lsp")));
@@ -2915,12 +3767,13 @@ mod tests {
     }
 
     #[test]
-    fn parsed_stamp_single_read_binds_to_opened_world_generation() {
-        let dir = std::env::temp_dir().join(format!("rsym-cli-bound-stamp-{}", std::process::id()));
+    fn open_world_bound_once_verifies_generation_and_missing_manifest() {
+        let dir =
+            std::env::temp_dir().join(format!("rsym-cli-bound-compat-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
         let shards = dir.join("shards");
-        let world_path = ws.join(".rsym/world.ridx");
+        let world_path = default_world_path(&ws);
         fs::create_dir_all(ws.join("src")).unwrap();
         let manifest = ws.join("Cargo.toml");
         let lib_rs = ws.join("src/lib.rs");
@@ -2934,40 +3787,54 @@ mod tests {
         let opts = IndexOptions {
             manifest_path: manifest.clone(),
             world_path: world_path.clone(),
-            shards_dir: shards,
+            shards_dir: shards.clone(),
             include_std: false,
             threads: 2,
             allow_proc_macros: false,
             cargo_cfg: CargoConfig::default(),
         };
-        index_workspace(&opts).unwrap();
+        index_workspace_with_config_source(&opts, ConfigIntentSource::ExplicitCli).unwrap();
 
-        assert_eq!(detect_stamp_proc_macros(&world_path), Some(false));
-        let opened = open_world_bound_once(&world_path, Some(&manifest)).unwrap();
+        let eff = resolve_query_effective_config(&world_path, Some(&manifest));
+        assert!(!eff.include_std);
+        let BoundOpen::Opened(opened, _) =
+            open_world_bound_once(&world_path, Some(&manifest), Some(&ws), &eff, &shards).unwrap()
+        else {
+            panic!("expected Opened");
+        };
         assert!(opened.is_fresh, "freshly indexed world must bind as fresh");
         assert_eq!(opened.world_sig, world_file_sig(&world_path));
         assert!(!opened.include_std);
         assert!(!opened.proc_macros);
+        assert!(opened.compat_incomplete.is_empty());
 
-        // Mismatched world_sig (e.g. concurrent generation B) MUST fail single-read stamp check.
-        let stamp = ParsedStamp::read(&world_path).unwrap();
-        let fake_other_sig = (opened.world_sig.unwrap().0 + 1, 0, 0);
+        // Missing manifest (`None`) must NEVER report `is_fresh = true`!
+        let BoundOpen::Opened(unverifiable, _) =
+            open_world_bound_once(&world_path, None, None, &eff, &shards).unwrap()
+        else {
+            panic!("expected readable Opened when manifest is None");
+        };
         assert!(
-            !stamp.is_fresh_for_world_sig(
-                &world_path,
-                fake_other_sig,
-                &manifest,
-                false,
-                false,
-                &CargoConfig::default(),
-            ),
-            "stamp bound to generation A must reject generation B world_sig"
+            !unverifiable.is_fresh,
+            "missing manifest must never report fresh = true"
+        );
+        assert!(
+            unverifiable
+                .compat_incomplete
+                .iter()
+                .any(|s| s == "missing_manifest"),
+            "missing manifest must report missing_manifest: {:?}",
+            unverifiable.compat_incomplete
         );
 
         // Modifying source invalidates freshness on the exact bound world.
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&lib_rs, "pub fn alpha() -> u32 { 2 }\npub fn beta() {}\n").unwrap();
-        let stale = open_world_bound_once(&world_path, Some(&manifest)).unwrap();
+        let BoundOpen::Opened(stale, _) =
+            open_world_bound_once(&world_path, Some(&manifest), Some(&ws), &eff, &shards).unwrap()
+        else {
+            panic!("expected Opened");
+        };
         assert!(
             !stale.is_fresh,
             "modified workspace source must report stale"

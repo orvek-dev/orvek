@@ -1,10 +1,10 @@
-//! Zero-copy `MmapWorld` reader for merged `world.ridx` (v4) + lazy `ShardCache` manager.
+//! Zero-copy `MmapWorld` reader for merged `world.ridx` (v1) + lazy `ShardCache` manager.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use fst::Map;
 use memmap2::Mmap;
@@ -16,6 +16,57 @@ use crate::format::{
     read_pool_str, unpack_sym_target, validate_section,
 };
 use crate::shard::MmapShard;
+
+/// Lightweight metadata extracted from `world.ridx` header + trailing checksum without `mmap`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldHeaderInfo {
+    pub format_version: u32,
+    pub semantic_version: u32,
+    pub byte_len: u64,
+    pub checksum: [u8; 32],
+}
+
+/// Inspect a `world.ridx` file's header and trailing 32-byte checksum without memory-mapping
+/// the full file. Validates `WORLD_MAGIC` and minimum file length, but does NOT fail on
+/// `format_version` or `semantic_version` mismatches so callers can distinguish
+/// `BinaryFormatMismatch` from `SemanticVersionMismatch`.
+pub fn inspect_world_header(path: &Path) -> io::Result<WorldHeaderInfo> {
+    let data_path = crate::io_util::resolve_world_data_path(path);
+    let mut file = File::open(&data_path)?;
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "world.ridx is not a regular file",
+        ));
+    }
+    let byte_len = md.len();
+    let hdr_sz = std::mem::size_of::<WorldHeader>();
+    if byte_len < (hdr_sz + 32) as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "world.ridx too short",
+        ));
+    }
+    let mut hdr_buf = [0u8; std::mem::size_of::<WorldHeader>()];
+    file.read_exact(&mut hdr_buf)?;
+    let header: WorldHeader = bytemuck::pod_read_unaligned(&hdr_buf);
+    if header.magic != WORLD_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad world.ridx magic",
+        ));
+    }
+    file.seek(SeekFrom::Start(byte_len - 32))?;
+    let mut checksum = [0u8; 32];
+    file.read_exact(&mut checksum)?;
+    Ok(WorldHeaderInfo {
+        format_version: header.version,
+        semantic_version: header.semantic_version,
+        byte_len,
+        checksum,
+    })
+}
 
 /// Owned memory-mapped `world.ridx` super-index (`fd` closed immediately after `mmap`).
 pub struct MmapWorld {
@@ -323,6 +374,16 @@ impl MmapWorld {
     #[inline]
     pub fn header(&self) -> &WorldHeader {
         &self.header
+    }
+
+    #[inline]
+    pub fn format_version(&self) -> u32 {
+        self.header.version
+    }
+
+    #[inline]
+    pub fn semantic_version(&self) -> u32 {
+        self.header.semantic_version
     }
 
     #[inline]
@@ -724,6 +785,8 @@ pub struct ShardCache {
     /// Exact count of currently cached evictable external shards (updated strictly under `shards` write lock).
     external_count: AtomicUsize,
     max_external_shards: usize,
+    missing_shard_count: AtomicU64,
+    last_missing: Mutex<Option<(u16, PathBuf)>>,
 }
 
 impl ShardCache {
@@ -739,6 +802,24 @@ impl ShardCache {
             access_clock: AtomicU64::new(1),
             external_count: AtomicUsize::new(0),
             max_external_shards,
+            missing_shard_count: AtomicU64::new(0),
+            last_missing: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn missing_shard_count(&self) -> u64 {
+        self.missing_shard_count.load(Ordering::Relaxed)
+    }
+
+    pub fn last_missing_shard(&self) -> Option<(u16, PathBuf)> {
+        self.last_missing.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn reset_missing_shard_count(&self) {
+        self.missing_shard_count.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = self.last_missing.lock() {
+            *g = None;
         }
     }
 
@@ -769,8 +850,18 @@ impl ShardCache {
             entry.last_used.store(tick, Ordering::Relaxed);
             return Some(Arc::clone(&entry.shard));
         }
+        let expected_blake3 = self.world.crates().get(crate_id as usize)?.crate_blake3;
         let path = self.world.shard_path_for(crate_id)?;
-        let shard = Arc::new(MmapShard::open(&path).ok()?);
+        let shard = match MmapShard::open(&path) {
+            Ok(s) if s.view().header().crate_blake3 == expected_blake3 => Arc::new(s),
+            Ok(_) | Err(_) => {
+                self.missing_shard_count.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut g) = self.last_missing.lock() {
+                    *g = Some((crate_id, path));
+                }
+                return None;
+            }
+        };
         let mut evicted: Option<Arc<MmapShard>> = None;
         let ret = if let Ok(mut guard) = self.shards.write() {
             let tick = self.access_clock.fetch_add(1, Ordering::Relaxed);
@@ -891,7 +982,7 @@ mod tests {
             num_global_impls: 0,
             num_ident_keys: 0,
             num_crate_deps: 0,
-            _pad: 0,
+            semantic_version: crate::format::SEMANTIC_VERSION,
             ws_root_off: 0,
             shards_dir_off: 0,
             crates_off: hdr_sz,
@@ -1093,7 +1184,7 @@ mod tests {
             num_global_impls: 0,
             num_ident_keys: 0,
             num_crate_deps: 0,
-            _pad: 0,
+            semantic_version: crate::format::SEMANTIC_VERSION,
             ws_root_off,
             shards_dir_off,
             crates_off: crates_off as u32,
@@ -1191,7 +1282,98 @@ mod tests {
         // Re-loading after idle purge accurately tracks `external_count` again.
         assert!(cache.get_shard(2).is_some());
         assert_eq!(cache.external_count.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.missing_shard_count(), 0);
+        assert!(cache.last_missing_shard().is_none());
+
+        // Deleting an uncached external shard increments missing_shard_count and records its path.
+        let shard3_path = cache.world().shard_path_for(3).unwrap();
+        fs::remove_file(&shard3_path).unwrap();
+        assert!(cache.get_shard(3).is_none());
+        assert_eq!(cache.missing_shard_count(), 1);
+        assert_eq!(cache.last_missing_shard(), Some((3, shard3_path.clone())));
+        cache.reset_missing_shard_count();
+        assert_eq!(cache.missing_shard_count(), 0);
+        assert!(cache.last_missing_shard().is_none());
+
+        // Replacing an uncached shard with another valid shard (wrong crate_blake3) also rejects & records.
+        let shard4_path = cache.world().shard_path_for(4).unwrap();
+        fs::copy(&shard4_path, &shard3_path).unwrap();
+        assert!(cache.get_shard(3).is_none());
+        assert_eq!(cache.missing_shard_count(), 1);
+        assert_eq!(cache.last_missing_shard(), Some((3, shard3_path)));
+        cache.reset_missing_shard_count();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_world_header_distinguishes_format_and_semantic_versions() {
+        let valid = minimal_valid_world_bytes();
+        let hdr_sz = std::mem::size_of::<WorldHeader>();
+
+        // 1. Valid v1/s1 world
+        let p_ok = write_tmp("inspect-ok", &valid);
+        let info = inspect_world_header(&p_ok).expect("inspect valid world");
+        assert_eq!(info.format_version, FORMAT_VERSION);
+        assert_eq!(info.semantic_version, crate::format::SEMANTIC_VERSION);
+        assert_eq!(info.byte_len, valid.len() as u64);
+        assert_eq!(info.checksum, valid[valid.len() - 32..]);
+        let _ = fs::remove_file(&p_ok);
+
+        // 2. Semantic version mismatch: inspect succeeds with exact version, MmapWorld::open STILL succeeds!
+        let mut sem_mismatch = valid.clone();
+        {
+            let hdr: &mut WorldHeader = bytemuck::from_bytes_mut(&mut sem_mismatch[..hdr_sz]);
+            hdr.semantic_version = crate::format::SEMANTIC_VERSION + 7;
+        }
+        let p_sem = write_tmp("inspect-sem", &sem_mismatch);
+        let sem_info = inspect_world_header(&p_sem).expect("inspect semantic mismatch");
+        assert_eq!(sem_info.format_version, FORMAT_VERSION);
+        assert_eq!(
+            sem_info.semantic_version,
+            crate::format::SEMANTIC_VERSION + 7
+        );
+        let w_sem = MmapWorld::open(&p_sem)
+            .expect("MmapWorld::open must allow semantic mismatch for --fresh allow");
+        assert_eq!(
+            w_sem.semantic_version(),
+            crate::format::SEMANTIC_VERSION + 7
+        );
+        let _ = fs::remove_file(&p_sem);
+
+        // 3. Binary format mismatch: inspect succeeds with exact version, MmapWorld::open rejects!
+        let mut fmt_mismatch = valid.clone();
+        {
+            let hdr: &mut WorldHeader = bytemuck::from_bytes_mut(&mut fmt_mismatch[..hdr_sz]);
+            hdr.version = FORMAT_VERSION + 3;
+        }
+        let p_fmt = write_tmp("inspect-fmt", &fmt_mismatch);
+        let fmt_info = inspect_world_header(&p_fmt).expect("inspect format mismatch");
+        assert_eq!(fmt_info.format_version, FORMAT_VERSION + 3);
+        assert!(MmapWorld::open(&p_fmt).is_err());
+        let _ = fs::remove_file(&p_fmt);
+
+        // 4. Windows pointer-indirected snapshot resolves seamlessly in inspect_world_header.
+        let p_snap = write_tmp("inspect-ptr-snap", &valid);
+        let p_ptr = p_snap.with_file_name(format!(
+            "rsym-world-ptr-{}-{}.ridx",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let snap_name = p_snap.file_name().unwrap().to_str().unwrap();
+        fs::write(&p_ptr, format!("RSYM_PTR\n{snap_name}\n")).unwrap();
+        let ptr_info = inspect_world_header(&p_ptr).expect("inspect pointer-indirected world");
+        assert_eq!(ptr_info.format_version, FORMAT_VERSION);
+        assert_eq!(ptr_info.semantic_version, crate::format::SEMANTIC_VERSION);
+        assert_eq!(ptr_info.byte_len, valid.len() as u64);
+        let _ = fs::remove_file(&p_ptr);
+        let _ = fs::remove_file(&p_snap);
+
+        // 5. Bad magic: inspect rejects as InvalidData
+        let mut bad_magic = valid;
+        bad_magic[0] = b'X';
+        let p_magic = write_tmp("inspect-magic", &bad_magic);
+        assert!(inspect_world_header(&p_magic).is_err());
+        let _ = fs::remove_file(&p_magic);
     }
 }

@@ -1651,22 +1651,23 @@ fn stamp_v4_semantic_version_toolchain_and_cas_invalidation() {
     index_workspace(&opts).expect("index ver_demo");
     assert!(is_world_fresh(&opts.world_path, &opts.manifest_path, false));
 
-    // 1. Verify exact 10-field RSYM_STAMP_V4 header.
+    // 1. Verify exact 10-field RSYM_STAMP_V1 header.
     let stamp_path = world_stamp_path(&opts.world_path);
     let orig_stamp = fs::read_to_string(&stamp_path).expect("read stamp");
     let mut lines = orig_stamp.lines();
     let hdr = lines.next().expect("stamp header");
     let rest: String = lines.map(|l| format!("{l}\n")).collect();
     let parts: Vec<&str> = hdr.split_whitespace().collect();
-    assert_eq!(parts.len(), 10, "expected 10-field V4 header: {parts:?}");
-    assert_eq!(parts[0], "RSYM_STAMP_V4");
+    assert_eq!(parts.len(), 10, "expected 10-field V1 header: {parts:?}");
+    assert_eq!(parts[0], STAMP_MAGIC);
+    assert_eq!(parts[0], "RSYM_STAMP_V1");
     assert_eq!(parts[1], FORMAT_VERSION.to_string());
     assert_eq!(parts[2], SEMANTIC_VERSION.to_string());
     assert_eq!(parts[3], "0");
     assert_eq!(parts[8], "default");
     assert_eq!(parts[9].len(), 16, "toolchain_fp must be 16 hex chars");
 
-    // 2. Reject legacy RSYM_STAMP_V2 and RSYM_STAMP_V3 unconditionally.
+    // 2. Reject legacy RSYM_STAMP_V2, RSYM_STAMP_V3, and RSYM_STAMP_V4 unconditionally.
     let v2_hdr = format!(
         "RSYM_STAMP_V2 {} 0 0 {} {} {}\n",
         FORMAT_VERSION, parts[5], parts[6], parts[7]
@@ -1685,6 +1686,16 @@ fn stamp_v4_semantic_version_toolchain_and_cas_invalidation() {
     assert!(
         !is_world_fresh(&opts.world_path, &opts.manifest_path, false),
         "legacy RSYM_STAMP_V3 must be rejected as stale"
+    );
+
+    let v4_hdr = format!(
+        "RSYM_STAMP_V4 4 14 0 0 {} {} {} default {}\n",
+        parts[5], parts[6], parts[7], parts[9]
+    );
+    fs::write(&stamp_path, format!("{v4_hdr}{rest}")).unwrap();
+    assert!(
+        !is_world_fresh(&opts.world_path, &opts.manifest_path, false),
+        "legacy RSYM_STAMP_V4 must be rejected as stale"
     );
 
     // 3. Reject mismatched SEMANTIC_VERSION.

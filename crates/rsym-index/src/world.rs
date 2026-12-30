@@ -17,9 +17,9 @@ use fst::{MapBuilder, Streamer};
 use rsym_cfg::CfgOptions;
 use rsym_store::{
     DefKind, DefRecord, FILE_FLAG_UNATTACHED, FORMAT_VERSION, ImplRecord, MmapShard, MmapWorld,
-    ShardFileEntry, ShardSliceView, SiblingModRebinds, StringPoolBuilder, WORLD_MAGIC,
-    WorldCrateDep, WorldCrateEntry, WorldHeader, WsFileEntry, WsFnSpan, align_up, decode_varint,
-    encode_varint, hash64_str, pack_sym_target, publish_world_atomic, unpack_kind,
+    SEMANTIC_VERSION, ShardFileEntry, ShardSliceView, SiblingModRebinds, StringPoolBuilder,
+    WORLD_MAGIC, WorldCrateDep, WorldCrateEntry, WorldHeader, WsFileEntry, WsFnSpan, align_up,
+    decode_varint, encode_varint, hash64_str, pack_sym_target, publish_world_atomic, unpack_kind,
     unpack_sym_target,
 };
 use rustc_hash::FxHashMap;
@@ -1339,7 +1339,7 @@ fn write_world_sections(world_path: &Path, sec: WorldSections<'_>) -> io::Result
         num_global_impls: global_impls.len() as u32,
         num_ident_keys: ident_hashes.len() as u32,
         num_crate_deps: crate_deps.len() as u32,
-        _pad: 0,
+        semantic_version: SEMANTIC_VERSION,
         ws_root_off,
         shards_dir_off,
         crates_off,
@@ -3078,6 +3078,11 @@ mod tests {
             extracted_file_sigs: Vec::new(),
             exported_macro_files: Vec::new(),
             has_unlinked_existing_outline_mod: false,
+            included_files: Vec::new(),
+            missing_include_files: Vec::new(),
+            out_dir_watch_dirs: Vec::new(),
+            missing_out_dir_roots: Vec::new(),
+            include_tracking_fresh: false,
         };
         let err = build_world_index_with_cfg(
             vec![meta],

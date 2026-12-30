@@ -11,7 +11,10 @@ pub mod pin_project;
 pub mod proc_macro;
 pub mod tt;
 
-pub use include::{discover_out_dir, discover_out_dir_in, resolve_include_path};
+pub use include::{
+    IncludeResolution, analyze_include_arg, discover_out_dir, discover_out_dir_in,
+    include_arg_references_out_dir, resolve_include_path,
+};
 pub use mbe::{
     MacroDef, MacroRegistry, expand_bitflags, expand_cfg_if, expand_cfg_select, expand_decl_derive,
     expand_rustc_crates, expand_task_local, expand_thread_local,
@@ -20,9 +23,10 @@ pub use pin_project::{
     expand_pin_project, synthesize_pin_project_attr_defs, synthesize_pin_project_defs,
 };
 pub use proc_macro::{
-    FlatTree, ProcMacroClient, ProcMacroKind, cold_start_derive_traits, default_pm_cache_dir,
-    discover_proc_macro_dylibs, discover_proc_macro_dylibs_in, find_sysroot_proc_macro_srv,
-    find_sysroot_proc_macro_srv_in, flat_tree_to_subtree, subtree_to_flat_tree,
+    FlatTree, PM_CACHE_VERSION, ProcMacroClient, ProcMacroKind, cold_start_derive_traits,
+    default_pm_cache_dir, discover_proc_macro_dylibs, discover_proc_macro_dylibs_in,
+    find_sysroot_proc_macro_srv, find_sysroot_proc_macro_srv_in, flat_tree_to_subtree,
+    subtree_to_flat_tree,
 };
 pub use tt::{
     DelimiterKind, Ident, Leaf, LitKind, Literal, Punct, Spacing, Subtree, TokenTree, parse_tt,
@@ -273,6 +277,54 @@ mod tests {
         )
         .expect("resolve relative include");
         assert_eq!(p2, rel_rs);
+
+        // Verify `PM_CACHE_VERSION == 1` and `analyze_include_arg` / `include_arg_references_out_dir`.
+        assert_eq!(PM_CACHE_VERSION, 1);
+        assert!(include_arg_references_out_dir(
+            r#"concat!(env!("OUT_DIR"), "/proto.rs")"#
+        ));
+        assert!(include_arg_references_out_dir(
+            r#"concat!(std::env!("OUT_DIR"), "/proto.rs")"#
+        ));
+        assert!(include_arg_references_out_dir(
+            r#"concat!(core::option_env!("OUT_DIR"), "/proto.rs")"#
+        ));
+        assert!(include_arg_references_out_dir(
+            r#"concat!(env!("OUT_DIR", "OUT_DIR must be set"), "/proto.rs")"#
+        ));
+        assert!(include_arg_references_out_dir(
+            r#"concat!(env!("OUT_DIR",), "/proto.rs")"#
+        ));
+        let two_arg_res = analyze_include_arg(
+            r#"concat!(env!("OUT_DIR", "missing OUT_DIR"), "/proto.rs")"#,
+            &src_dir.join("lib.rs"),
+            &dir,
+            Some(&out_dir),
+        );
+        assert_eq!(two_arg_res.resolved, Some(gen_rs.clone()));
+        assert!(two_arg_res.references_out_dir);
+        assert!(!include_arg_references_out_dir(r#""OUT_DIR.rs""#));
+        assert!(!include_arg_references_out_dir(
+            r#"concat!(env!("CARGO_MANIFEST_DIR"), "/OUT_DIR/a.rs")"#
+        ));
+
+        let missing_out = analyze_include_arg(
+            r#"concat!(env!("OUT_DIR"), "/not_yet.rs")"#,
+            &src_dir.join("lib.rs"),
+            &dir,
+            None,
+        );
+        assert!(missing_out.resolved.is_none());
+        assert!(missing_out.references_out_dir);
+
+        let missing_rel =
+            analyze_include_arg(r#""missing.rs""#, &src_dir.join("lib.rs"), &dir, None);
+        assert!(missing_rel.resolved.is_none());
+        assert!(!missing_rel.references_out_dir);
+        assert_eq!(
+            missing_rel.missing_candidates,
+            vec![src_dir.join("missing.rs"), dir.join("missing.rs")]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

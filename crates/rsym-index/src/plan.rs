@@ -23,7 +23,7 @@ use crate::extract::edition_from_u16;
 use crate::shard::{BuiltShardMeta, MacroExpandContext};
 use crate::{IndexOptions, stat_dir_sig, stat_file_sig};
 
-pub(crate) const PLAN_VERSION: u32 = 7;
+pub const PLAN_VERSION: u32 = 1;
 
 /// Structured reason why the `.rs`-only incremental fast path declined the saved plan and
 /// fell back to full workspace discovery/rebuild.
@@ -116,7 +116,7 @@ pub(crate) fn dir_structural_entries_digest(dir: &Path) -> Option<[u8; 32]> {
     }
     rsym_store::sort_unstable_by_cmp(&mut entries, |a, b| a.cmp(b));
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"rsym-dir-struct-v2\0");
+    hasher.update(b"rsym-dir-struct-v1\0");
     for (kind, name_bytes, target_bytes) in entries {
         hasher.update(&[kind]);
         hasher.update(&(name_bytes.len() as u32).to_le_bytes());
@@ -241,7 +241,8 @@ mod hex32_vec {
     }
 }
 
-pub(crate) type FileSig = (u64, u64, u32);
+pub type FileSig = (u64, u64, u32);
+pub type DirSig = (u64, u32);
 type PmMacroEntry = (String, PathBuf, ProcMacroKind);
 #[cfg(test)]
 type DirtyDetectResult = (
@@ -258,6 +259,11 @@ pub(crate) struct PlanCrateStats {
     pub num_lines: u64,
     pub num_imports: u32,
     pub file_hashes: Vec<[u8; 32]>,
+    pub included_files: Vec<(PathBuf, FileSig)>,
+    pub missing_include_files: Vec<PathBuf>,
+    pub out_dir_watch_dirs: Vec<(PathBuf, DirSig)>,
+    pub missing_out_dir_roots: Vec<PathBuf>,
+    pub include_tracking_fresh: bool,
 }
 
 impl PlanCrateStats {
@@ -270,6 +276,11 @@ impl PlanCrateStats {
                 num_lines: m.num_lines,
                 num_imports: m.num_imports,
                 file_hashes: std::mem::take(&mut m.file_hashes),
+                included_files: std::mem::take(&mut m.included_files),
+                missing_include_files: std::mem::take(&mut m.missing_include_files),
+                out_dir_watch_dirs: std::mem::take(&mut m.out_dir_watch_dirs),
+                missing_out_dir_roots: std::mem::take(&mut m.missing_out_dir_roots),
+                include_tracking_fresh: m.include_tracking_fresh,
             })
             .collect()
     }
@@ -331,6 +342,28 @@ pub(crate) struct PlanCrate {
     pub shard_bytes: u64,
     pub num_lines: u64,
     pub num_imports: u32,
+    /// `include!()` files actually read during macro expansion (workspace crates only).
+    #[serde(default)]
+    pub included_files: Vec<(PathBuf, FileSig)>,
+    /// Missing relative/manifest/`OUT_DIR` `include!()` candidate paths (workspace crates only).
+    #[serde(default)]
+    pub missing_include_files: Vec<PathBuf>,
+    /// Existing Cargo build/`OUT_DIR` directories watched ONLY for crates referencing `OUT_DIR`.
+    #[serde(default)]
+    pub out_dir_watch_dirs: Vec<(PathBuf, DirSig)>,
+    /// Non-existent Cargo build root candidates watched ONLY for crates referencing `OUT_DIR`.
+    #[serde(default)]
+    pub missing_out_dir_roots: Vec<PathBuf>,
+}
+
+impl PlanCrate {
+    #[inline]
+    pub(crate) fn has_include_tracking(&self) -> bool {
+        !self.included_files.is_empty()
+            || !self.missing_include_files.is_empty()
+            || !self.out_dir_watch_dirs.is_empty()
+            || !self.missing_out_dir_roots.is_empty()
+    }
 }
 
 pub(crate) fn plan_path_for(world_path: &Path) -> PathBuf {
@@ -431,6 +464,12 @@ impl IndexPlan {
                 if !s.file_hashes.is_empty() {
                     c.file_hashes = s.file_hashes;
                 }
+                if s.include_tracking_fresh {
+                    c.included_files = s.included_files;
+                    c.missing_include_files = s.missing_include_files;
+                    c.out_dir_watch_dirs = s.out_dir_watch_dirs;
+                    c.missing_out_dir_roots = s.missing_out_dir_roots;
+                }
             }
         }
     }
@@ -500,6 +539,10 @@ impl IndexPlan {
                 shard_bytes: 0,
                 num_lines: 0,
                 num_imports: 0,
+                included_files: Vec::new(),
+                missing_include_files: Vec::new(),
+                out_dir_watch_dirs: Vec::new(),
+                missing_out_dir_roots: Vec::new(),
             });
         }
 
@@ -766,6 +809,38 @@ impl IndexPlan {
                     }
                     crate_dirty = true;
                     updated_sigs.insert(fpath.clone(), cur_sig);
+                }
+            }
+            for (inc_path, expected_sig) in &c.included_files {
+                if stat_file_sig(inc_path) != Some(*expected_sig) {
+                    if macro_export_files.contains(inc_path.as_path()) {
+                        return Err(IncrementalFallbackReason::ExportedMacroSourceChanged);
+                    }
+                    crate_dirty = true;
+                }
+            }
+            if !crate_dirty {
+                for missing_inc in &c.missing_include_files {
+                    if missing_inc.exists() {
+                        crate_dirty = true;
+                        break;
+                    }
+                }
+            }
+            if !crate_dirty {
+                for (watch_dir, expected_sig) in &c.out_dir_watch_dirs {
+                    if stat_dir_sig(watch_dir) != Some(*expected_sig) {
+                        crate_dirty = true;
+                        break;
+                    }
+                }
+            }
+            if !crate_dirty {
+                for missing_root in &c.missing_out_dir_roots {
+                    if missing_root.exists() {
+                        crate_dirty = true;
+                        break;
+                    }
                 }
             }
             if crate_dirty {
@@ -1102,6 +1177,10 @@ mod tests {
                 shard_bytes: 0,
                 num_lines: 0,
                 num_imports: 0,
+                included_files: Vec::new(),
+                missing_include_files: Vec::new(),
+                out_dir_watch_dirs: Vec::new(),
+                missing_out_dir_roots: Vec::new(),
             }],
         };
 
@@ -1278,6 +1357,10 @@ mod tests {
                 shard_bytes: 0,
                 num_lines: 0,
                 num_imports: 0,
+                included_files: Vec::new(),
+                missing_include_files: Vec::new(),
+                out_dir_watch_dirs: Vec::new(),
+                missing_out_dir_roots: Vec::new(),
             }],
         };
 

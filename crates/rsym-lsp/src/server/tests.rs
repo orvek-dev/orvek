@@ -408,7 +408,7 @@ fn lazy_world_cfg_load_rejects_mismatched_client_world_sig() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
@@ -478,7 +478,7 @@ fn build_query_snapshot_shares_unchanged_dirty_files_and_handles_close_reopen() 
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
@@ -512,11 +512,13 @@ fn build_query_snapshot_shares_unchanged_dirty_files_and_handles_close_reopen() 
         world_path: world_path.clone(),
         shards_dir: dir.join("shards"),
         include_std: false,
+        explicit_include_std: Some(false),
         allow_proc_macros: false,
         diagnostics_forced_off: false,
         syntax_diagnostics_forced_off: false,
         proc_macros_forced_off: false,
         init_cargo_cfg: cargo_cfg.clone(),
+        explicit_cargo_override: false,
         cargo_cfg,
         threads: 2,
         isolate_indexer: false,
@@ -644,7 +646,7 @@ fn idle_reclaim_preserves_unsaved_combined_cfg_outline_and_world_cfg() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
@@ -759,11 +761,13 @@ fn make_test_server_state(
         world_path: world_path.to_path_buf(),
         shards_dir: shards.to_path_buf(),
         include_std: false,
+        explicit_include_std: Some(false),
         allow_proc_macros: false,
         diagnostics_forced_off: false,
         syntax_diagnostics_forced_off: false,
         proc_macros_forced_off: false,
         init_cargo_cfg: cargo_cfg.clone(),
+        explicit_cargo_override: false,
         cargo_cfg: cargo_cfg.clone(),
         threads: 2,
         isolate_indexer: false,
@@ -833,7 +837,7 @@ fn await_dot_completion_resolve_passes_identity_and_loads_docs_and_detail() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
@@ -1046,7 +1050,7 @@ fn did_change_configuration_live_updates_and_respects_cli_trust_boundaries() {
     // 2. Live `workspace/didChangeConfiguration` updates outline, inlay hints, limits, and diagnostics.
     let mut state = make_test_server_state(
         &dir,
-        &dir.join(".rsym/world.ridx"),
+        &rsym_index::default_world_path(&dir),
         &dir.join("shards"),
         None,
         caps_default,
@@ -1133,7 +1137,7 @@ fn inlay_hint_resolve_scoped_per_uri_survives_unrelated_file_edit() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
@@ -1304,7 +1308,7 @@ fn save_and_watcher_coalescing_preserves_create_delete_manifest_and_reuses_ident
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     let manifest = ws.join("Cargo.toml");
     let lib_rs = ws.join("src/lib.rs");
@@ -1512,7 +1516,7 @@ fn lightweight_snapshot_defers_overlay_parse_to_worker_cache_and_skips_when_canc
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
@@ -1612,7 +1616,7 @@ fn open_engine_for_published_report_rejects_mismatched_gen_metadata() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     let manifest = ws.join("Cargo.toml");
     let lib_rs = ws.join("src/lib.rs");
@@ -1682,7 +1686,7 @@ fn effective_diagnostics_suppresses_stale_cargo_on_dirty_doc_and_logs_truncation
 
     let mut state = make_test_server_state(
         &dir,
-        &dir.join(".rsym/world.ridx"),
+        &rsym_index::default_world_path(&dir),
         &dir.join("shards"),
         None,
         ClientCaps::default(),
@@ -1814,7 +1818,7 @@ fn watcher_fast_index_then_didsave_coalesces_and_failure_clears_observed() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     let lib_rs = ws.join("src/lib.rs");
     fs::write(
@@ -1932,7 +1936,7 @@ fn capture_cargo_diag_doc_versions_excludes_unsaved_dirty_files() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     let lib_rs = ws.join("src/lib.rs");
     let other_rs = ws.join("src/other.rs");
@@ -2039,7 +2043,7 @@ fn worker_overlay_cache_ignores_out_of_order_regression_and_clears_on_clean() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     let lib_rs = ws.join("src/lib.rs");
     fs::write(
@@ -2145,7 +2149,7 @@ fn did_change_configuration_string_outline_and_cargo_features_reset_all_features
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
 
     let mut state = make_test_server_state(&ws, &world_path, &shards, None, ClientCaps::default());
@@ -2192,7 +2196,7 @@ fn lsp_wire_e2e_truncation_log_live_config_refresh_and_progress_rejection() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     let lib_rs = ws.join("src/lib.rs");
     fs::write(
@@ -2449,7 +2453,7 @@ fn inlay_hint_resolve_handles_overlay_slot_shift_and_rejects_cross_file_collisio
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     let lib_rs = ws.join("src/lib.rs");
     let a_rs = ws.join("src/a.rs");
@@ -2605,7 +2609,7 @@ fn refresh_freshness_from_stamp_ignores_concurrent_generation_b() {
     let _ = fs::remove_dir_all(&dir);
     let ws = dir.join("ws");
     let shards = dir.join("shards");
-    let world_path = ws.join(".rsym/world.ridx");
+    let world_path = rsym_index::default_world_path(&ws);
     fs::create_dir_all(ws.join("src")).unwrap();
     let lib_rs = ws.join("src/lib.rs");
     fs::write(
@@ -2650,6 +2654,65 @@ fn refresh_freshness_from_stamp_ignores_concurrent_generation_b() {
         Some(sig_a_lib),
         "Generation B's file signatures must NEVER overwrite Generation A's indexed_file_sigs"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_lsp_effective_config_preserves_config_state_and_live_toml() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-cfg-state-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let world_path = rsym_index::default_world_path(&ws);
+    let rsym_root = rsym_index::rsym_root_dir_for(&world_path);
+
+    let cli_cfg = CargoConfig {
+        features: vec!["feat_a".to_owned()],
+        no_default_features: true,
+        ..CargoConfig::default()
+    };
+    rsym_index::save_workspace_config_state(
+        &ws,
+        &rsym_root,
+        rsym_index::ConfigIntentSource::ExplicitCli,
+        &cli_cfg,
+        false,
+    )
+    .unwrap();
+
+    // 1. Default LSP startup & reindex preserves ExplicitCli features + no-std from config-state.json.
+    let (cfg1, std1) =
+        resolve_lsp_effective_config(&ws, &world_path, &CargoConfig::default(), false, None);
+    assert_eq!(cfg1, cli_cfg.normalized());
+    assert!(!std1);
+
+    // 2. Live `.rsym.toml` edit overrides saved config-state.json immediately while preserving include_std.
+    fs::write(
+        ws.join(".rsym.toml"),
+        "[cargo]\nno_default_features = true\nfeatures = [\"feat_b\"]\n",
+    )
+    .unwrap();
+    let (cfg2, std2) =
+        resolve_lsp_effective_config(&ws, &world_path, &CargoConfig::default(), false, None);
+    assert_eq!(cfg2.features, vec!["feat_b".to_owned()]);
+    assert!(cfg2.no_default_features);
+    assert!(!std2);
+
+    // 3. Explicit LSP override wins over both `.rsym.toml` and `config-state.json`.
+    let lsp_init = CargoConfig {
+        all_features: true,
+        ..CargoConfig::default()
+    };
+    let (cfg3, std3) = resolve_lsp_effective_config(&ws, &world_path, &lsp_init, true, Some(false));
+    assert!(cfg3.all_features);
+    assert!(!std3);
+
+    // 4. Clearing LSP override back to default (`explicit_cargo_override = true`) falls back to
+    //    `.rsym.toml` rather than resurrecting old `config-state.json` CLI flags.
+    let (cfg4, _) =
+        resolve_lsp_effective_config(&ws, &world_path, &CargoConfig::default(), true, None);
+    assert_eq!(cfg4.features, vec!["feat_b".to_owned()]);
 
     let _ = fs::remove_dir_all(&dir);
 }

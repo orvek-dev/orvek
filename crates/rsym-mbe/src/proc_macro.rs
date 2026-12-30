@@ -30,6 +30,9 @@ use crate::tt::{
     tt_to_source,
 };
 
+/// Version of the content-addressed proc-macro expansion disk cache key (`rsym-pm-v1:`).
+pub const PM_CACHE_VERSION: u32 = 1;
+
 const ENCODE_CLOSE_SPAN_VERSION: u32 = 2;
 const HAS_GLOBAL_SPANS: u32 = 3;
 const EXTENDED_LEAF_DATA: u32 = 5;
@@ -913,8 +916,9 @@ fn compute_pm_cache_key(
     current_dir: Option<&Path>,
     env: &[(String, String)],
 ) -> String {
+    const _: () = assert!(PM_CACHE_VERSION == 1);
     let mut h = blake3::Hasher::new();
-    h.update(b"rsym-pm-v5:");
+    h.update(b"rsym-pm-v1:");
     h.update(dylib_hash);
     h.update(&(macro_name.len() as u32).to_le_bytes());
     h.update(macro_name.as_bytes());

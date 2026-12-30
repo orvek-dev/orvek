@@ -208,6 +208,31 @@ pub(super) fn maybe_reload_external_world(state: &mut ServerState) -> Option<Arc
     if Some(cur_sig) == state.world_file_sig || Some(cur_sig) == state.rejected_world_sig {
         return None;
     }
+    let compat = rsym_index::check_index_compatibility(
+        &state.world_path,
+        Some(&state.manifest_path),
+        Some(&state.ws_root),
+        Some(state.include_std),
+        state.allow_proc_macros,
+        Some(&state.cargo_cfg),
+        false,
+    );
+    match compat.status {
+        rsym_index::IndexCompatibility::Fresh
+        | rsym_index::IndexCompatibility::Stale(
+            rsym_index::StaleReason::SourceChanged | rsym_index::StaleReason::GeneratedFileChanged,
+        ) => {}
+        rsym_index::IndexCompatibility::Incompatible(_)
+        | rsym_index::IndexCompatibility::Stale(
+            rsym_index::StaleReason::CargoConfigChanged
+            | rsym_index::StaleReason::ToolchainChanged
+            | rsym_index::StaleReason::WorkspaceRootChanged { .. },
+        ) => {
+            state.rejected_world_sig = Some(cur_sig);
+            return None;
+        }
+        _ => return None,
+    }
     match open_verified_engine(
         &state.world_path,
         &state.manifest_path,
@@ -216,6 +241,11 @@ pub(super) fn maybe_reload_external_world(state: &mut ServerState) -> Option<Arc
         &state.cargo_cfg,
     ) {
         VerifiedOpen::Loaded(new_engine, sig, manifest_snap) => {
+            if !compat.status.is_fresh()
+                && !rsym_index::world_required_shards_valid(new_engine.world())
+            {
+                return None;
+            }
             let same_world_hash = state.engine_state == EngineState::Full
                 && state.active_degraded_world.is_none()
                 && state
@@ -1512,6 +1542,57 @@ pub(super) fn send_progress_begin(connection: &Connection, state: &mut ServerSta
         )));
 }
 
+/// Resolve the effective declarative `(CargoConfig, include_std)` for `rsym-lsp`:
+/// explicit LSP `initializationOptions` / `didChangeConfiguration` / CLI flags override
+/// live `.rsym.toml`, which overrides saved `ExplicitCli` intent in `<rsym_root>/config-state.json`,
+/// which overrides legacy `plan.json` and defaults.
+///
+/// Security boundary: NEVER elevates `allow_proc_macros` or `diagnostics` from on-disk state.
+pub(super) fn resolve_lsp_effective_config(
+    ws_root: &Path,
+    world_path: &Path,
+    init_cargo_cfg: &CargoConfig,
+    explicit_cargo_override: bool,
+    explicit_include_std: Option<bool>,
+) -> (CargoConfig, bool) {
+    let rsym_root = rsym_index::rsym_root_dir_for(world_path);
+    let world_plan = world_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("plan.json");
+    let root_plan = rsym_root.join("plan.json");
+    let legacy_plan_hint = if world_plan.is_file() {
+        Some(world_plan.as_path())
+    } else if root_plan.is_file() {
+        Some(root_plan.as_path())
+    } else {
+        None
+    };
+    if explicit_cargo_override || !init_cargo_cfg.is_default() {
+        let cargo_cfg = rsym_index::resolve_cargo_config_with_file(ws_root, init_cargo_cfg);
+        let base_eff = rsym_index::resolve_effective_index_config(
+            ws_root,
+            &rsym_root,
+            None,
+            explicit_include_std,
+            legacy_plan_hint,
+        );
+        return (
+            cargo_cfg,
+            explicit_include_std.unwrap_or(base_eff.include_std),
+        );
+    }
+    let eff = rsym_index::resolve_effective_index_config(
+        ws_root,
+        &rsym_root,
+        None,
+        explicit_include_std,
+        legacy_plan_hint,
+    );
+    (eff.cargo_cfg, eff.include_std)
+}
+
 pub(super) fn spawn_background_index(
     connection: &Connection,
     state: &mut ServerState,
@@ -1523,15 +1604,22 @@ pub(super) fn spawn_background_index(
     let index_gen = state.index_gen;
     send_progress_begin(connection, state, "Indexing workspace...");
 
-    // Re-read `<ws_root>/.rsym.toml` before launching background indexing so live edits to
-    // `.rsym.toml` take effect immediately without restarting `rsym-lsp`.
-    let refreshed_cfg =
-        rsym_index::resolve_cargo_config_with_file(&state.ws_root, &state.init_cargo_cfg);
+    // Re-resolve declarative config via `resolve_effective_index_config` so live edits to
+    // `.rsym.toml` take effect immediately while preserving inherited `ExplicitCli` intent in
+    // `config-state.json` (and never elevating proc-macros/diagnostics).
+    let (refreshed_cfg, refreshed_include_std) = resolve_lsp_effective_config(
+        &state.ws_root,
+        &state.world_path,
+        &state.init_cargo_cfg,
+        state.explicit_cargo_override,
+        state.explicit_include_std,
+    );
     if refreshed_cfg != state.cargo_cfg {
         state.cargo_cfg = refreshed_cfg;
         state.active_cfg = build_in_process_cfg(&state.cargo_cfg);
         state.diag_runner.set_cargo_cfg(state.cargo_cfg.clone());
     }
+    state.include_std = refreshed_include_std;
 
     let opts = IndexOptions {
         manifest_path: state.manifest_path.clone(),
@@ -2208,7 +2296,8 @@ pub(super) fn handle_did_change_configuration(
             }
         }
         let next_init = next_init.normalized();
-        if next_init != state.init_cargo_cfg {
+        if next_init != state.init_cargo_cfg || !state.explicit_cargo_override {
+            state.explicit_cargo_override = true;
             state.init_cargo_cfg = next_init;
             let resolved =
                 rsym_index::resolve_cargo_config_with_file(&state.ws_root, &state.init_cargo_cfg);
