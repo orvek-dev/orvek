@@ -457,6 +457,8 @@ pub(crate) fn refresh_workspace_incremental_impl(
         opts.allow_proc_macros,
         &opts.cargo_cfg,
     ) && let Ok(world) = MmapWorld::open(&opts.world_path)
+        && world.semantic_version() == SEMANTIC_VERSION
+        && crate::compat::workspace_root_matches(&world, &opts.manifest_path, None).is_ok()
         && world_required_shards_valid(&world)
     {
         let h = world.header();

@@ -141,6 +141,7 @@ struct LspProcClient {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    buffered_progress_ends: std::collections::VecDeque<String>,
 }
 
 impl LspProcClient {
@@ -159,6 +160,7 @@ impl LspProcClient {
             child,
             stdin,
             stdout,
+            buffered_progress_ends: std::collections::VecDeque::new(),
         }
     }
 
@@ -202,6 +204,17 @@ impl LspProcClient {
             if msg.get("id").and_then(Value::as_i64) == Some(id) {
                 return msg["result"].clone();
             }
+            if msg.get("method").and_then(Value::as_str) == Some("$/progress")
+                && msg.pointer("/params/value/kind").and_then(Value::as_str) == Some("end")
+            {
+                let m = msg
+                    .pointer("/params/value/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.buffered_progress_ends.push_back(m);
+                continue;
+            }
             if msg.get("method").is_some() && msg.get("id").is_some() {
                 // Reply to server-to-client requests (e.g. workDoneProgress/create).
                 self.send(&json!({
@@ -222,6 +235,9 @@ impl LspProcClient {
     }
 
     fn wait_progress_end(&mut self) -> String {
+        if let Some(m) = self.buffered_progress_ends.pop_front() {
+            return m;
+        }
         loop {
             let msg = self.read_msg();
             if msg.get("method").and_then(Value::as_str) == Some("$/progress")

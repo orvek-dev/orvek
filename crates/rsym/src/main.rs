@@ -3664,7 +3664,10 @@ fn find_enclosing_workspace_manifest(start_dir: &Path) -> Option<PathBuf> {
         }
         cur = dir.parent();
     }
-    workspace_found.or(first_found).or(rust_project_found)
+    workspace_found
+        .or(first_found)
+        .or(rust_project_found)
+        .map(|p| rsym_store::canonicalize_clean(&p))
 }
 
 fn find_world_path(explicit: Option<&Path>, hint_file: Option<&Path>) -> io::Result<PathBuf> {
