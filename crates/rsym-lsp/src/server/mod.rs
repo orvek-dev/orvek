@@ -233,6 +233,216 @@ struct QueryResp {
     id: RequestId,
     resp: Response,
     log_notice: Option<String>,
+    source_root_id: u64,
+    record_external_nav: bool,
+}
+
+/// Activation lifecycle for a discovered workspace root.
+///
+/// In single-workspace sessions (`roots.len() == 1`), the single root starts `Active` immediately
+/// (preserving the zero-overhead single-workspace fast path). In multi-workspace sessions
+/// (`roots.len() > 1`), roots start `Dormant` with zero disk I/O, zero `cargo metadata`, and zero
+/// mmap allocations, activating strictly on demand when a file is opened or queried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootActivation {
+    Dormant,
+    Active,
+}
+
+/// Bounded global indexing concurrency coordinator across all workspace roots.
+/// Prevents CPU and RSS spikes when multiple projects activate simultaneously (e.g. opening files
+/// across 7+ `linkedProjects` at once). ALL background index launches flow exclusively through
+/// this queue so permit accounting (`in_flight`) stays exact and FIFO ordering is fair.
+struct IndexDispatchQueue {
+    max_concurrent: usize,
+    in_flight: usize,
+    pending: VecDeque<(u64, bool)>,
+}
+
+impl IndexDispatchQueue {
+    fn from_env() -> Self {
+        let max_concurrent = std::env::var("RSYM_MAX_CONCURRENT_INDEXERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 8);
+        Self {
+            max_concurrent,
+            in_flight: 0,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn request(
+        &mut self,
+        connection: &Connection,
+        root: &mut ServerState,
+        initial_startup: bool,
+        index_tx: &Sender<IndexDone>,
+    ) {
+        if !root.manifest_path.is_file() {
+            return;
+        }
+        if root.indexing_in_flight {
+            root.pending_trailing_reindex = true;
+            return;
+        }
+        if self.in_flight < self.max_concurrent {
+            root.index_queued = false;
+            self.in_flight += 1;
+            spawn_background_index(connection, root, index_tx, initial_startup);
+        } else if !root.index_queued {
+            root.index_queued = true;
+            self.pending.push_back((root.root_id, initial_startup));
+        }
+    }
+
+    /// Enqueue a trailing reindex strictly at the BACK of the wait queue so an actively edited
+    /// workspace never starves other waiting workspaces.
+    fn enqueue_back(&mut self, root: &mut ServerState, initial_startup: bool) {
+        if !root.manifest_path.is_file() || root.indexing_in_flight || root.index_queued {
+            return;
+        }
+        root.index_queued = true;
+        self.pending.push_back((root.root_id, initial_startup));
+    }
+
+    fn on_finished(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    fn remove_root(&mut self, root_id: u64) {
+        self.pending.retain(|(id, _)| *id != root_id);
+    }
+
+    fn drain_ready(
+        &mut self,
+        connection: &Connection,
+        roots: &mut [ServerState],
+        index_tx: &Sender<IndexDone>,
+    ) {
+        while self.in_flight < self.max_concurrent {
+            let Some((next_id, initial)) = self.pending.pop_front() else {
+                break;
+            };
+            let Some(r) = roots.iter_mut().find(|r| r.root_id == next_id) else {
+                continue;
+            };
+            r.index_queued = false;
+            if r.activation != RootActivation::Active || !r.manifest_path.is_file() {
+                continue;
+            }
+            if r.indexing_in_flight {
+                r.pending_trailing_reindex = true;
+                continue;
+            }
+            self.in_flight += 1;
+            spawn_background_index(connection, r, index_tx, initial);
+        }
+    }
+}
+
+/// Session-level open document preserved while its workspace is temporarily unlinked/removed
+/// (clients do not resend `didOpen` when a folder or `linkedProjects` entry is later restored).
+struct ParkedOpenDoc {
+    doc: OpenDocument,
+    doc_version: u64,
+    client_version: Option<i32>,
+    /// Canonical manifest path of the departed root that previously owned this buffer (so external
+    /// path-dep / registry / sysroot buffers re-attach immediately when that root returns before
+    /// its mmap world is hydrated).
+    origin_manifest: Option<PathBuf>,
+}
+
+/// Verified metadata needed by the query worker to safely inspect a dormant workspace's persisted
+/// index during `workspace/symbol` (verifying identity, config, freshness, and required shards).
+struct DormantWorldTarget {
+    ws_root: PathBuf,
+    manifest_path: PathBuf,
+    world_path: PathBuf,
+    init_cargo_cfg: CargoConfig,
+    explicit_cargo_override: bool,
+    include_std: bool,
+    explicit_include_std: Option<bool>,
+    allow_proc_macros: bool,
+}
+
+/// Bounded LRU map remembering which workspace root initiated navigation into an external file
+/// (shared path dependency outside workspace roots, Cargo registry crate, or sysroot `std`),
+/// without permanently pinning shared files to one workspace.
+#[derive(Default)]
+struct ExternalNavContext {
+    entries: VecDeque<(PathBuf, u64)>,
+}
+
+impl ExternalNavContext {
+    const MAX_ENTRIES: usize = 64;
+
+    fn record(&mut self, canon_path: PathBuf, root_id: u64) {
+        self.entries.retain(|(p, _)| p != &canon_path);
+        self.entries.push_front((canon_path, root_id));
+        while self.entries.len() > Self::MAX_ENTRIES {
+            self.entries.pop_back();
+        }
+    }
+
+    fn root_id_for(&self, canon_path: &Path) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|(p, _)| p == canon_path)
+            .map(|(_, rid)| *rid)
+    }
+
+    fn remove_path(&mut self, canon_path: &Path) {
+        self.entries.retain(|(p, _)| p != canon_path);
+    }
+
+    fn remove_root(&mut self, root_id: u64) {
+        self.entries.retain(|(_, rid)| *rid != root_id);
+    }
+}
+
+fn record_external_nav_targets_from_response(
+    nav_ctx: &mut ExternalNavContext,
+    roots: &[ServerState],
+    source_root_id: u64,
+    result: Option<&Value>,
+) {
+    if roots.len() <= 1 {
+        return;
+    }
+    let Some(val) = result else {
+        return;
+    };
+    let Some(src_root) = roots.iter().find(|r| r.root_id == source_root_id) else {
+        return;
+    };
+    let mut uris: Vec<&str> = Vec::new();
+    fn collect_item<'a>(item: &'a Value, out: &mut Vec<&'a str>) {
+        if let Some(u) = item
+            .get("targetUri")
+            .or_else(|| item.get("uri"))
+            .and_then(Value::as_str)
+        {
+            out.push(u);
+        }
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr.iter().take(8) {
+            collect_item(item, &mut uris);
+        }
+    } else if val.is_object() {
+        collect_item(val, &mut uris);
+    }
+    for uri in uris {
+        let Some(p) = uri_to_path(uri) else {
+            continue;
+        };
+        let canon = canonical_key_tolerant(&p);
+        if !canon.starts_with(&src_root.canon_ws_root) {
+            nav_ctx.record(canon, source_root_id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -582,6 +792,10 @@ struct ServerState {
     idle_gc_enabled: bool,
     /// True when the caller explicitly passed `--world <path>`; suppresses automatic idle GC.
     explicit_world_override: bool,
+    /// Lazy activation state (`Dormant` until first open/query in multi-workspace mode).
+    activation: RootActivation,
+    /// True while waiting in [`IndexDispatchQueue`] for an indexing slot.
+    index_queued: bool,
     progress_seq: u64,
 }
 
@@ -596,6 +810,12 @@ struct QuerySnapshot {
     engine: Option<Arc<NavEngine>>,
     /// Additional loaded engines from sibling workspace roots (populated ONLY for `workspace/symbol`).
     extra_workspace_engines: Vec<Arc<NavEngine>>,
+    /// Persisted on-disk dormant sibling workspace targets verified before searching during
+    /// non-empty `workspace/symbol` queries (zero cold indexing).
+    dormant_worlds: Vec<DormantWorldTarget>,
+    /// Canonical paths of files currently holding unsaved dirty edits in OTHER workspace roots
+    /// (populated for cross-file `textDocument/rename` to refuse edits lacking target versions).
+    other_roots_dirty_files: Arc<FxHashSet<PathBuf>>,
     world_gen: u64,
     overlay_gen: u64,
     inlay_hints_enabled: bool,
@@ -1209,6 +1429,8 @@ impl PausedBgJob {
                     "request canceled".to_owned(),
                 ),
                 log_notice: None,
+                source_root_id: self.snapshot.root_id,
+                record_external_nav: false,
             };
         }
         let (val, log_notice) = match self.kind {
@@ -1252,6 +1474,8 @@ impl PausedBgJob {
             id: id.clone(),
             resp: Response::new_ok(id, val),
             log_notice,
+            source_root_id: self.snapshot.root_id,
+            record_external_nav: false,
         }
     }
 }
@@ -1639,30 +1863,131 @@ fn idle_gc_min_age_secs() -> u64 {
         .unwrap_or(IDLE_GC_MIN_AGE_SECS)
 }
 
-fn init_workspace_root_state(
+/// Construct a zero-I/O dormant [`ServerState`] descriptor for lazy multi-workspace sessions.
+/// Performs NO `MmapWorld::open`, NO `cargo metadata`, NO `rustc --print cfg`, and NO indexing.
+fn init_dormant_workspace_root_state(
     root_id: u64,
     ws_root: PathBuf,
     explicit_manifest: Option<&Path>,
     explicit_world: Option<&Path>,
     defaults: &SessionDefaults,
     progress_token: String,
-) -> (ServerState, bool) {
+) -> ServerState {
     let canon_ws_root = canonical_key_tolerant(&ws_root);
     let manifest_path = resolve_manifest_path_for_root(&ws_root, explicit_manifest);
     let world_path = explicit_world
         .map(Path::to_path_buf)
         .unwrap_or_else(|| rsym_index::default_world_path(&ws_root));
-    // Declarative config precedence: explicit LSP initOptions / CLI flags > live `.rsym.toml`
-    // > saved `ExplicitCli` intent in `config-state.json` > legacy `plan.json` > default.
-    // Security boundary: `allow_proc_macros` and `diagnostics` are NEVER elevated from cache.
+    let effective_cargo_cfg =
+        EffectiveCargoConfig::from_requested(&ws_root, &defaults.init_cargo_cfg);
+    let diag_runner = DiagnosticsRunner::with_root_and_effective_config(
+        root_id,
+        ws_root.clone(),
+        defaults.diag_enabled,
+        &defaults.check_cmd,
+        effective_cargo_cfg.clone(),
+    );
+    let now = Instant::now();
+    ServerState {
+        root_id,
+        ws_root: Arc::new(ws_root),
+        canon_ws_root,
+        manifest_path,
+        world_path,
+        shards_dir: defaults.shards_dir.clone(),
+        include_std: defaults.include_std,
+        explicit_include_std: defaults.explicit_include_std,
+        allow_proc_macros: defaults.allow_proc_macros,
+        diagnostics_forced_off: defaults.diagnostics_forced_off,
+        syntax_diagnostics_forced_off: defaults.syntax_diagnostics_forced_off,
+        proc_macros_forced_off: defaults.proc_macros_forced_off,
+        init_cargo_cfg: defaults.init_cargo_cfg.clone(),
+        explicit_cargo_override: defaults.explicit_cargo_override,
+        cargo_cfg: defaults.init_cargo_cfg.clone(),
+        effective_cargo_cfg,
+        threads: defaults.threads,
+        isolate_indexer: defaults.isolate_indexer,
+        inlay_hints_enabled: defaults.inlay_hints_enabled,
+        inlay_parameter_names: defaults.inlay_parameter_names,
+        outline_active_only: defaults.outline_active_only,
+        max_references: defaults.max_references,
+        max_incoming_calls: defaults.max_incoming_calls,
+        work_done_progress_active: defaults.work_done_progress_active,
+        watch_registration_failed: false,
+        pending_server_reqs: FxHashMap::default(),
+        progress_token,
+        client_caps: defaults.client_caps.clone(),
+        active_cfg: Arc::new(CfgOptions::default()),
+        engine_state: EngineState::None,
+        engine: None,
+        non_ws_crate_dirs: FxHashSet::default(),
+        full_manifest_snapshot: Vec::new(),
+        active_degraded_world: None,
+        index_gen: 0,
+        retry_attempt: 0,
+        next_retry_at: None,
+        last_error_notice_key: None,
+        world_file_sig: None,
+        rejected_world_sig: None,
+        world_cfg_checked_sig: None,
+        world_gen: 1,
+        overlay_gen: 1,
+        next_doc_version: 1,
+        docs: FxHashMap::default(),
+        uri_to_key: FxHashMap::default(),
+        open_texts: Arc::new(FxHashMap::default()),
+        doc_versions: Arc::new(FxHashMap::default()),
+        client_versions: Arc::new(FxHashMap::default()),
+        dirty_overlay: Arc::new(DirtyOverlay::new()),
+        dirty_docs_snapshot: Arc::new(Vec::new()),
+        dirty_overlay_stale: false,
+        indexed_file_sigs: FxHashMap::default(),
+        observed_disk_changes: FxHashMap::default(),
+        watcher_observed_sigs: FxHashMap::default(),
+        stale_disk_files: Arc::new(FxHashSet::default()),
+        stale_crate_dirs: Arc::new(Vec::new()),
+        diag_uris: FxHashSet::default(),
+        cargo_diags: FxHashMap::default(),
+        cargo_diag_doc_versions: FxHashMap::default(),
+        cargo_diag_client_versions: FxHashMap::default(),
+        cargo_diag_fingerprints: FxHashMap::default(),
+        syntax_diags: FxHashMap::default(),
+        inactive_cfg_diags: FxHashMap::default(),
+        inactive_cfg_files: Arc::new(FxHashMap::default()),
+        inactive_cfg_logged: FxHashMap::default(),
+        compiler_quick_fixes: Arc::new(FxHashMap::default()),
+        compiler_quick_fix_bindings: Arc::new(FxHashMap::default()),
+        syntax_diagnostics_enabled: defaults.syntax_diag_enabled,
+        syntax_rt: SyntaxDiagRuntime::default(),
+        last_diag_gen: 0,
+        diag_runner,
+        indexing_in_flight: false,
+        pending_trailing_reindex: false,
+        last_activity: now,
+        idle_purged: false,
+        last_fallback_sig_check: now,
+        last_idle_gc_at: None,
+        idle_gc_enabled: defaults.idle_gc_enabled,
+        explicit_world_override: explicit_world.is_some(),
+        activation: RootActivation::Dormant,
+        index_queued: false,
+        progress_seq: 0,
+    }
+}
+
+/// Hydrate a dormant workspace root on demand (resolving effective Cargo config, checking
+/// persisted index compatibility, and warm-opening `world.ridx` in < 1 ms when valid).
+/// Returns `true` iff the on-disk world is already completely fresh.
+fn hydrate_workspace_root_state(state: &mut ServerState) -> bool {
+    let ws_root = (*state.ws_root).clone();
     let (cargo_cfg, include_std) = resolve_lsp_effective_config(
         &ws_root,
-        &world_path,
-        &defaults.init_cargo_cfg,
-        defaults.explicit_cargo_override,
-        defaults
+        &state.world_path,
+        &state.init_cargo_cfg,
+        state.explicit_cargo_override,
+        state
             .explicit_include_std
-            .or((!defaults.include_std).then_some(false)),
+            .or((!state.include_std).then_some(false)),
     );
     let mut effective_cargo_cfg = EffectiveCargoConfig::from_requested(&ws_root, &cargo_cfg);
 
@@ -1679,13 +2004,13 @@ fn init_workspace_root_state(
         initial_indexed_sigs,
         initial_stale_files,
         initial_stale_dirs,
-    ) = if world_path.is_file() {
+    ) = if state.world_path.is_file() {
         let compat = rsym_index::check_index_compatibility(
-            &world_path,
-            Some(&manifest_path),
+            &state.world_path,
+            Some(&state.manifest_path),
             Some(&ws_root),
             Some(include_std),
-            defaults.allow_proc_macros,
+            state.allow_proc_macros,
             Some(&cargo_cfg),
             false,
         );
@@ -1695,10 +2020,10 @@ fn init_workspace_root_state(
                 rsym_index::StaleReason::SourceChanged
                 | rsym_index::StaleReason::GeneratedFileChanged,
             ) => match open_verified_engine(
-                &world_path,
-                &manifest_path,
+                &state.world_path,
+                &state.manifest_path,
                 include_std,
-                defaults.allow_proc_macros,
+                state.allow_proc_macros,
                 &cargo_cfg,
             ) {
                 VerifiedOpen::Loaded(eng, sig, snap, host_cfg_raw, ws_crate_features) => {
@@ -1706,13 +2031,13 @@ fn init_workspace_root_state(
                         || rsym_index::world_required_shards_valid(eng.world());
                     if shards_ok {
                         let audit = rsym_index::audit_world_stamp(
-                            &world_path,
-                            &manifest_path,
+                            &state.world_path,
+                            &state.manifest_path,
                             include_std,
-                            defaults.allow_proc_macros,
+                            state.allow_proc_macros,
                             &cargo_cfg,
                         );
-                        if audit.stamp_valid && world_file_sig(&world_path) == Some(sig) {
+                        if audit.stamp_valid && world_file_sig(&state.world_path) == Some(sig) {
                             effective_cargo_cfg.apply_indexed_world(
                                 eng.world(),
                                 host_cfg_raw,
@@ -1796,7 +2121,7 @@ fn init_workspace_root_state(
                 None,
                 EngineState::None,
                 None,
-                world_file_sig(&world_path),
+                world_file_sig(&state.world_path),
                 Vec::new(),
                 false,
                 FxHashMap::default(),
@@ -1829,110 +2154,57 @@ fn init_workspace_root_state(
         )
     };
 
-    let active_cfg = effective_cargo_cfg.build_in_process_cfg(&ws_root);
-    let initial_non_ws_dirs = initial_engine
+    state.include_std = include_std;
+    state.cargo_cfg = cargo_cfg;
+    state.active_cfg = effective_cargo_cfg.build_in_process_cfg(&ws_root);
+    state.effective_cargo_cfg = effective_cargo_cfg.clone();
+    state
+        .diag_runner
+        .set_effective_cargo_cfg(effective_cargo_cfg);
+    state.non_ws_crate_dirs = initial_engine
         .as_deref()
         .map(|e| non_workspace_crate_dirs(e.world()))
         .unwrap_or_default();
-    let diag_runner = DiagnosticsRunner::with_root_and_effective_config(
-        root_id,
-        ws_root.clone(),
-        defaults.diag_enabled,
-        &defaults.check_cmd,
-        effective_cargo_cfg.clone(),
-    );
+    state.engine = initial_engine;
+    state.engine_state = initial_engine_state;
+    state.world_file_sig = initial_sig;
+    state.rejected_world_sig = initial_rejected;
+    state.full_manifest_snapshot = initial_manifest_snap;
+    state.indexed_file_sigs = initial_indexed_sigs;
+    state.stale_disk_files = Arc::new(initial_stale_files);
+    state.stale_crate_dirs = Arc::new(initial_stale_dirs);
+    state.world_gen = state.world_gen.wrapping_add(1).max(1);
+    state.activation = RootActivation::Active;
+    state.last_activity = Instant::now();
+    state.idle_purged = false;
+    initial_world_fresh
+}
 
-    let now = Instant::now();
-    let state = ServerState {
+fn init_workspace_root_state(
+    root_id: u64,
+    ws_root: PathBuf,
+    explicit_manifest: Option<&Path>,
+    explicit_world: Option<&Path>,
+    defaults: &SessionDefaults,
+    progress_token: String,
+) -> (ServerState, bool) {
+    let mut state = init_dormant_workspace_root_state(
         root_id,
-        ws_root: Arc::new(ws_root),
-        canon_ws_root,
-        manifest_path,
-        world_path,
-        shards_dir: defaults.shards_dir.clone(),
-        include_std,
-        explicit_include_std: defaults.explicit_include_std,
-        allow_proc_macros: defaults.allow_proc_macros,
-        diagnostics_forced_off: defaults.diagnostics_forced_off,
-        syntax_diagnostics_forced_off: defaults.syntax_diagnostics_forced_off,
-        proc_macros_forced_off: defaults.proc_macros_forced_off,
-        init_cargo_cfg: defaults.init_cargo_cfg.clone(),
-        explicit_cargo_override: defaults.explicit_cargo_override,
-        cargo_cfg,
-        effective_cargo_cfg,
-        threads: defaults.threads,
-        isolate_indexer: defaults.isolate_indexer,
-        inlay_hints_enabled: defaults.inlay_hints_enabled,
-        inlay_parameter_names: defaults.inlay_parameter_names,
-        outline_active_only: defaults.outline_active_only,
-        max_references: defaults.max_references,
-        max_incoming_calls: defaults.max_incoming_calls,
-        work_done_progress_active: defaults.work_done_progress_active,
-        watch_registration_failed: false,
-        pending_server_reqs: FxHashMap::default(),
+        ws_root,
+        explicit_manifest,
+        explicit_world,
+        defaults,
         progress_token,
-        client_caps: defaults.client_caps.clone(),
-        active_cfg,
-        engine_state: initial_engine_state,
-        engine: initial_engine,
-        non_ws_crate_dirs: initial_non_ws_dirs,
-        full_manifest_snapshot: initial_manifest_snap,
-        active_degraded_world: None,
-        index_gen: 0,
-        retry_attempt: 0,
-        next_retry_at: None,
-        last_error_notice_key: None,
-        world_file_sig: initial_sig,
-        rejected_world_sig: initial_rejected,
-        world_cfg_checked_sig: None,
-        world_gen: 1,
-        overlay_gen: 1,
-        next_doc_version: 1,
-        docs: FxHashMap::default(),
-        uri_to_key: FxHashMap::default(),
-        open_texts: Arc::new(FxHashMap::default()),
-        doc_versions: Arc::new(FxHashMap::default()),
-        client_versions: Arc::new(FxHashMap::default()),
-        dirty_overlay: Arc::new(DirtyOverlay::new()),
-        dirty_docs_snapshot: Arc::new(Vec::new()),
-        dirty_overlay_stale: false,
-        indexed_file_sigs: initial_indexed_sigs,
-        observed_disk_changes: FxHashMap::default(),
-        watcher_observed_sigs: FxHashMap::default(),
-        stale_disk_files: Arc::new(initial_stale_files),
-        stale_crate_dirs: Arc::new(initial_stale_dirs),
-        diag_uris: FxHashSet::default(),
-        cargo_diags: FxHashMap::default(),
-        cargo_diag_doc_versions: FxHashMap::default(),
-        cargo_diag_client_versions: FxHashMap::default(),
-        cargo_diag_fingerprints: FxHashMap::default(),
-        syntax_diags: FxHashMap::default(),
-        inactive_cfg_diags: FxHashMap::default(),
-        inactive_cfg_files: Arc::new(FxHashMap::default()),
-        inactive_cfg_logged: FxHashMap::default(),
-        compiler_quick_fixes: Arc::new(FxHashMap::default()),
-        compiler_quick_fix_bindings: Arc::new(FxHashMap::default()),
-        syntax_diagnostics_enabled: defaults.syntax_diag_enabled,
-        syntax_rt: SyntaxDiagRuntime::default(),
-        last_diag_gen: 0,
-        diag_runner,
-        indexing_in_flight: false,
-        pending_trailing_reindex: false,
-        last_activity: now,
-        idle_purged: false,
-        last_fallback_sig_check: now,
-        last_idle_gc_at: None,
-        idle_gc_enabled: defaults.idle_gc_enabled,
-        explicit_world_override: explicit_world.is_some(),
-        progress_seq: 0,
-    };
-    (state, initial_world_fresh)
+    );
+    let is_fresh = hydrate_workspace_root_state(&mut state);
+    (state, is_fresh)
 }
 
 fn start_root_initial_indexing(
     connection: &Connection,
     root: &mut ServerState,
     initial_world_fresh: bool,
+    index_queue: &mut IndexDispatchQueue,
     index_tx: &Sender<IndexDone>,
     diag_tx: &Sender<DiagnosticsBatch>,
 ) {
@@ -1945,11 +2217,11 @@ fn start_root_initial_indexing(
                 &format!("Ready ({} crates, up to date)", st.total_crates),
             );
         } else {
-            spawn_background_index(connection, root, index_tx, true);
+            index_queue.request(connection, root, true, index_tx);
         }
     } else {
         let missing_msg = format!(
-            "Cargo.toml not found at {} (local-only navigation active)",
+            "Cargo.toml or rust-project.json not found at {} (local-only navigation active)",
             root.manifest_path.display()
         );
         notify_index_status_once(
@@ -1966,6 +2238,356 @@ fn start_root_initial_indexing(
         let _ = root
             .diag_runner
             .trigger_with_doc_state(diag_tx.clone(), doc_vers, client_vers);
+    }
+}
+
+fn restore_matching_parked_docs_for_root(
+    root: &mut ServerState,
+    parked_open_docs: &mut FxHashMap<PathBuf, ParkedOpenDoc>,
+    connection: &Connection,
+) {
+    if parked_open_docs.is_empty() {
+        return;
+    }
+    let root_canon_manifest = canonical_key_tolerant(&root.manifest_path);
+    let matching: Vec<PathBuf> = parked_open_docs
+        .iter()
+        .filter(|(k, p)| {
+            k.starts_with(&root.canon_ws_root)
+                || p.origin_manifest.as_ref() == Some(&root_canon_manifest)
+                || root
+                    .engine
+                    .as_deref()
+                    .is_some_and(|eng| world_contains_source_path(eng.world(), k))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in matching {
+        if let Some(parked) = parked_open_docs.remove(&k) {
+            restore_parked_doc_into_root(root, k, parked, connection);
+        }
+    }
+}
+
+/// Lazily activate a dormant workspace root on first open or query.
+fn ensure_root_activated(
+    connection: &Connection,
+    root: &mut ServerState,
+    parked_open_docs: &mut FxHashMap<PathBuf, ParkedOpenDoc>,
+    index_queue: &mut IndexDispatchQueue,
+    index_tx: &Sender<IndexDone>,
+    diag_tx: &Sender<DiagnosticsBatch>,
+) {
+    if root.activation == RootActivation::Active {
+        return;
+    }
+    let is_fresh = hydrate_workspace_root_state(root);
+    // Attach any session-parked external buffers now matched by this hydrated root's world or
+    // manifest (handles surviving dormant roots that warm-load a cached index without running
+    // `handle_index_done`).
+    restore_matching_parked_docs_for_root(root, parked_open_docs, connection);
+    start_root_initial_indexing(connection, root, is_fresh, index_queue, index_tx, diag_tx);
+}
+
+fn restore_parked_doc_into_root(
+    to: &mut ServerState,
+    key: PathBuf,
+    mut parked: ParkedOpenDoc,
+    connection: &Connection,
+) {
+    if to.docs.contains_key(&key) {
+        return;
+    }
+    let uri = parked.doc.uri.clone();
+    parked.doc.parsed = None;
+    let is_rs = is_rust_source_path(&parked.doc.path);
+    Arc::make_mut(&mut to.open_texts).insert(key.clone(), Arc::clone(&parked.doc.text));
+    Arc::make_mut(&mut to.doc_versions).insert(key.clone(), parked.doc_version);
+    to.next_doc_version = to
+        .next_doc_version
+        .max(parked.doc_version.wrapping_add(1))
+        .max(1);
+    if let Some(cv) = parked.client_version {
+        Arc::make_mut(&mut to.client_versions).insert(key.clone(), cv);
+    }
+    to.uri_to_key.insert(uri.clone(), key.clone());
+    to.docs.insert(key.clone(), parked.doc);
+    to.dirty_overlay_stale = true;
+    to.overlay_gen = to.overlay_gen.wrapping_add(1);
+    to.syntax_rt.last_checked_sig.remove(&key);
+    if to.syntax_diagnostics_enabled && is_rs {
+        let now = Instant::now();
+        to.syntax_rt.pending.insert(
+            key.clone(),
+            PendingSyntaxCheck {
+                uri: uri.clone(),
+                scheduled_at: now,
+                due_at: now,
+            },
+        );
+    }
+    let (inactive_changed, log_msg) = refresh_inactive_cfg_for_doc(to, &key);
+    if inactive_changed {
+        publish_effective_for_uri(connection, to, &uri);
+    }
+    if let Some(msg) = log_msg {
+        let _ = connection
+            .sender
+            .send(Message::Notification(Notification::new(
+                "window/logMessage".to_owned(),
+                json!({ "type": 3, "message": msg }),
+            )));
+    }
+}
+
+fn root_references_disk_path(root: &ServerState, canon: &Path) -> bool {
+    root.indexed_file_sigs.contains_key(canon)
+        || root
+            .engine
+            .as_deref()
+            .is_some_and(|e| world_contains_source_path(e.world(), canon))
+        || root
+            .non_ws_crate_dirs
+            .iter()
+            .any(|dir| canon.starts_with(dir))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn broadcast_external_disk_invalidation(
+    roots: &mut [ServerState],
+    skip_idx: usize,
+    uri: &str,
+    canon: &Path,
+    connection: &Connection,
+    index_queue: &mut IndexDispatchQueue,
+    index_tx: &Sender<IndexDone>,
+    diag_tx: &Sender<DiagnosticsBatch>,
+) {
+    let ev = crate::proto::FileEvent {
+        uri: uri.to_owned(),
+        r#type: 2,
+    };
+    for (idx, r) in roots.iter_mut().enumerate() {
+        if idx == skip_idx || r.activation != RootActivation::Active {
+            continue;
+        }
+        // If this active root is still running its first cold index (engine & indexed file map
+        // not published yet), conservatively request a trailing reindex so a concurrent save to a
+        // shared path dependency can never be missed.
+        if r.indexing_in_flight && r.engine.is_none() {
+            r.pending_trailing_reindex = true;
+            continue;
+        }
+        if !root_references_disk_path(r, canon) {
+            continue;
+        }
+        if record_watched_file_changes(r, std::slice::from_ref(&ev)) && r.manifest_path.is_file() {
+            r.retry_attempt = 0;
+            r.next_retry_at = None;
+            index_queue.request(connection, r, false, index_tx);
+            if r.diag_runner.is_enabled() {
+                let (dv, cv) = capture_cargo_diag_doc_state(r);
+                let _ = r
+                    .diag_runner
+                    .trigger_with_doc_state(diag_tx.clone(), dv, cv);
+            }
+        }
+    }
+}
+
+/// Reconcile live `roots` against a new desired list of [`rsym_index::DiscoveredProject`]s
+/// (preserving unchanged roots, adding new roots lazily when total > 1, migrating/parking open
+/// unsaved buffers cleanly, activating every root that receives open docs, and retiring departed
+/// roots).
+#[allow(clippy::too_many_arguments)]
+fn reconcile_workspace_roots(
+    desired: Vec<rsym_index::DiscoveredProject>,
+    roots: &mut Vec<ServerState>,
+    parked_open_docs: &mut FxHashMap<PathBuf, ParkedOpenDoc>,
+    next_root_id: &mut u64,
+    last_active_root_idx: &mut usize,
+    session_defaults: &SessionDefaults,
+    scheduler: &QueryScheduler,
+    connection: &Connection,
+    index_queue: &mut IndexDispatchQueue,
+    external_nav: &mut ExternalNavContext,
+    index_tx: &Sender<IndexDone>,
+    diag_tx: &Sender<DiagnosticsBatch>,
+) {
+    let desired_canon: FxHashSet<PathBuf> = desired
+        .iter()
+        .map(|p| canonical_key_tolerant(&p.manifest_path))
+        .collect();
+    let mut old_roots = std::mem::take(roots);
+    let mut kept_by_manifest: FxHashMap<PathBuf, ServerState> = FxHashMap::default();
+    let mut departed_roots: Vec<ServerState> = Vec::new();
+    for r in old_roots.drain(..) {
+        let cm = canonical_key_tolerant(&r.manifest_path);
+        if desired_canon.contains(&cm) {
+            kept_by_manifest.insert(cm, r);
+        } else {
+            departed_roots.push(r);
+        }
+    }
+
+    let lazy_new = desired.len() > 1;
+    let mut newly_added_indices: Vec<usize> = Vec::new();
+    let mut roots_needing_activation: FxHashSet<usize> = FxHashSet::default();
+    for proj in desired {
+        let cm = canonical_key_tolerant(&proj.manifest_path);
+        if let Some(existing) = kept_by_manifest.remove(&cm) {
+            roots.push(existing);
+        } else {
+            let root_id = *next_root_id;
+            *next_root_id += 1;
+            let token = if lazy_new {
+                format!("{PROGRESS_TOKEN}/{root_id}")
+            } else {
+                PROGRESS_TOKEN.to_owned()
+            };
+            let new_root = init_dormant_workspace_root_state(
+                root_id,
+                proj.ws_root,
+                Some(&proj.manifest_path),
+                None,
+                session_defaults,
+                token,
+            );
+            newly_added_indices.push(roots.len());
+            roots.push(new_root);
+        }
+    }
+
+    // Migrate open documents whose longest-prefix match is now a newly added root.
+    for &new_idx in &newly_added_indices {
+        let new_canon = roots[new_idx].canon_ws_root.clone();
+        let new_depth = new_canon.components().count();
+        for idx in 0..roots.len() {
+            if idx == new_idx {
+                continue;
+            }
+            let old_depth = roots[idx].canon_ws_root.components().count();
+            let move_keys: Vec<PathBuf> = roots[idx]
+                .docs
+                .keys()
+                .filter(|k| {
+                    k.starts_with(&new_canon)
+                        && (!k.starts_with(&roots[idx].canon_ws_root) || new_depth > old_depth)
+                })
+                .cloned()
+                .collect();
+            for k in move_keys {
+                let (src, dst) = if idx < new_idx {
+                    let (left, right) = roots.split_at_mut(new_idx);
+                    (&mut left[idx], &mut right[0])
+                } else {
+                    let (left, right) = roots.split_at_mut(idx);
+                    (&mut right[0], &mut left[new_idx])
+                };
+                migrate_open_doc_between_roots(src, dst, &k, scheduler, connection);
+                roots_needing_activation.insert(new_idx);
+            }
+        }
+    }
+
+    // Migrate open documents from departed roots into surviving roots, or park them at session
+    // level so unsaved text/versions survive workspace unlink + relink without a fresh `didOpen`.
+    for mut removed in departed_roots {
+        index_queue.remove_root(removed.root_id);
+        external_nav.remove_root(removed.root_id);
+        let open_keys: Vec<PathBuf> = removed.docs.keys().cloned().collect();
+        for k in open_keys {
+            if let Some(target_idx) = find_matching_surviving_root_idx(roots, &k) {
+                migrate_open_doc_between_roots(
+                    &mut removed,
+                    &mut roots[target_idx],
+                    &k,
+                    scheduler,
+                    connection,
+                );
+                roots_needing_activation.insert(target_idx);
+            } else if let Some(mut doc) = removed.docs.remove(&k) {
+                let uri = doc.uri.clone();
+                removed.uri_to_key.remove(&uri);
+                removed.syntax_rt.remove_doc(&k);
+                scheduler.cancel_syntax_for_key(&k);
+                let doc_version = Arc::make_mut(&mut removed.doc_versions)
+                    .remove(&k)
+                    .unwrap_or(1);
+                let client_version = Arc::make_mut(&mut removed.client_versions).remove(&k);
+                Arc::make_mut(&mut removed.open_texts).remove(&k);
+                doc.parsed = None;
+                let origin_manifest = Some(canonical_key_tolerant(&removed.manifest_path));
+                parked_open_docs.insert(
+                    k,
+                    ParkedOpenDoc {
+                        doc,
+                        doc_version,
+                        client_version,
+                        origin_manifest,
+                    },
+                );
+            }
+        }
+        removed.diag_runner.cancel_active();
+        scheduler.cancel_syntax_for_root(removed.root_id);
+        clear_root_published_diagnostics(connection, &mut removed);
+        let retired_eng = removed.engine.take();
+        scheduler.retire_root(removed.root_id, retired_eng);
+        cleanup_degraded_world(&mut removed.active_degraded_world);
+    }
+
+    // Restore any session-parked open documents now covered by a current workspace root
+    // (matching either longest workspace prefix / loaded world containment OR the buffer's
+    // originating workspace manifest before hydration).
+    if !parked_open_docs.is_empty() && !roots.is_empty() {
+        let parked_keys: Vec<PathBuf> = parked_open_docs.keys().cloned().collect();
+        for k in parked_keys {
+            let target_idx = find_matching_surviving_root_idx(roots, &k).or_else(|| {
+                parked_open_docs
+                    .get(&k)
+                    .and_then(|p| p.origin_manifest.as_ref())
+                    .and_then(|om| {
+                        roots
+                            .iter()
+                            .position(|r| canonical_key_tolerant(&r.manifest_path) == *om)
+                    })
+            });
+            if let Some(target_idx) = target_idx
+                && let Some(parked) = parked_open_docs.remove(&k)
+            {
+                restore_parked_doc_into_root(&mut roots[target_idx], k, parked, connection);
+                roots_needing_activation.insert(target_idx);
+            }
+        }
+    }
+
+    // Activate newly added roots if sole root or owning docs, EVERY surviving root that received
+    // migrated/unparked docs (preventing dormant timer spin), and the sole root if shrinking to 1.
+    for &new_idx in &newly_added_indices {
+        if !lazy_new || !roots[new_idx].docs.is_empty() {
+            roots_needing_activation.insert(new_idx);
+        }
+    }
+    if roots.len() == 1 && roots[0].activation == RootActivation::Dormant {
+        roots_needing_activation.insert(0);
+    }
+    let mut act_sorted: Vec<usize> = roots_needing_activation.into_iter().collect();
+    act_sorted.sort_unstable();
+    for idx in act_sorted {
+        if idx < roots.len() {
+            ensure_root_activated(
+                connection,
+                &mut roots[idx],
+                parked_open_docs,
+                index_queue,
+                index_tx,
+                diag_tx,
+            );
+        }
+    }
+    if *last_active_root_idx >= roots.len() {
+        *last_active_root_idx = 0;
     }
 }
 
@@ -1992,12 +2614,15 @@ fn extract_request_doc_uri<'a>(method: &str, params: &'a Value) -> Option<&'a st
         .and_then(Value::as_str)
 }
 
-/// Longest-prefix path match across active workspace roots, preferring an open-document hit,
-/// then longest canonical workspace-root prefix, then indexed world containment, then fallback.
+/// Longest-prefix path match across workspace roots, preserving single-workspace zero-overhead
+/// fast path, preferring strict longest canonical workspace-root prefix, then dirty open buffers,
+/// then originating external navigation context (for shared path deps / registry / sysroot),
+/// then active-root indexed world containment, then fallback.
 fn route_root_idx_for_path(
     roots: &[ServerState],
     path: &Path,
     fallback_idx: usize,
+    external_nav: &ExternalNavContext,
 ) -> Option<usize> {
     if roots.is_empty() {
         return None;
@@ -2006,9 +2631,8 @@ fn route_root_idx_for_path(
         return Some(0);
     }
     let canon = canonical_key_tolerant(path);
-    if let Some(pos) = roots.iter().position(|r| r.docs.contains_key(&canon)) {
-        return Some(pos);
-    }
+    // 1. Strict longest workspace-root prefix ALWAYS wins for workspace-owned files (handling
+    //    nested workspaces accurately and preventing cross-workspace leakage).
     let mut best: Option<(usize, usize)> = None;
     for (idx, root) in roots.iter().enumerate() {
         if canon.starts_with(&root.canon_ws_root) {
@@ -2021,6 +2645,33 @@ fn route_root_idx_for_path(
     if let Some((idx, _)) = best {
         return Some(idx);
     }
+    // 2. For external files (shared path dep, Cargo registry, sysroot): if any root holds unsaved
+    //    dirty edits for this buffer, route there; otherwise prefer the originating workspace that
+    //    navigated to this file (never permanently pinning clean shared files to the first opener).
+    if let Some(pos) = roots
+        .iter()
+        .position(|r| r.docs.get(&canon).is_some_and(|d| d.is_dirty))
+    {
+        return Some(pos);
+    }
+    if let Some(rid) = external_nav.root_id_for(&canon)
+        && let Some(pos) = roots.iter().position(|r| r.root_id == rid)
+    {
+        return Some(pos);
+    }
+    // 3. Prefer the currently active root when its loaded world already contains this external file
+    //    (e.g. jumping around inside `std` or a shared dependency within the same navigation flow).
+    let safe_fallback = fallback_idx.min(roots.len().saturating_sub(1));
+    if roots[safe_fallback]
+        .engine
+        .as_deref()
+        .is_some_and(|e| world_contains_source_path(e.world(), &canon))
+    {
+        return Some(safe_fallback);
+    }
+    if let Some(pos) = roots.iter().position(|r| r.docs.contains_key(&canon)) {
+        return Some(pos);
+    }
     for (idx, root) in roots.iter().enumerate() {
         if root
             .engine
@@ -2030,23 +2681,28 @@ fn route_root_idx_for_path(
             return Some(idx);
         }
     }
-    Some(fallback_idx.min(roots.len().saturating_sub(1)))
+    Some(safe_fallback)
 }
 
-fn route_root_idx_for_uri(roots: &[ServerState], uri: &str, fallback_idx: usize) -> Option<usize> {
+fn route_root_idx_for_uri(
+    roots: &[ServerState],
+    uri: &str,
+    fallback_idx: usize,
+    external_nav: &ExternalNavContext,
+) -> Option<usize> {
     if roots.is_empty() {
         return None;
     }
     if roots.len() == 1 {
         return Some(0);
     }
+    if let Some(path) = uri_to_path(uri) {
+        return route_root_idx_for_path(roots, &path, fallback_idx, external_nav);
+    }
     if let Some(pos) = roots.iter().position(|r| r.uri_to_key.contains_key(uri)) {
         return Some(pos);
     }
-    let Some(path) = uri_to_path(uri) else {
-        return Some(fallback_idx.min(roots.len().saturating_sub(1)));
-    };
-    route_root_idx_for_path(roots, &path, fallback_idx)
+    Some(fallback_idx.min(roots.len().saturating_sub(1)))
 }
 
 /// Find a surviving workspace root that strictly covers `key` (by longest canonical root prefix,
@@ -2246,8 +2902,14 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         init_cargo_cfg,
     ) = parse_init_options(&init_params, &config, default_inlay);
     let (max_references, max_incoming_calls) = parse_limit_init_options(&init_params);
-    let initial_root_paths =
-        resolve_workspace_roots(&init_params, config.manifest_path.as_deref())?;
+    let initial_resolution =
+        resolve_initial_projects(&init_params, config.manifest_path.as_deref())?;
+    let mut base_search_roots = initial_resolution.base_search_roots;
+    let mut base_search_roots_is_synthetic_cwd =
+        initial_resolution.base_search_roots_is_synthetic_cwd;
+    let mut active_linked_projects = initial_resolution.active_linked_projects;
+    let skipped_non_string_linked = initial_resolution.skipped_non_string_linked;
+    let initial_projects = initial_resolution.projects;
     let client_caps = ClientCaps::from_init_params(&init_params);
     let supports_watch_dynamic = init_params
         .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
@@ -2290,7 +2952,8 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             { "globPattern": "**/rust-toolchain" },
                             { "globPattern": "**/rust-toolchain.toml" },
                             { "globPattern": "**/.rsym.toml" },
-                            { "globPattern": "**/rust-project.json" }
+                            { "globPattern": "**/rust-project.json" },
+                            { "globPattern": "**/.rust-project.json" }
                         ]
                     }
                 }]
@@ -2329,16 +2992,34 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         idle_gc_enabled,
     };
 
-    let multi_initial = initial_root_paths.len() > 1;
+    if skipped_non_string_linked > 0 {
+        let _ = connection.sender.send(Message::Notification(Notification::new(
+            "window/logMessage".to_owned(),
+            json!({
+                "type": 2,
+                "message": format!(
+                    "rsym: skipped {skipped_non_string_linked} non-string linkedProjects entry/entries (inline JSON project objects are not supported; pass manifest file paths)"
+                ),
+            }),
+        )));
+    }
+
+    let multi_initial = initial_projects.len() > 1;
+    if multi_initial && config.world_path.is_some() {
+        let _ = connection.sender.send(Message::Notification(Notification::new(
+            "window/logMessage".to_owned(),
+            json!({
+                "type": 2,
+                "message": "rsym: ignoring shared --world override across multiple independent workspaces; using per-workspace isolated .rsym/ indexes instead",
+            }),
+        )));
+    }
     let mut next_root_id = 1u64;
-    let mut roots: Vec<ServerState> = Vec::with_capacity(initial_root_paths.len().max(1));
-    let mut initial_fresh_flags: Vec<bool> = Vec::with_capacity(initial_root_paths.len());
-    for ws_root in initial_root_paths {
+    let mut roots: Vec<ServerState> = Vec::with_capacity(initial_projects.len().max(1));
+    let mut initial_fresh_flags: Vec<bool> = Vec::with_capacity(initial_projects.len());
+    for proj in initial_projects {
         let root_id = next_root_id;
         next_root_id += 1;
-        let explicit_manifest = (!multi_initial)
-            .then_some(config.manifest_path.as_deref())
-            .flatten();
         let explicit_world = (!multi_initial)
             .then_some(config.world_path.as_deref())
             .flatten();
@@ -2347,17 +3028,36 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         } else {
             PROGRESS_TOKEN.to_owned()
         };
-        let (root_state, is_fresh) = init_workspace_root_state(
-            root_id,
-            ws_root,
-            explicit_manifest,
-            explicit_world,
-            &session_defaults,
-            token,
-        );
-        roots.push(root_state);
-        initial_fresh_flags.push(is_fresh);
+        if multi_initial {
+            // Lazy multi-workspace startup: keep zero-I/O dormant descriptors until a file in
+            // that project is opened or queried!
+            let root_state = init_dormant_workspace_root_state(
+                root_id,
+                proj.ws_root,
+                Some(&proj.manifest_path),
+                None,
+                &session_defaults,
+                token,
+            );
+            roots.push(root_state);
+            initial_fresh_flags.push(false);
+        } else {
+            // Single-workspace zero-overhead fast path: hydrate & start immediately.
+            let (root_state, is_fresh) = init_workspace_root_state(
+                root_id,
+                proj.ws_root,
+                Some(&proj.manifest_path),
+                explicit_world,
+                &session_defaults,
+                token,
+            );
+            roots.push(root_state);
+            initial_fresh_flags.push(is_fresh);
+        }
     }
+    let mut index_queue = IndexDispatchQueue::from_env();
+    let mut external_nav = ExternalNavContext::default();
+    let mut parked_open_docs: FxHashMap<PathBuf, ParkedOpenDoc> = FxHashMap::default();
     let mut last_active_root_idx: usize = 0;
     let mut last_activity = Instant::now();
     let mut idle_purged = false;
@@ -2487,6 +3187,8 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                             id: bg_id,
                                             resp,
                                             log_notice,
+                                            source_root_id: 0,
+                                            record_external_nav: false,
                                         })
                                         .is_err()
                                     {
@@ -2518,6 +3220,8 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                             id: bg_id,
                                             resp: err_resp,
                                             log_notice: None,
+                                            source_root_id: 0,
+                                            record_external_nav: false,
                                         })
                                         .is_err()
                                     {
@@ -2529,6 +3233,13 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                     }
                     NextWork::Run(job) => {
                         let id = job.req.id.clone();
+                        let source_root_id = job.snapshot.root_id;
+                        let record_external_nav = matches!(
+                            job.req.method.as_str(),
+                            "textDocument/definition"
+                                | "textDocument/typeDefinition"
+                                | "textDocument/implementation"
+                        );
                         let heavy = matches!(
                             job.req.method.as_str(),
                             "textDocument/references"
@@ -2566,6 +3277,8 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                         id,
                                         resp,
                                         log_notice,
+                                        source_root_id,
+                                        record_external_nav,
                                     })
                                     .is_err()
                                 {
@@ -2611,6 +3324,8 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                         id,
                                         resp: err_resp,
                                         log_notice: None,
+                                        source_root_id,
+                                        record_external_nav: false,
                                     })
                                     .is_err()
                                 {
@@ -2625,7 +3340,16 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         .map_err(|e| io::Error::other(format!("spawn query worker: {e}")))?;
 
     for (root, is_fresh) in roots.iter_mut().zip(initial_fresh_flags) {
-        start_root_initial_indexing(connection, root, is_fresh, &index_tx, &diag_tx);
+        if root.activation == RootActivation::Active {
+            start_root_initial_indexing(
+                connection,
+                root,
+                is_fresh,
+                &mut index_queue,
+                &index_tx,
+                &diag_tx,
+            );
+        }
     }
 
     let tick = crossbeam_channel::tick(Duration::from_secs(2));
@@ -2634,14 +3358,19 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
     loop {
         let syntax_timer = roots
             .iter()
-            .filter(|r| r.syntax_diagnostics_enabled)
+            .filter(|r| r.activation == RootActivation::Active && r.syntax_diagnostics_enabled)
             .filter_map(|r| next_syntax_check_wait(&r.syntax_rt.pending))
             .min()
             .map(crossbeam_channel::after)
             .unwrap_or_else(|| never_rx.clone());
         let retry_timer = roots
             .iter()
-            .filter(|r| !r.indexing_in_flight && r.engine_state != EngineState::Full)
+            .filter(|r| {
+                r.activation == RootActivation::Active
+                    && !r.indexing_in_flight
+                    && !r.index_queued
+                    && r.engine_state != EngineState::Full
+            })
             .filter_map(|r| r.next_retry_at)
             .min()
             .map(|due| crossbeam_channel::after(due.saturating_duration_since(Instant::now())))
@@ -2676,24 +3405,42 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                         .pointer("/arguments/0")
                                         .and_then(Value::as_str);
                                     if let Some(uri) = target_uri
-                                        && let Some(idx) =
-                                            route_root_idx_for_uri(&roots, uri, last_active_root_idx)
+                                        && let Some(idx) = route_root_idx_for_uri(
+                                            &roots,
+                                            uri,
+                                            last_active_root_idx,
+                                            &external_nav,
+                                        )
                                     {
-                                        handle_execute_command(connection, &mut roots[idx], req, &index_tx)
+                                        ensure_root_activated(
+                                            connection,
+                                            &mut roots[idx],
+                                            &mut parked_open_docs,
+                                            &mut index_queue,
+                                            &index_tx,
+                                            &diag_tx,
+                                        );
+                                        handle_execute_command(
+                                            connection,
+                                            &mut roots[idx],
+                                            req,
+                                            &mut index_queue,
+                                            &index_tx,
+                                        )
                                     } else if roots.is_empty() {
                                         Response::new_ok(req.id, json!({ "status": "no_workspace" }))
                                     } else {
                                         let mut scheduled = false;
+                                        let multi_roots = roots.len() > 1;
                                         for r in &mut roots {
+                                            if r.activation != RootActivation::Active && multi_roots {
+                                                continue;
+                                            }
                                             r.retry_attempt = 0;
                                             r.next_retry_at = None;
                                             if r.manifest_path.is_file() {
                                                 scheduled = true;
-                                                if !r.indexing_in_flight {
-                                                    spawn_background_index(connection, r, &index_tx, false);
-                                                } else {
-                                                    r.pending_trailing_reindex = true;
-                                                }
+                                                index_queue.request(connection, r, false, &index_tx);
                                             }
                                         }
                                         Response::new_ok(
@@ -2710,15 +3457,29 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                         .filter(|a| a.len() >= 2)
                                         .and_then(|a| a[0].as_str());
                                     let idx_opt = match target_uri {
-                                        Some(u) => route_root_idx_for_uri(&roots, u, last_active_root_idx),
+                                        Some(u) => route_root_idx_for_uri(
+                                            &roots,
+                                            u,
+                                            last_active_root_idx,
+                                            &external_nav,
+                                        ),
                                         None => (!roots.is_empty())
                                             .then(|| last_active_root_idx.min(roots.len().saturating_sub(1))),
                                     };
                                     if let Some(idx) = idx_opt {
+                                        ensure_root_activated(
+                                            connection,
+                                            &mut roots[idx],
+                                            &mut parked_open_docs,
+                                            &mut index_queue,
+                                            &index_tx,
+                                            &diag_tx,
+                                        );
                                         let resp = handle_execute_command(
                                             connection,
                                             &mut roots[idx],
                                             req,
+                                            &mut index_queue,
                                             &index_tx,
                                         );
                                         if roots[idx].diag_runner.is_enabled()
@@ -2771,15 +3532,45 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             continue;
                         }
 
+                        // Empty `workspace/symbol` query MUST return `[]` immediately without waking
+                        // dormant workspaces or hitting the worker thread!
+                        if req.method == "workspace/symbol"
+                            && req
+                                .params
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .is_none_or(str::is_empty)
+                        {
+                            let _ = connection
+                                .sender
+                                .send(Message::Response(Response::new_ok(req.id, json!([]))));
+                            continue;
+                        }
+
                         let req_target_uri = extract_request_doc_uri(&req.method, &req.params);
                         let root_idx = match req_target_uri {
-                            Some(uri) => {
-                                route_root_idx_for_uri(&roots, uri, last_active_root_idx)
-                                    .unwrap_or(0)
-                            }
+                            Some(uri) => route_root_idx_for_uri(
+                                &roots,
+                                uri,
+                                last_active_root_idx,
+                                &external_nav,
+                            )
+                            .unwrap_or(0),
                             None => last_active_root_idx.min(roots.len().saturating_sub(1)),
                         };
                         last_active_root_idx = root_idx;
+                        // Lazily activate dormant workspaces ONLY on document-targeted requests
+                        // (never trigger cold indexing across all workspaces on `workspace/symbol`).
+                        if req.method != "workspace/symbol" {
+                            ensure_root_activated(
+                                connection,
+                                &mut roots[root_idx],
+                                &mut parked_open_docs,
+                                &mut index_queue,
+                                &index_tx,
+                                &diag_tx,
+                            );
+                        }
 
                         let cancel = Arc::new(AtomicBool::new(false));
                         let req_id = req.id.clone();
@@ -2807,23 +3598,67 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                         let mut snapshot = if is_pure_text_request(&req.method) {
                             build_text_snapshot(&roots[root_idx])
                         } else {
-                            if let Some(retired) = maybe_reload_external_world(&mut roots[root_idx]) {
+                            if roots[root_idx].activation == RootActivation::Active
+                                && let Some(retired) = maybe_reload_external_world(&mut roots[root_idx])
+                            {
                                 scheduler.request_worker_trim(Some(retired));
                                 refresh_all_open_inactive_cfg(connection, &mut roots[root_idx]);
                             }
                             build_lightweight_query_snapshot(&mut roots[root_idx])
                         };
+                        if req.method == "textDocument/rename"
+                            && (roots.len() > 1 || !parked_open_docs.is_empty())
+                        {
+                            let mut other_dirty: FxHashSet<PathBuf> = FxHashSet::default();
+                            for (idx, r) in roots.iter().enumerate() {
+                                if idx == root_idx {
+                                    continue;
+                                }
+                                for (k, d) in &r.docs {
+                                    if d.is_dirty {
+                                        other_dirty.insert(k.clone());
+                                    }
+                                }
+                            }
+                            for (k, p) in &parked_open_docs {
+                                if p.doc.is_dirty {
+                                    other_dirty.insert(k.clone());
+                                }
+                            }
+                            if !other_dirty.is_empty() {
+                                snapshot.other_roots_dirty_files = Arc::new(other_dirty);
+                            }
+                        }
                         if req.method == "workspace/symbol" && roots.len() > 1 {
+                            let mk_dormant = |r: &ServerState| DormantWorldTarget {
+                                ws_root: (*r.ws_root).clone(),
+                                manifest_path: r.manifest_path.clone(),
+                                world_path: r.world_path.clone(),
+                                init_cargo_cfg: r.init_cargo_cfg.clone(),
+                                explicit_cargo_override: r.explicit_cargo_override,
+                                include_std: r.include_std,
+                                explicit_include_std: r.explicit_include_std,
+                                allow_proc_macros: r.allow_proc_macros,
+                            };
+                            if roots[root_idx].activation == RootActivation::Dormant
+                                && roots[root_idx].world_path.is_file()
+                            {
+                                snapshot.dormant_worlds.push(mk_dormant(&roots[root_idx]));
+                            }
                             for (idx, r) in roots.iter_mut().enumerate() {
                                 if idx == root_idx {
                                     continue;
                                 }
-                                if let Some(retired) = maybe_reload_external_world(r) {
-                                    scheduler.request_worker_trim(Some(retired));
-                                    refresh_all_open_inactive_cfg(connection, r);
-                                }
-                                if let Some(ref eng) = r.engine {
-                                    snapshot.extra_workspace_engines.push(Arc::clone(eng));
+                                if r.activation == RootActivation::Active {
+                                    if let Some(retired) = maybe_reload_external_world(r) {
+                                        scheduler.request_worker_trim(Some(retired));
+                                        refresh_all_open_inactive_cfg(connection, r);
+                                    }
+                                    if let Some(ref eng) = r.engine {
+                                        snapshot.extra_workspace_engines.push(Arc::clone(eng));
+                                    }
+                                } else if r.world_path.is_file() {
+                                    snapshot.dormant_worlds.push(mk_dormant(r));
                                 }
                             }
                         }
@@ -2865,103 +3700,78 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             if let Ok(p) =
                                 serde_json::from_value::<DidChangeWorkspaceFoldersParams>(not.params)
                             {
-                                // 1. Detach departed workspace folders first (defer teardown until
-                                //    surviving/added roots are known so open unsaved buffers can
-                                //    migrate cleanly instead of being dropped!).
-                                let mut departed_roots: Vec<ServerState> = Vec::new();
-                                for folder in p.event.removed {
-                                    let Some(rem_path) = uri_to_path(&folder.uri) else {
-                                        continue;
-                                    };
-                                    let rem_canon = canonical_key_tolerant(&rem_path);
-                                    if let Some(pos) =
-                                        roots.iter().position(|r| r.canon_ws_root == rem_canon)
-                                    {
-                                        departed_roots.push(roots.remove(pos));
+                                let prev_first_base = base_search_roots
+                                    .first()
+                                    .map(|b| canonical_key_tolerant(b));
+                                for folder in &p.event.removed {
+                                    if let Some(rem_path) = uri_to_path(&folder.uri) {
+                                        let rem_canon = canonical_key_tolerant(&rem_path);
+                                        base_search_roots
+                                            .retain(|b| canonical_key_tolerant(b) != rem_canon);
                                     }
                                 }
-                                // 2. Add new workspace folders cleanly (independent config/world/overlay).
-                                for folder in p.event.added {
-                                    let Some(add_path) = uri_to_path(&folder.uri) else {
-                                        continue;
-                                    };
-                                    let add_canon = canonical_key_tolerant(&add_path);
-                                    if roots.iter().any(|r| r.canon_ws_root == add_canon) {
-                                        continue;
-                                    }
-                                    let root_id = next_root_id;
-                                    next_root_id += 1;
-                                    let token = format!("{PROGRESS_TOKEN}/{root_id}");
-                                    let (mut new_root, is_fresh) = init_workspace_root_state(
-                                        root_id,
-                                        add_path,
-                                        None,
-                                        None,
-                                        &session_defaults,
-                                        token,
-                                    );
-                                    // Migrate any already-open documents whose longest-prefix match
-                                    // is now this newly added root.
-                                    let new_depth = new_root.canon_ws_root.components().count();
-                                    for old_root in &mut roots {
-                                        let old_depth = old_root.canon_ws_root.components().count();
-                                        let move_keys: Vec<PathBuf> = old_root
-                                            .docs
-                                            .keys()
-                                            .filter(|k| {
-                                                k.starts_with(&new_root.canon_ws_root)
-                                                    && (!k.starts_with(&old_root.canon_ws_root)
-                                                        || new_depth > old_depth)
-                                            })
-                                            .cloned()
-                                            .collect();
-                                        for k in move_keys {
-                                            migrate_open_doc_between_roots(
-                                                old_root,
-                                                &mut new_root,
-                                                &k,
-                                                &scheduler,
-                                                connection,
-                                            );
-                                        }
-                                    }
-                                    start_root_initial_indexing(
-                                        connection,
-                                        &mut new_root,
-                                        is_fresh,
-                                        &index_tx,
-                                        &diag_tx,
-                                    );
-                                    roots.push(new_root);
+                                if base_search_roots_is_synthetic_cwd && !p.event.added.is_empty() {
+                                    base_search_roots.clear();
+                                    base_search_roots_is_synthetic_cwd = false;
                                 }
-                                // 3. Migrate open documents from each departed root into any
-                                //    matching surviving root (e.g. enclosing parent root) BEFORE
-                                //    dropping its ServerState and clearing remaining diagnostics.
-                                for mut removed in departed_roots {
-                                    let open_keys: Vec<PathBuf> =
-                                        removed.docs.keys().cloned().collect();
-                                    for k in open_keys {
-                                        if let Some(target_idx) =
-                                            find_matching_surviving_root_idx(&roots, &k)
+                                for folder in &p.event.added {
+                                    if let Some(add_path) = uri_to_path(&folder.uri) {
+                                        let add_canon = canonical_key_tolerant(&add_path);
+                                        if !base_search_roots
+                                            .iter()
+                                            .any(|b| canonical_key_tolerant(b) == add_canon)
                                         {
-                                            migrate_open_doc_between_roots(
-                                                &mut removed,
-                                                &mut roots[target_idx],
-                                                &k,
-                                                &scheduler,
-                                                connection,
-                                            );
+                                            base_search_roots.push(add_path);
                                         }
                                     }
-                                    removed.diag_runner.cancel_active();
-                                    scheduler.cancel_syntax_for_root(removed.root_id);
-                                    clear_root_published_diagnostics(connection, &mut removed);
-                                    let retired_eng = removed.engine.take();
-                                    scheduler.retire_root(removed.root_id, retired_eng);
-                                    cleanup_degraded_world(&mut removed.active_degraded_world);
                                 }
-                                if last_active_root_idx >= roots.len() {
-                                    last_active_root_idx = 0;
+                                let new_first_base = base_search_roots
+                                    .first()
+                                    .map(|b| canonical_key_tolerant(b));
+                                if config.manifest_path.is_none() {
+                                    if active_linked_projects.is_none() {
+                                        let desired =
+                                            discover_or_fallback_projects(&base_search_roots);
+                                        reconcile_workspace_roots(
+                                            desired,
+                                            &mut roots,
+                                            &mut parked_open_docs,
+                                            &mut next_root_id,
+                                            &mut last_active_root_idx,
+                                            &session_defaults,
+                                            &scheduler,
+                                            connection,
+                                            &mut index_queue,
+                                            &mut external_nav,
+                                            &index_tx,
+                                            &diag_tx,
+                                        );
+                                    } else if prev_first_base != new_first_base
+                                        && let Some(ref entries) = active_linked_projects
+                                        && entries.iter().any(|e| !Path::new(e).is_absolute())
+                                    {
+                                        let base_dir = base_search_roots
+                                            .first()
+                                            .cloned()
+                                            .or_else(|| std::env::current_dir().ok())
+                                            .unwrap_or_else(|| PathBuf::from("."));
+                                        let desired =
+                                            rsym_index::resolve_linked_projects(entries, &base_dir);
+                                        reconcile_workspace_roots(
+                                            desired,
+                                            &mut roots,
+                                            &mut parked_open_docs,
+                                            &mut next_root_id,
+                                            &mut last_active_root_idx,
+                                            &session_defaults,
+                                            &scheduler,
+                                            connection,
+                                            &mut index_queue,
+                                            &mut external_nav,
+                                            &index_tx,
+                                            &diag_tx,
+                                        );
+                                    }
                                 }
                             }
                             continue;
@@ -2980,23 +3790,23 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                 if trigger.refresh_inlay_hints {
                                     any_refresh_inlay = true;
                                 }
-                                if trigger.reindex && r.manifest_path.is_file() {
-                                    r.retry_attempt = 0;
-                                    r.next_retry_at = None;
-                                    if !r.indexing_in_flight {
-                                        spawn_background_index(connection, r, &index_tx, false);
-                                    } else {
-                                        r.pending_trailing_reindex = true;
+                                // Never wake dormant workspaces purely because global settings changed;
+                                // they will pick up updated `init_cargo_cfg`/`SessionDefaults` lazily.
+                                if r.activation == RootActivation::Active {
+                                    if trigger.reindex && r.manifest_path.is_file() {
+                                        r.retry_attempt = 0;
+                                        r.next_retry_at = None;
+                                        index_queue.request(connection, r, false, &index_tx);
                                     }
-                                }
-                                if trigger.diagnostics
-                                    && r.diag_runner.is_enabled()
-                                    && r.manifest_path.is_file()
-                                {
-                                    let (dv, cv) = capture_cargo_diag_doc_state(r);
-                                    let _ = r
-                                        .diag_runner
-                                        .trigger_with_doc_state(diag_tx.clone(), dv, cv);
+                                    if trigger.diagnostics
+                                        && r.diag_runner.is_enabled()
+                                        && r.manifest_path.is_file()
+                                    {
+                                        let (dv, cv) = capture_cargo_diag_doc_state(r);
+                                        let _ = r
+                                            .diag_runner
+                                            .trigger_with_doc_state(diag_tx.clone(), dv, cv);
+                                    }
                                 }
                             }
                             // Sync session defaults (including Cargo target/features) directly from
@@ -3006,6 +3816,55 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                 &mut session_defaults,
                                 &params_val,
                             );
+                            // Dynamic RA `linkedProjects` update (non-empty replaces auto-discovery;
+                            // empty `[]` restores automatic discovery from `workspaceFolders`).
+                            if config.manifest_path.is_none() {
+                                let (linked_opt, skipped_non_str) =
+                                    parse_linked_projects_from_did_change_config(&params_val);
+                                if skipped_non_str > 0 {
+                                    let _ = connection.sender.send(Message::Notification(
+                                        Notification::new(
+                                            "window/logMessage".to_owned(),
+                                            json!({
+                                                "type": 2,
+                                                "message": format!(
+                                                    "rsym: skipped {skipped_non_str} non-string linkedProjects entry/entries in didChangeConfiguration"
+                                                ),
+                                            }),
+                                        ),
+                                    ));
+                                }
+                                if let Some(entries) = linked_opt {
+                                    let desired = if entries.is_empty() {
+                                        active_linked_projects = None;
+                                        discover_or_fallback_projects(&base_search_roots)
+                                    } else {
+                                        let base_dir = base_search_roots
+                                            .first()
+                                            .cloned()
+                                            .or_else(|| std::env::current_dir().ok())
+                                            .unwrap_or_else(|| PathBuf::from("."));
+                                        let projs =
+                                            rsym_index::resolve_linked_projects(&entries, &base_dir);
+                                        active_linked_projects = Some(entries);
+                                        projs
+                                    };
+                                    reconcile_workspace_roots(
+                                        desired,
+                                        &mut roots,
+                                        &mut parked_open_docs,
+                                        &mut next_root_id,
+                                        &mut last_active_root_idx,
+                                        &session_defaults,
+                                        &scheduler,
+                                        connection,
+                                        &mut index_queue,
+                                        &mut external_nav,
+                                        &index_tx,
+                                        &diag_tx,
+                                    );
+                                }
+                            }
                             if any_refresh_inlay && client_caps.inlay_hint_refresh_support {
                                 session_inlay_refresh_seq += 1;
                                 let req_id = RequestId::from(format!(
@@ -3032,10 +3891,41 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                 let mut per_root_changes: FxHashMap<usize, Vec<crate::proto::FileEvent>> =
                                     FxHashMap::default();
                                 for ev in p.changes {
-                                    if let Some(idx) =
-                                        route_root_idx_for_uri(&roots, &ev.uri, last_active_root_idx)
-                                    {
-                                        per_root_changes.entry(idx).or_default().push(ev);
+                                    let primary_idx = route_root_idx_for_uri(
+                                        &roots,
+                                        &ev.uri,
+                                        last_active_root_idx,
+                                        &external_nav,
+                                    );
+                                    let ev_canon = uri_to_path(&ev.uri)
+                                        .map(|p| canonical_key_tolerant(&p));
+                                    if roots.len() <= 1 {
+                                        if let Some(idx) = primary_idx
+                                            && roots[idx].activation == RootActivation::Active
+                                        {
+                                            per_root_changes.entry(idx).or_default().push(ev);
+                                        }
+                                    } else {
+                                        // Broadcast disk invalidation to the primary active root
+                                        // AND every active root indexing this file (e.g. shared
+                                        // path dependencies), while never waking dormant roots.
+                                        for (idx, r) in roots.iter_mut().enumerate() {
+                                            if r.activation != RootActivation::Active {
+                                                continue;
+                                            }
+                                            let matches_primary = primary_idx == Some(idx);
+                                            let matches_dep = ev_canon
+                                                .as_deref()
+                                                .is_some_and(|c| root_references_disk_path(r, c));
+                                            if matches_primary || matches_dep {
+                                                per_root_changes
+                                                    .entry(idx)
+                                                    .or_default()
+                                                    .push(ev.clone());
+                                            } else if r.indexing_in_flight && r.engine.is_none() {
+                                                r.pending_trailing_reindex = true;
+                                            }
+                                        }
                                     }
                                 }
                                 for (idx, changes) in per_root_changes {
@@ -3043,11 +3933,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                     if record_watched_file_changes(r, &changes) && r.manifest_path.is_file() {
                                         r.retry_attempt = 0;
                                         r.next_retry_at = None;
-                                        if !r.indexing_in_flight {
-                                            spawn_background_index(connection, r, &index_tx, false);
-                                        } else {
-                                            r.pending_trailing_reindex = true;
-                                        }
+                                        index_queue.request(connection, r, false, &index_tx);
                                         if r.diag_runner.is_enabled() {
                                             let (dv, cv) = capture_cargo_diag_doc_state(r);
                                             let _ = r.diag_runner.trigger_with_doc_state(
@@ -3086,20 +3972,163 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             }
                         }
 
-                        let target_uri = not
+                        let target_uri_owned = not
                             .params
                             .pointer("/textDocument/uri")
-                            .and_then(Value::as_str);
-                        let Some(root_idx) = target_uri
-                            .and_then(|u| route_root_idx_for_uri(&roots, u, last_active_root_idx))
-                            .or_else(|| {
-                                (!roots.is_empty())
-                                    .then(|| last_active_root_idx.min(roots.len().saturating_sub(1)))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let target_uri = target_uri_owned.as_deref();
+                        let is_doc_close = not.method == "textDocument/didClose";
+                        let is_doc_save = not.method == "textDocument/didSave";
+                        let is_doc_change_or_save = matches!(
+                            not.method.as_str(),
+                            "textDocument/didChange" | "textDocument/didSave"
+                        );
+                        let is_doc_open_or_edit = matches!(
+                            not.method.as_str(),
+                            "textDocument/didOpen"
+                                | "textDocument/didChange"
+                                | "textDocument/didSave"
+                        );
+                        // Maintain session-level parked buffers when a file's workspace is
+                        // temporarily unlinked (no root owns it) so edits/closes are never lost.
+                        if let Some(u) = target_uri
+                            && let Some(p) = uri_to_path(u)
+                        {
+                            let k = canonical_key_tolerant(&p);
+                            if is_doc_close {
+                                parked_open_docs.remove(&k);
+                            } else if roots.is_empty()
+                                || (parked_open_docs.contains_key(&k)
+                                    && find_matching_surviving_root_idx(&roots, &k).is_none())
+                            {
+                                match not.method.as_str() {
+                                    "textDocument/didOpen" => {
+                                        if let Ok(op) = serde_json::from_value::<
+                                            DidOpenTextDocumentParams,
+                                        >(not.params)
+                                        {
+                                            let is_dirty = fs::read_to_string(&p)
+                                                .ok()
+                                                .as_deref()
+                                                != Some(op.text_document.text.as_str());
+                                            parked_open_docs.insert(
+                                                k,
+                                                ParkedOpenDoc {
+                                                    doc: OpenDocument {
+                                                        uri: op.text_document.uri,
+                                                        path: p,
+                                                        text: Arc::from(op.text_document.text),
+                                                        is_dirty,
+                                                        parsed: None,
+                                                        line_index: None,
+                                                    },
+                                                    doc_version: 1,
+                                                    client_version: op.text_document.version,
+                                                    origin_manifest: None,
+                                                },
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    "textDocument/didChange" => {
+                                        if let Ok(cp) = serde_json::from_value::<
+                                            DidChangeTextDocumentParams,
+                                        >(not.params)
+                                            && let Some(parked) = parked_open_docs.get_mut(&k)
+                                            && !cp.content_changes.is_empty()
+                                        {
+                                            let next = apply_content_changes_with_index(
+                                                Some(parked.doc.text.as_ref()),
+                                                &mut parked.doc.line_index,
+                                                cp.content_changes,
+                                            );
+                                            parked.doc.text = Arc::from(next);
+                                            parked.doc.is_dirty = true;
+                                            parked.doc_version =
+                                                parked.doc_version.wrapping_add(1).max(1);
+                                            if let Some(v) = cp.text_document.version {
+                                                parked.client_version = Some(v);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    "textDocument/didSave" => {
+                                        if let Some(parked) = parked_open_docs.get_mut(&k) {
+                                            parked.doc.is_dirty = false;
+                                        }
+                                        // Still broadcast disk invalidation to any active root
+                                        // referencing this file (or currently mid-cold-index).
+                                        broadcast_external_disk_invalidation(
+                                            &mut roots,
+                                            usize::MAX,
+                                            u,
+                                            &k,
+                                            connection,
+                                            &mut index_queue,
+                                            &index_tx,
+                                            &diag_tx,
+                                        );
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            } else if not.method == "textDocument/didOpen" {
+                                parked_open_docs.remove(&k);
+                            }
+                        }
+                        let open_owner_idx = target_uri
+                            .and_then(|u| roots.iter().position(|r| r.uri_to_key.contains_key(u)));
+                        let Some(root_idx) = (if is_doc_close {
+                            open_owner_idx
+                        } else {
+                            None
+                        })
+                        .or_else(|| {
+                            target_uri.and_then(|u| {
+                                route_root_idx_for_uri(
+                                    &roots,
+                                    u,
+                                    last_active_root_idx,
+                                    &external_nav,
+                                )
                             })
-                        else {
+                        })
+                        .or_else(|| {
+                            (!roots.is_empty())
+                                .then(|| last_active_root_idx.min(roots.len().saturating_sub(1)))
+                        }) else {
                             continue;
                         };
+                        // If a clean external buffer (e.g. shared path dependency) was opened
+                        // under another workspace and the user later navigated from `root_idx` and
+                        // started editing/saving it, migrate the open buffer to `root_idx` first.
+                        if is_doc_change_or_save
+                            && let Some(owner_idx) = open_owner_idx
+                            && owner_idx != root_idx
+                            && let Some(u) = target_uri
+                            && let Some(key) = roots[owner_idx].uri_to_key.get(u).cloned()
+                        {
+                            let (src, dst) = if owner_idx < root_idx {
+                                let (left, right) = roots.split_at_mut(root_idx);
+                                (&mut left[owner_idx], &mut right[0])
+                            } else {
+                                let (left, right) = roots.split_at_mut(owner_idx);
+                                (&mut right[0], &mut left[root_idx])
+                            };
+                            migrate_open_doc_between_roots(src, dst, &key, &scheduler, connection);
+                        }
                         last_active_root_idx = root_idx;
+                        if is_doc_open_or_edit {
+                            ensure_root_activated(
+                                connection,
+                                &mut roots[root_idx],
+                                &mut parked_open_docs,
+                                &mut index_queue,
+                                &index_tx,
+                                &diag_tx,
+                            );
+                        }
                         let r = &mut roots[root_idx];
                         let trigger = handle_notification(r, not);
                         if trigger.cancel_all_syntax {
@@ -3124,6 +4153,9 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             }
                         }
                         if let Some((closed_key, closed_uri, closed_bytes)) = trigger.closed_doc {
+                            if is_doc_close {
+                                external_nav.remove_path(&closed_key);
+                            }
                             scheduler.cancel_syntax_for_key(&closed_key);
                             let had_syntax = r.syntax_diags.remove(&closed_uri).is_some();
                             let had_inactive = r.inactive_cfg_diags.remove(&closed_uri).is_some();
@@ -3137,14 +4169,13 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                         for uri in trigger.republish_diag_uris {
                             publish_effective_for_uri(connection, r, &uri);
                         }
-                        if trigger.reindex && r.manifest_path.is_file() {
+                        if trigger.reindex
+                            && r.activation == RootActivation::Active
+                            && r.manifest_path.is_file()
+                        {
                             r.retry_attempt = 0;
                             r.next_retry_at = None;
-                            if !r.indexing_in_flight {
-                                spawn_background_index(connection, r, &index_tx, false);
-                            } else {
-                                r.pending_trailing_reindex = true;
-                            }
+                            index_queue.request(connection, r, false, &index_tx);
                         }
                         // Deliverable 5: Skip dirty-doc disk re-reading (`capture_cargo_diag_doc_state`)
                         // completely when Cargo diagnostics are disabled!
@@ -3156,6 +4187,25 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             let _ = r
                                 .diag_runner
                                 .trigger_with_doc_state(diag_tx.clone(), dv, cv);
+                        }
+                        // When saving a shared path dependency or file referenced by other active
+                        // workspaces, broadcast disk invalidation so sibling consumers never stay stale.
+                        if is_doc_save
+                            && roots.len() > 1
+                            && let Some(u) = target_uri
+                            && let Some(p) = uri_to_path(u)
+                        {
+                            let canon = canonical_key_tolerant(&p);
+                            broadcast_external_disk_invalidation(
+                                &mut roots,
+                                root_idx,
+                                u,
+                                &canon,
+                                connection,
+                                &mut index_queue,
+                                &index_tx,
+                                &diag_tx,
+                            );
                         }
                     }
                     Message::Response(resp) => {
@@ -3196,8 +4246,19 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
             recv(resp_rx) -> item => {
                 if let Ok(qr) = item {
                     active_cancels.remove(&qr.id);
+                    if qr.record_external_nav {
+                        record_external_nav_targets_from_response(
+                            &mut external_nav,
+                            &roots,
+                            qr.source_root_id,
+                            qr.resp.result.as_ref(),
+                        );
+                    }
                     let _ = connection.sender.send(Message::Response(qr.resp));
                     for r in &mut roots {
+                        if r.activation != RootActivation::Active {
+                            continue;
+                        }
                         if let Some(ref eng) = r.engine
                             && eng.missing_shard_count() > 0
                         {
@@ -3205,11 +4266,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             if r.manifest_path.is_file()
                                 && r.next_retry_at.is_none_or(|t| Instant::now() >= t)
                             {
-                                if !r.indexing_in_flight {
-                                    spawn_background_index(connection, r, &index_tx, false);
-                                } else {
-                                    r.pending_trailing_reindex = true;
-                                }
+                                index_queue.request(connection, r, false, &index_tx);
                             }
                         }
                     }
@@ -3227,7 +4284,9 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
             recv(syntax_timer) -> _ => {
                 let busy = !active_cancels.is_empty();
                 for r in &mut roots {
-                    dispatch_due_syntax_checks(r, &scheduler, busy);
+                    if r.activation == RootActivation::Active {
+                        dispatch_due_syntax_checks(r, &scheduler, busy);
+                    }
                 }
             }
             recv(syntax_rx) -> res => {
@@ -3240,24 +4299,34 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
             recv(retry_timer) -> _ => {
                 let now = Instant::now();
                 for r in &mut roots {
-                    if !r.indexing_in_flight
+                    if r.activation == RootActivation::Active
+                        && !r.indexing_in_flight
+                        && !r.index_queued
                         && r.engine_state != EngineState::Full
                         && r.manifest_path.is_file()
                         && r.next_retry_at.is_some_and(|due| due <= now)
                     {
                         r.next_retry_at = None;
                         r.retry_attempt = r.retry_attempt.saturating_add(1);
-                        spawn_background_index(connection, r, &index_tx, false);
+                        index_queue.request(connection, r, false, &index_tx);
                     }
                 }
             }
             recv(index_rx) -> done => {
                 if let Ok(done) = done {
+                    index_queue.on_finished();
                     if let Some(r) = roots.iter_mut().find(|r| r.root_id == done.root_id) {
                         r.indexing_in_flight = false;
                         // Ignore stale out-of-order completion from an earlier index generation.
                         if done.index_gen == r.index_gen {
                             let outcome = handle_index_done(connection, r, done.result);
+                            // Restore any parked external docs (e.g. shared path deps) now known to
+                            // belong to this root's newly published world!
+                            restore_matching_parked_docs_for_root(
+                                r,
+                                &mut parked_open_docs,
+                                connection,
+                            );
                             if outcome.retired_engine.is_some() {
                                 scheduler.request_worker_trim(outcome.retired_engine);
                             }
@@ -3276,15 +4345,19 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             let _ = fs::remove_file(p);
                         }
                         mimalloc_collect();
-                        if r.pending_trailing_reindex && r.manifest_path.is_file() {
+                        if r.pending_trailing_reindex
+                            && r.activation == RootActivation::Active
+                            && r.manifest_path.is_file()
+                        {
                             r.pending_trailing_reindex = false;
-                            spawn_background_index(connection, r, &index_tx, false);
+                            index_queue.enqueue_back(r, false);
                         }
                     } else if let Ok(ok) = done.result
                         && let Some(p) = ok.degraded_world_path
                     {
                         let _ = fs::remove_file(p);
                     }
+                    index_queue.drain_ready(connection, &mut roots, &index_tx);
                 }
             }
             recv(diag_rx) -> batch => {
@@ -3304,6 +4377,9 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                 }
                 let fallback_watch = !supports_watch_dynamic || watch_registration_failed;
                 for r in &mut roots {
+                    if r.activation != RootActivation::Active {
+                        continue;
+                    }
                     if let Some(retired) = maybe_reload_external_world(r) {
                         scheduler.request_worker_trim(Some(retired));
                         refresh_all_open_inactive_cfg(connection, r);
@@ -3311,11 +4387,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                     if fallback_watch && poll_fallback_watched_files(r) {
                         r.retry_attempt = 0;
                         r.next_retry_at = None;
-                        if !r.indexing_in_flight {
-                            spawn_background_index(connection, r, &index_tx, false);
-                        } else {
-                            r.pending_trailing_reindex = true;
-                        }
+                        index_queue.request(connection, r, false, &index_tx);
                         if r.diag_runner.is_enabled() && r.manifest_path.is_file() {
                             let (dv, cv) = capture_cargo_diag_doc_state(r);
                             let _ = r
@@ -3324,7 +4396,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                         }
                     }
                 }
-                let any_indexing = roots.iter().any(|r| r.indexing_in_flight);
+                let any_indexing = roots.iter().any(|r| r.indexing_in_flight || r.index_queued);
                 let any_pending_syntax = roots.iter().any(|r| !r.syntax_rt.pending.is_empty());
                 if !idle_purged
                     && !any_indexing
@@ -3333,10 +4405,38 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                     && last_activity.elapsed() >= IDLE_PURGE_AFTER
                 {
                     active_cancels.shrink_to_fit();
+                    let multi_root = roots.len() > 1;
                     let mut live_engines = Vec::with_capacity(roots.len());
                     let min_age = idle_gc_min_age_secs();
-                    for r in &mut roots {
+                    for (idx, r) in roots.iter_mut().enumerate() {
+                        if r.activation != RootActivation::Active {
+                            continue;
+                        }
                         shrink_idle_root(r);
+                        // In multi-workspace sessions, unload dormant sibling mmaps with no open
+                        // documents back to `Dormant` (near-0 RAM); next open reloads in < 1 ms.
+                        if multi_root
+                            && idx != last_active_root_idx
+                            && r.docs.is_empty()
+                            && !r.indexing_in_flight
+                            && !r.index_queued
+                        {
+                            let retired_eng = r.engine.take();
+                            scheduler.retire_root(r.root_id, retired_eng);
+                            r.engine_state = EngineState::None;
+                            r.activation = RootActivation::Dormant;
+                            r.next_retry_at = None;
+                            r.retry_attempt = 0;
+                            r.syntax_rt.pending.clear();
+                            r.indexed_file_sigs.clear();
+                            r.indexed_file_sigs.shrink_to_fit();
+                            r.non_ws_crate_dirs.clear();
+                            r.non_ws_crate_dirs.shrink_to_fit();
+                            r.full_manifest_snapshot.clear();
+                            r.full_manifest_snapshot.shrink_to_fit();
+                            r.idle_purged = true;
+                            continue;
+                        }
                         if let Some(ref eng) = r.engine {
                             live_engines.push(Arc::clone(eng));
                         }

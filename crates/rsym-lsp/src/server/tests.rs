@@ -124,6 +124,8 @@ fn document_symbol_works_when_engine_is_none() {
         effective_cargo_cfg: Arc::new(EffectiveCargoConfig::default()),
         engine: None,
         extra_workspace_engines: Vec::new(),
+        dormant_worlds: Vec::new(),
+        other_roots_dirty_files: Arc::new(FxHashSet::default()),
         world_gen: 1,
         overlay_gen: 1,
         inlay_hints_enabled: true,
@@ -208,6 +210,8 @@ fn call_hierarchy_item_clamps_selection_range_on_short_and_zero_len_defs() {
         effective_cargo_cfg: Arc::new(EffectiveCargoConfig::default()),
         engine: None,
         extra_workspace_engines: Vec::new(),
+        dormant_worlds: Vec::new(),
+        other_roots_dirty_files: Arc::new(FxHashSet::default()),
         world_gen: 1,
         overlay_gen: 1,
         inlay_hints_enabled: true,
@@ -342,6 +346,8 @@ fn priority_scheduler_orders_tiers_sets_preempt_flag_and_supersedes_edited_uri()
             effective_cargo_cfg: Arc::new(EffectiveCargoConfig::default()),
             engine: None,
             extra_workspace_engines: Vec::new(),
+            dormant_worlds: Vec::new(),
+            other_roots_dirty_files: Arc::new(FxHashSet::default()),
             world_gen: 1,
             overlay_gen: 1,
             inlay_hints_enabled: true,
@@ -604,6 +610,8 @@ fn build_query_snapshot_shares_unchanged_dirty_files_and_handles_close_reopen() 
         last_idle_gc_at: None,
         idle_gc_enabled: true,
         explicit_world_override: false,
+        activation: RootActivation::Active,
+        index_queued: false,
         progress_seq: 0,
     };
 
@@ -875,6 +883,8 @@ fn make_test_server_state(
         last_idle_gc_at: None,
         idle_gc_enabled: true,
         explicit_world_override: false,
+        activation: RootActivation::Active,
+        index_queued: false,
         progress_seq: 0,
     }
 }
@@ -1512,6 +1522,8 @@ fn cancel_stale_for_uri_evicts_queued_jobs_preventing_queue_saturation() {
             effective_cargo_cfg: Arc::new(EffectiveCargoConfig::default()),
             engine: None,
             extra_workspace_engines: Vec::new(),
+            dormant_worlds: Vec::new(),
+            other_roots_dirty_files: Arc::new(FxHashSet::default()),
             world_gen: 1,
             overlay_gen: 1,
             inlay_hints_enabled: true,
@@ -3472,17 +3484,18 @@ fn route_root_idx_prefers_longest_prefix_and_avoids_sibling_prefix_collision() {
     );
     let roots = [r_outer, r_nested, r_sibling];
 
+    let nav_ctx = ExternalNavContext::default();
     assert_eq!(
-        route_root_idx_for_path(&roots, &outer.join("src/lib.rs"), 0),
+        route_root_idx_for_path(&roots, &outer.join("src/lib.rs"), 0, &nav_ctx),
         Some(0)
     );
     assert_eq!(
-        route_root_idx_for_path(&roots, &nested.join("src/lib.rs"), 0),
+        route_root_idx_for_path(&roots, &nested.join("src/lib.rs"), 0, &nav_ctx),
         Some(1),
         "nested workspace must win via longest-prefix match over outer workspace"
     );
     assert_eq!(
-        route_root_idx_for_path(&roots, &sibling.join("src/lib.rs"), 0),
+        route_root_idx_for_path(&roots, &sibling.join("src/lib.rs"), 0, &nav_ctx),
         Some(2),
         "sibling `ws_other` must never collide with `ws`"
     );

@@ -14,7 +14,6 @@ mod impact;
 mod query;
 
 use std::ffi::OsStr;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -3056,17 +3055,7 @@ fn print_outline_node(node: &OutlineNode, depth: usize) {
 /// `[workspace]` `Cargo.toml` over a member crate's `Cargo.toml` so CLI and LSP always share `.rsym/`!).
 fn resolve_workspace_manifest(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(p) = explicit {
-        let p = if p.is_dir() {
-            let cargo = p.join("Cargo.toml");
-            if cargo.is_file() {
-                cargo
-            } else {
-                let rp = p.join("rust-project.json");
-                if rp.is_file() { rp } else { cargo }
-            }
-        } else {
-            p
-        };
+        let p = rsym_index::resolve_manifest_or_default(&p);
         if p.is_file() {
             return Ok(rsym_store::canonicalize_clean(&p));
         }
@@ -3455,17 +3444,7 @@ fn resolve_workspace_manifest_opt(
     explicit_world: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        let m = if p.is_dir() {
-            let cargo = p.join("Cargo.toml");
-            if cargo.is_file() {
-                cargo
-            } else {
-                let rp = p.join("rust-project.json");
-                if rp.is_file() { rp } else { cargo }
-            }
-        } else {
-            p.to_path_buf()
-        };
+        let m = rsym_index::resolve_manifest_or_default(p);
         if m.is_file() {
             return Some(rsym_store::canonicalize_clean(&m));
         }
@@ -3475,15 +3454,10 @@ fn resolve_workspace_manifest_opt(
     if let Some(wp) = existing_world.or(explicit_world) {
         let rsym_dir = rsym_root_dir_for(wp);
         if rsym_dir.file_name() == Some(OsStr::new(".rsym")) {
-            if let Some(ws_dir) = rsym_dir.parent() {
-                let m = ws_dir.join("Cargo.toml");
-                if m.is_file() {
-                    return Some(rsym_store::canonicalize_clean(&m));
-                }
-                let rp = ws_dir.join("rust-project.json");
-                if rp.is_file() {
-                    return Some(rsym_store::canonicalize_clean(&rp));
-                }
+            if let Some(ws_dir) = rsym_dir.parent()
+                && let Some(m) = rsym_index::manifest_in_dir(ws_dir)
+            {
+                return Some(rsym_store::canonicalize_clean(&m));
             }
             // The world lives inside `<ws>/.rsym/...` whose manifest was removed/moved away:
             // NEVER fall back to an unrelated ancestor or CWD manifest!
@@ -3497,16 +3471,10 @@ fn resolve_workspace_manifest_opt(
         if wp.is_file() {
             if let Ok(world) = rsym_store::MmapWorld::open(wp) {
                 let ws_root = world.workspace_root();
-                if !ws_root.is_empty() {
-                    let ws_dir = Path::new(ws_root);
-                    let m = ws_dir.join("Cargo.toml");
-                    if m.is_file() {
-                        return Some(rsym_store::canonicalize_clean(&m));
-                    }
-                    let rp = ws_dir.join("rust-project.json");
-                    if rp.is_file() {
-                        return Some(rsym_store::canonicalize_clean(&rp));
-                    }
+                if !ws_root.is_empty()
+                    && let Some(m) = rsym_index::manifest_in_dir(Path::new(ws_root))
+                {
+                    return Some(rsym_store::canonicalize_clean(&m));
                 }
             }
             if explicit_world.is_some() {
@@ -3532,34 +3500,7 @@ fn resolve_workspace_manifest_opt(
 }
 
 fn find_enclosing_workspace_manifest(start_dir: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start_dir);
-    let mut first_found: Option<PathBuf> = None;
-    let mut workspace_found: Option<PathBuf> = None;
-    let mut rust_project_found: Option<PathBuf> = None;
-    while let Some(dir) = cur {
-        let cand = dir.join("Cargo.toml");
-        if cand.is_file() {
-            if first_found.is_none() {
-                first_found = Some(cand.clone());
-            }
-            if let Ok(text) = fs::read_to_string(&cand)
-                && text.lines().any(|l| l.trim() == "[workspace]")
-            {
-                workspace_found = Some(cand);
-                break;
-            }
-        }
-        if rust_project_found.is_none() {
-            let rp = dir.join("rust-project.json");
-            if rp.is_file() {
-                rust_project_found = Some(rp);
-            }
-        }
-        cur = dir.parent();
-    }
-    workspace_found
-        .or(first_found)
-        .or(rust_project_found)
+    rsym_index::find_enclosing_project_manifest(start_dir)
         .map(|p| rsym_store::canonicalize_clean(&p))
 }
 
@@ -3619,6 +3560,7 @@ fn find_world_path(explicit: Option<&Path>, hint_file: Option<&Path>) -> io::Res
 mod tests {
     use super::*;
     use rsym_resolve::GlobalDefId;
+    use std::fs;
 
     #[test]
     fn parse_target_spec_supports_all_4_addressing_modes() {

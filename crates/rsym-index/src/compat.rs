@@ -520,6 +520,11 @@ pub fn check_index_compatibility(
     let mut first_source_file_change: Option<String> = None;
     let mut first_dir_change: Option<String> = None;
     let mut first_generated_change: Option<String> = None;
+    let expected_manifest_fname = expected_manifest.and_then(|_| manifest_file.file_name());
+    let canon_expected_manifest = expected_manifest
+        .is_some()
+        .then(|| normalize_path(&canonicalize_clean(&manifest_file)));
+    let mut saw_expected_manifest = expected_manifest.is_none();
 
     for line in lines {
         if saw_end {
@@ -548,6 +553,13 @@ pub fn check_index_compatibility(
                     "invalid numeric signature in F entry",
                 );
             };
+            if !saw_expected_manifest
+                && let Some(ref exp_canon) = canon_expected_manifest
+                && Path::new(path_s).file_name() == expected_manifest_fname
+                && normalize_path(&canonicalize_clean(Path::new(path_s))) == *exp_canon
+            {
+                saw_expected_manifest = true;
+            }
             if first_source_file_change.is_none()
                 && stat_file_sig(Path::new(path_s)) != Some((len, sec, nsec))
             {
@@ -682,6 +694,19 @@ pub fn check_index_compatibility(
         );
     }
 
+    if !saw_expected_manifest {
+        let indexed_root = report.indexed_ws_root.clone().unwrap_or_default();
+        return report.with_status(
+            IndexCompatibility::Stale(StaleReason::WorkspaceRootChanged {
+                indexed_root,
+                current_root: manifest_file.clone(),
+            }),
+            format!(
+                "indexed manifest does not match selected manifest: {}",
+                manifest_file.display()
+            ),
+        );
+    }
     if let Some(detail) = first_source_file_change {
         return report.with_status(
             IndexCompatibility::Stale(StaleReason::SourceChanged),

@@ -1122,7 +1122,7 @@ pub fn discover_workspace_with_fallback(
     if manifest
         .file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|n| n == "rust-project.json")
+        .is_some_and(crate::is_rust_project_json_name)
     {
         return discover_rust_project_workspace(&manifest, include_std);
     }

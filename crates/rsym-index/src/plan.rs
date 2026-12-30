@@ -154,7 +154,11 @@ pub(crate) fn dir_structural_entries_digest(dir: &Path) -> Option<[u8; 32]> {
     let rd = fs::read_dir(dir).ok()?;
     let mut entries: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new();
     let is_relevant_file = |name: &str| {
-        name.ends_with(".rs") || matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-project.json")
+        name.ends_with(".rs")
+            || matches!(
+                name,
+                "Cargo.toml" | "Cargo.lock" | "rust-project.json" | ".rust-project.json"
+            )
     };
     for entry_res in rd {
         let entry = entry_res.ok()?;
@@ -563,9 +567,15 @@ impl IndexPlan {
         let mut dir_set: FxHashSet<PathBuf> = FxHashSet::default();
 
         let manifest = crate::resolve_manifest_file(manifest_path);
+        let is_rust_project = manifest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::is_rust_project_json_name);
         manifest_set.insert(manifest);
-        manifest_set.insert(discovered.workspace_root.join("Cargo.toml"));
-        manifest_set.insert(discovered.workspace_root.join("Cargo.lock"));
+        if !is_rust_project {
+            manifest_set.insert(discovered.workspace_root.join("Cargo.toml"));
+            manifest_set.insert(discovered.workspace_root.join("Cargo.lock"));
+        }
         manifest_set.insert(discovered.workspace_root.join(".rsym.toml"));
         dir_set.insert(discovered.workspace_root.clone());
 
@@ -573,7 +583,9 @@ impl IndexPlan {
         for c in &discovered.crates {
             let mut file_sigs = Vec::new();
             if c.is_workspace {
-                manifest_set.insert(c.root_dir.join("Cargo.toml"));
+                if !is_rust_project {
+                    manifest_set.insert(c.root_dir.join("Cargo.toml"));
+                }
                 dir_set.insert(c.root_dir.clone());
                 for sub in ["src", "tests", "examples", "benches"] {
                     let sd = c.root_dir.join(sub);

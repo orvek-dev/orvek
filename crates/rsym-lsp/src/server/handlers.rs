@@ -1045,6 +1045,15 @@ pub(super) fn handle_completion_and_rename(
                 return Ok(Value::Null);
             };
             let canon_cursor = canonical_key(&path);
+            if snap.other_roots_dirty_files.contains(&canon_cursor) {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "cannot rename in file with unsaved edits in another workspace: {}",
+                        path.display()
+                    ),
+                ));
+            }
             let outcome = if let Some(engine) = &snap.engine {
                 engine
                     .workspace_rename_checked_with_overlay(
@@ -1108,6 +1117,15 @@ pub(super) fn handle_completion_and_rename(
             let canon_ws = canonical_key(&snap.ws_root);
             for (file_path, file_edits) in by_file {
                 let is_cursor_file = file_path == canon_cursor;
+                if snap.other_roots_dirty_files.contains(&file_path) {
+                    return Err((
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "cannot rename across workspace boundary into unsaved file: {}",
+                            file_path.display()
+                        ),
+                    ));
+                }
                 let uri = if is_cursor_file {
                     p.text_document.uri.clone()
                 } else {
@@ -1624,6 +1642,86 @@ pub(super) fn handle_symbols_and_call_hierarchy(
                 }
                 let remaining = 100 - syms.len();
                 let hits = extra_engine.search_symbols_with_overlay_cancel(
+                    &p.query,
+                    false,
+                    remaining,
+                    None,
+                    Some(cancel),
+                );
+                for h in &hits {
+                    if syms.len() >= 100 {
+                        break;
+                    }
+                    let Some(location) = loc_narrowed_to_name(
+                        snap,
+                        &h.location,
+                        &h.name,
+                        &h.kind,
+                        h.local_def,
+                        line_cache,
+                    ) else {
+                        continue;
+                    };
+                    if seen.insert((
+                        location.uri.clone(),
+                        location.range.start,
+                        location.range.end,
+                    )) {
+                        syms.push(SymbolInformation {
+                            name: h.name.clone(),
+                            kind: def_kind_to_lsp_symbol_kind(&h.kind),
+                            location,
+                            container_name: h
+                                .container_name
+                                .clone()
+                                .or_else(|| Some(h.crate_name.clone())),
+                        });
+                    }
+                }
+            }
+            // Query existing persisted indexes of dormant workspaces on demand without triggering
+            // cold `cargo metadata` or retaining dormant mmaps in memory, strictly verifying
+            // workspace identity, effective Cargo config, freshness, and required shards first.
+            for dw in &snap.dormant_worlds {
+                if syms.len() >= 100 || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (cargo_cfg, include_std) = resolve_lsp_effective_config(
+                    &dw.ws_root,
+                    &dw.world_path,
+                    &dw.init_cargo_cfg,
+                    dw.explicit_cargo_override,
+                    dw.explicit_include_std
+                        .or((!dw.include_std).then_some(false)),
+                );
+                let compat = rsym_index::check_index_compatibility(
+                    &dw.world_path,
+                    Some(&dw.manifest_path),
+                    Some(&dw.ws_root),
+                    Some(include_std),
+                    dw.allow_proc_macros,
+                    Some(&cargo_cfg),
+                    false,
+                );
+                if !compat.status.is_fresh() {
+                    continue;
+                }
+                let VerifiedOpen::Loaded(dormant_eng, sig, _, _, _) = open_verified_engine(
+                    &dw.world_path,
+                    &dw.manifest_path,
+                    include_std,
+                    dw.allow_proc_macros,
+                    &cargo_cfg,
+                ) else {
+                    continue;
+                };
+                if world_file_sig(&dw.world_path) != Some(sig)
+                    || !rsym_index::world_required_shards_valid(dormant_eng.world())
+                {
+                    continue;
+                }
+                let remaining = 100 - syms.len();
+                let hits = dormant_eng.search_symbols_with_overlay_cancel(
                     &p.query,
                     false,
                     remaining,

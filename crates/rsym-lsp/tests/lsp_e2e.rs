@@ -11614,7 +11614,26 @@ fn multi_root_workspace_folders_isolation_same_name_crates_codelens_and_dynamic_
         )))
         .unwrap();
 
-    // Wait for BOTH initial roots to complete indexing (`$/progress` kind == "end" twice).
+    // Multi-root startup is lazy: open files in root_a and root_b to activate both on demand.
+    for (uri, path) in [
+        (&uri_a_lib, &root_a.join("src/lib.rs")),
+        (&uri_b_lib, &root_b.join("src/lib.rs")),
+    ] {
+        cli_conn
+            .sender
+            .send(Message::Notification(Notification::new(
+                "textDocument/didOpen".to_owned(),
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "rust",
+                        "version": 1,
+                        "text": fs::read_to_string(path).unwrap()
+                    }
+                }),
+            )))
+            .unwrap();
+    }
     wait_index_done(&cli_conn);
     wait_index_done(&cli_conn);
 
@@ -11730,7 +11749,8 @@ fn multi_root_workspace_folders_isolation_same_name_crates_codelens_and_dynamic_
         "root_b runnable must carry root_b's feat_b: {args_b:?}"
     );
 
-    // 5. Dynamic workspace folder ADD (`root_c`) via `workspace/didChangeWorkspaceFolders`.
+    // 5. Dynamic workspace folder ADD (`root_c`) via `workspace/didChangeWorkspaceFolders`
+    //    (added lazily as Dormant in multi-root mode; opening `uri_c_lib` activates it on demand).
     cli_conn
         .sender
         .send(Message::Notification(Notification::new(
@@ -11739,6 +11759,20 @@ fn multi_root_workspace_folders_isolation_same_name_crates_codelens_and_dynamic_
                 "event": {
                     "added": [{ "uri": uri_c_root, "name": "root_c" }],
                     "removed": []
+                }
+            }),
+        )))
+        .unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({
+                "textDocument": {
+                    "uri": uri_c_lib,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": fs::read_to_string(root_c.join("src/lib.rs")).unwrap()
                 }
             }),
         )))
@@ -11878,10 +11912,8 @@ fn nested_workspace_root_removal_preserves_unsaved_open_docs_and_incremental_edi
             json!({}),
         )))
         .unwrap();
-    wait_index_done(&cli_conn);
-    wait_index_done(&cli_conn);
 
-    // 1. Open nested file and make an UNSAVED edit adding `unsaved_item` (disk still has only `disk_item`).
+    // 1. Open nested file (activating nested root lazily) and make an UNSAVED edit adding `unsaved_item`.
     cli_conn
         .sender
         .send(Message::Notification(Notification::new(
@@ -11896,6 +11928,7 @@ fn nested_workspace_root_removal_preserves_unsaved_open_docs_and_incremental_edi
             }),
         )))
         .unwrap();
+    wait_index_done(&cli_conn);
     let unsaved_src = "pub fn disk_item() -> u32 { 1 }\npub fn unsaved_item() -> u32 { 2 }\n";
     cli_conn
         .sender
@@ -12077,7 +12110,7 @@ fn dynamically_added_root_inherits_cargo_target_and_all_features_e2e() {
         .unwrap();
     wait_index_done(&cli_conn);
 
-    // 1. Dynamically add `root_b` -> must inherit CLI `--target` & `--all-features`!
+    // 1. Dynamically add `root_b` -> opening its file activates it lazily & inherits `--target` / `--all-features`!
     cli_conn
         .sender
         .send(Message::Notification(Notification::new(
@@ -12086,6 +12119,20 @@ fn dynamically_added_root_inherits_cargo_target_and_all_features_e2e() {
                 "event": {
                     "added": [{ "uri": uri_b, "name": "root_b" }],
                     "removed": []
+                }
+            }),
+        )))
+        .unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({
+                "textDocument": {
+                    "uri": uri_b_lib,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": fs::read_to_string(root_b.join("src/lib.rs")).unwrap()
                 }
             }),
         )))
@@ -12159,6 +12206,20 @@ fn dynamically_added_root_inherits_cargo_target_and_all_features_e2e() {
                 "event": {
                     "added": [{ "uri": uri_c, "name": "root_c" }],
                     "removed": []
+                }
+            }),
+        )))
+        .unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({
+                "textDocument": {
+                    "uri": uri_c_lib,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": fs::read_to_string(root_c.join("src/lib.rs")).unwrap()
                 }
             }),
         )))
@@ -12420,18 +12481,28 @@ fn empty_workspace_folders_no_underflow_panic_and_dynamic_add_e2e() {
         .unwrap();
 
     // 2. Notifications & commands with empty `roots` MUST NOT underflow-panic in debug builds!
+    let orphan_uri = Url::from_file_path(later_ws.join("src/orphan.rs"))
+        .unwrap()
+        .to_string();
     cli_conn
         .sender
         .send(Message::Notification(Notification::new(
             "textDocument/didOpen".to_owned(),
             json!({
                 "textDocument": {
-                    "uri": later_lib_uri,
+                    "uri": orphan_uri,
                     "languageId": "rust",
                     "version": 1,
                     "text": "pub fn orphan() {}\n"
                 }
             }),
+        )))
+        .unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didClose".to_owned(),
+            json!({ "textDocument": { "uri": orphan_uri } }),
         )))
         .unwrap();
     let enable_resp = send_req(
@@ -12601,10 +12672,8 @@ fn symlinked_nested_workspace_root_removal_preserves_unsaved_nonexistent_doc_e2e
             json!({}),
         )))
         .unwrap();
-    wait_index_done(&cli_conn);
-    wait_index_done(&cli_conn);
 
-    // Open an unsaved non-existent file through the symlinked alias path.
+    // Open an unsaved non-existent file through the symlinked alias path (activates child lazily).
     cli_conn
         .sender
         .send(Message::Notification(Notification::new(
@@ -12619,6 +12688,7 @@ fn symlinked_nested_workspace_root_removal_preserves_unsaved_nonexistent_doc_e2e
             }),
         )))
         .unwrap();
+    wait_index_done(&cli_conn);
 
     let syms_before = send_req(
         &cli_conn,

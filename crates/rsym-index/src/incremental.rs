@@ -643,6 +643,15 @@ pub(crate) fn try_incremental_refresh_locked_with_reason(
     {
         return Ok(Err(IncrementalFallbackReason::ManifestChanged));
     }
+    let manifest_fname = manifest_file.file_name();
+    let canon_manifest = crate::extract::normalize_path(&canonicalize_clean(&manifest_file));
+    if !plan.manifest_sigs.iter().any(|(p, sig)| {
+        sig.is_some()
+            && p.file_name() == manifest_fname
+            && crate::extract::normalize_path(&canonicalize_clean(p)) == canon_manifest
+    }) {
+        return Ok(Err(IncrementalFallbackReason::ManifestChanged));
+    }
     if old_world.crates().len() != plan.crates.len() {
         return Ok(Err(IncrementalFallbackReason::CrateCountMismatch));
     }

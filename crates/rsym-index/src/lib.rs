@@ -8,7 +8,8 @@ pub mod discovery;
 pub mod extract;
 mod incremental;
 mod plan;
-mod plan_bin;
+pub mod plan_bin;
+pub mod project_discover;
 pub mod shard;
 mod stamp;
 pub mod world;
@@ -53,6 +54,12 @@ pub use crate::plan::{
     inspect_plan_diagnostics,
 };
 pub use crate::plan_bin::PLAN_BIN_VERSION;
+pub use crate::project_discover::{
+    DiscoveredProject, PROJECT_MANIFEST_NAMES, discover_projects_for_search_roots,
+    find_enclosing_project_manifest, is_project_manifest_name, is_rust_project_json_name,
+    manifest_in_dir, normalize_lexical_path, resolve_explicit_manifest_project,
+    resolve_linked_projects, resolve_manifest_or_default,
+};
 pub use rsym_mbe::{PM_CACHE_VERSION, default_pm_cache_dir};
 
 #[cfg(test)]

@@ -441,6 +441,8 @@ pub(super) fn build_text_snapshot(state: &ServerState) -> QuerySnapshot {
         effective_cargo_cfg: Arc::new(state.effective_cargo_cfg.clone()),
         engine: None,
         extra_workspace_engines: Vec::new(),
+        dormant_worlds: Vec::new(),
+        other_roots_dirty_files: Arc::new(FxHashSet::default()),
         world_gen: state.world_gen,
         overlay_gen: state.overlay_gen,
         inlay_hints_enabled: state.inlay_hints_enabled,
@@ -496,6 +498,8 @@ pub(super) fn build_lightweight_query_snapshot(state: &mut ServerState) -> Query
         effective_cargo_cfg: Arc::new(state.effective_cargo_cfg.clone()),
         engine: state.engine.as_ref().map(Arc::clone),
         extra_workspace_engines: Vec::new(),
+        dormant_worlds: Vec::new(),
+        other_roots_dirty_files: Arc::new(FxHashSet::default()),
         world_gen: state.world_gen,
         overlay_gen: state.overlay_gen,
         inlay_hints_enabled: state.inlay_hints_enabled,
@@ -587,6 +591,8 @@ pub(super) fn build_query_snapshot(state: &mut ServerState) -> QuerySnapshot {
         effective_cargo_cfg: Arc::new(state.effective_cargo_cfg.clone()),
         engine: state.engine.as_ref().map(Arc::clone),
         extra_workspace_engines: Vec::new(),
+        dormant_worlds: Vec::new(),
+        other_roots_dirty_files: Arc::new(FxHashSet::default()),
         world_gen: state.world_gen,
         overlay_gen: state.overlay_gen,
         inlay_hints_enabled: state.inlay_hints_enabled,
@@ -870,12 +876,149 @@ pub(super) fn parse_limit_init_options(init_params: &Value) -> (usize, usize) {
     (max_refs, max_incoming)
 }
 
-/// Extract all initial workspace folder roots from `initialize` params (preserving order and
-/// client-facing un-canonicalized paths, deduplicating by canonical path).
-pub(super) fn resolve_workspace_roots(
+/// Parsed initial multi-workspace discovery result at LSP `initialize`.
+pub(super) struct InitialProjectResolution {
+    pub(super) projects: Vec<rsym_index::DiscoveredProject>,
+    pub(super) base_search_roots: Vec<PathBuf>,
+    /// True when `base_search_roots` fell back to `std::env::current_dir()` because the client
+    /// provided neither `workspaceFolders` nor `rootUri`/`rootPath` nor `--manifest-path`.
+    pub(super) base_search_roots_is_synthetic_cwd: bool,
+    pub(super) active_linked_projects: Option<Vec<String>>,
+    pub(super) skipped_non_string_linked: usize,
+}
+
+fn parse_linked_projects_array(val: &Value) -> Option<(Vec<String>, usize)> {
+    let arr = val.as_array()?;
+    let mut paths = Vec::with_capacity(arr.len());
+    let mut skipped = 0usize;
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                paths.push(trimmed.to_owned());
+            }
+        } else {
+            // RA inline JSON project objects / scripts are intentionally not executed in v0.1.
+            skipped += 1;
+        }
+    }
+    Some((paths, skipped))
+}
+
+/// Extract RA-compatible `linkedProjects` string entries from `initialize.initializationOptions`.
+pub(super) fn parse_linked_projects_from_init(init_params: &Value) -> (Option<Vec<String>>, usize) {
+    let Some(init_opts) = init_params.get("initializationOptions") else {
+        return (None, 0);
+    };
+    let candidate = init_opts
+        .get("linkedProjects")
+        .or_else(|| init_opts.pointer("/rsym/linkedProjects"))
+        .or_else(|| init_opts.pointer("/rust-analyzer/linkedProjects"));
+    match candidate.and_then(parse_linked_projects_array) {
+        Some((paths, skipped)) => (Some(paths), skipped),
+        None => (None, 0),
+    }
+}
+
+/// Extract RA-compatible `linkedProjects` updates from `workspace/didChangeConfiguration`.
+pub(super) fn parse_linked_projects_from_did_change_config(
+    params: &Value,
+) -> (Option<Vec<String>>, usize) {
+    let Some(settings) = params.get("settings") else {
+        return (None, 0);
+    };
+    let candidate = settings
+        .get("linkedProjects")
+        .or_else(|| settings.pointer("/rsym/linkedProjects"))
+        .or_else(|| settings.pointer("/rust-analyzer/linkedProjects"));
+    match candidate.and_then(parse_linked_projects_array) {
+        Some((paths, skipped)) => (Some(paths), skipped),
+        None => (None, 0),
+    }
+}
+
+/// Build fallback manifest-less projects when a non-empty folder has no Rust manifests yet.
+pub(super) fn discover_or_fallback_projects(
+    search_roots: &[PathBuf],
+) -> Vec<rsym_index::DiscoveredProject> {
+    if search_roots.is_empty() {
+        return Vec::new();
+    }
+    let discovered = rsym_index::discover_projects_for_search_roots(search_roots);
+    if !discovered.is_empty() {
+        return discovered;
+    }
+    search_roots
+        .iter()
+        .map(|root| {
+            let clean_root = rsym_index::normalize_lexical_path(root);
+            let manifest_path = rsym_index::resolve_manifest_or_default(&clean_root);
+            let canon_manifest = canonical_key_tolerant(&manifest_path);
+            rsym_index::DiscoveredProject {
+                ws_root: clean_root,
+                manifest_path,
+                canon_manifest,
+            }
+        })
+        .collect()
+}
+
+/// Resolve initial Rust projects following RA precedence:
+/// 1. Explicit CLI `--manifest-path` (highest priority)
+/// 2. Non-empty `initializationOptions.linkedProjects` (replaces auto-discovery; empty restores it)
+/// 3. LSP `workspaceFolders` (or `rootUri` / `rootPath` / `cwd`) + RA shallow project discovery.
+pub(super) fn resolve_initial_projects(
     init_params: &Value,
     explicit_manifest: Option<&Path>,
-) -> io::Result<Vec<PathBuf>> {
+) -> io::Result<InitialProjectResolution> {
+    let (base_search_roots, base_search_roots_is_synthetic_cwd) =
+        resolve_workspace_roots_with_origin(init_params, explicit_manifest)?;
+    if let Some(m) = explicit_manifest {
+        let proj = rsym_index::resolve_explicit_manifest_project(m);
+        return Ok(InitialProjectResolution {
+            projects: vec![proj],
+            base_search_roots,
+            base_search_roots_is_synthetic_cwd: false,
+            active_linked_projects: None,
+            skipped_non_string_linked: 0,
+        });
+    }
+
+    let (linked_opt, skipped_non_string_linked) = parse_linked_projects_from_init(init_params);
+    if let Some(entries) = linked_opt
+        && !entries.is_empty()
+    {
+        let base_dir = base_search_roots
+            .first()
+            .cloned()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let projects = rsym_index::resolve_linked_projects(&entries, &base_dir);
+        return Ok(InitialProjectResolution {
+            projects,
+            base_search_roots,
+            base_search_roots_is_synthetic_cwd,
+            active_linked_projects: Some(entries),
+            skipped_non_string_linked,
+        });
+    }
+
+    let projects = discover_or_fallback_projects(&base_search_roots);
+    Ok(InitialProjectResolution {
+        projects,
+        base_search_roots,
+        base_search_roots_is_synthetic_cwd,
+        active_linked_projects: None,
+        skipped_non_string_linked,
+    })
+}
+
+/// Extract all initial workspace folder roots from `initialize` params (preserving order and
+/// client-facing un-canonicalized paths, deduplicating by canonical path), returning `(roots, is_synthetic_cwd)`.
+fn resolve_workspace_roots_with_origin(
+    init_params: &Value,
+    explicit_manifest: Option<&Path>,
+) -> io::Result<(Vec<PathBuf>, bool)> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
     if let Some(folders) = init_params
@@ -893,22 +1036,28 @@ pub(super) fn resolve_workspace_roots(
             }
         }
         if !roots.is_empty() {
-            return Ok(roots);
+            return Ok((roots, false));
         }
-        // Client explicitly passed empty `workspaceFolders: []` without `rootUri`/`rootPath`:
+        // Client explicitly passed empty `workspaceFolders: []` without a usable `rootUri`/`rootPath`:
         // still fall back to `rootUri`/`rootPath`/`explicit_manifest` if provided, else empty!
-        if init_params.get("rootUri").and_then(Value::as_str).is_none()
+        let has_usable_root_uri = init_params
+            .get("rootUri")
+            .and_then(Value::as_str)
+            .and_then(uri_to_path)
+            .is_some();
+        if !has_usable_root_uri
             && init_params
                 .get("rootPath")
                 .and_then(Value::as_str)
                 .is_none()
             && explicit_manifest.is_none()
         {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
     }
-    let single = resolve_workspace_root(init_params, explicit_manifest)?;
-    Ok(vec![single])
+    let (single, is_synthetic_cwd) =
+        resolve_workspace_root_with_origin(init_params, explicit_manifest)?;
+    Ok((vec![single], is_synthetic_cwd))
 }
 
 pub(super) fn resolve_manifest_path_for_root(
@@ -916,38 +1065,21 @@ pub(super) fn resolve_manifest_path_for_root(
     explicit_manifest: Option<&Path>,
 ) -> PathBuf {
     match explicit_manifest {
-        Some(p) if p.is_file() => p.to_path_buf(),
-        Some(p) => {
-            let cargo = p.join("Cargo.toml");
-            if cargo.is_file() {
-                cargo
-            } else {
-                let rp = p.join("rust-project.json");
-                if rp.is_file() { rp } else { cargo }
-            }
-        }
-        None => {
-            let cargo = ws_root.join("Cargo.toml");
-            if cargo.is_file() {
-                cargo
-            } else {
-                let rp = ws_root.join("rust-project.json");
-                if rp.is_file() { rp } else { cargo }
-            }
-        }
+        Some(p) => rsym_index::resolve_manifest_or_default(p),
+        None => rsym_index::resolve_manifest_or_default(ws_root),
     }
 }
 
-pub(super) fn resolve_workspace_root(
+fn resolve_workspace_root_with_origin(
     init_params: &Value,
     explicit_manifest: Option<&Path>,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, bool)> {
     // Preserve the editor's exact un-canonicalized root path (e.g. symlinked `~/work` or
     // macOS `/var/folders`) so `publishDiagnostics` URIs match open editor document URIs!
     if let Some(uri) = init_params.get("rootUri").and_then(Value::as_str)
         && let Some(p) = uri_to_path(uri)
     {
-        return Ok(p);
+        return Ok((p, false));
     }
     if let Some(folders) = init_params
         .get("workspaceFolders")
@@ -957,12 +1089,12 @@ pub(super) fn resolve_workspace_root(
             if let Some(uri) = f.get("uri").and_then(Value::as_str)
                 && let Some(p) = uri_to_path(uri)
             {
-                return Ok(p);
+                return Ok((p, false));
             }
         }
     }
     if let Some(rp) = init_params.get("rootPath").and_then(Value::as_str) {
-        return Ok(PathBuf::from(rp));
+        return Ok((PathBuf::from(rp), false));
     }
     if let Some(m) = explicit_manifest {
         let dir = if m.is_file() {
@@ -970,9 +1102,9 @@ pub(super) fn resolve_workspace_root(
         } else {
             m
         };
-        return Ok(dir.to_path_buf());
+        return Ok((dir.to_path_buf(), false));
     }
-    std::env::current_dir()
+    Ok((std::env::current_dir()?, true))
 }
 
 pub(super) fn cleanup_degraded_world(slot: &mut Option<PathBuf>) {
@@ -1307,7 +1439,8 @@ pub(super) fn record_watched_file_changes(
                     | "rust-toolchain"
                     | "rust-toolchain.toml"
                     | ".rsym.toml"
-                    | "rust-project.json",
+                    | "rust-project.json"
+                    | ".rust-project.json",
             )
         );
         if !is_rs && !is_manifest {
@@ -1425,6 +1558,7 @@ pub(super) fn handle_execute_command(
     connection: &Connection,
     state: &mut ServerState,
     req: Request,
+    index_queue: &mut IndexDispatchQueue,
     index_tx: &Sender<IndexDone>,
 ) -> Response {
     let cmd = req
@@ -1437,11 +1571,7 @@ pub(super) fn handle_execute_command(
             state.retry_attempt = 0;
             state.next_retry_at = None;
             if state.manifest_path.is_file() {
-                if !state.indexing_in_flight {
-                    spawn_background_index(connection, state, index_tx, false);
-                } else {
-                    state.pending_trailing_reindex = true;
-                }
+                index_queue.request(connection, state, false, index_tx);
                 Response::new_ok(req.id, json!({ "status": "scheduled" }))
             } else {
                 Response::new_ok(req.id, json!({ "status": "manifest_missing" }))
@@ -1471,11 +1601,7 @@ pub(super) fn handle_execute_command(
             if changed && state.manifest_path.is_file() {
                 state.retry_attempt = 0;
                 state.next_retry_at = None;
-                if !state.indexing_in_flight {
-                    spawn_background_index(connection, state, index_tx, false);
-                } else {
-                    state.pending_trailing_reindex = true;
-                }
+                index_queue.request(connection, state, false, index_tx);
             }
             Response::new_ok(
                 req.id,
@@ -3134,6 +3260,7 @@ pub(super) fn poll_fallback_watched_files(state: &mut ServerState) -> bool {
         "rust-toolchain",
         "rust-toolchain.toml",
         "rust-project.json",
+        ".rust-project.json",
     ] {
         let p = state.ws_root.join(rel);
         let key = canonical_key_tolerant(&p);

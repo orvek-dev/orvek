@@ -37,7 +37,7 @@ All LSP positions use standard **0-based line, 0-based UTF-16 code unit column**
 - `textDocument/hover` — exact signature, module path, zero-copy `pread` doc comments, and Tier 2 instantiated generic/closure local types
 - `textDocument/completion` + `completionItem/resolve` — dot member, associated item, path, record field, postfix templates (`.if`, `.while`, `.match`, `.let`, `.letm`, `.ref`, `.refm`, `.not`, `.dbg`, `.some`, `.ok`, `.err`, `.box`), record enum variant snippets, and scope completion with visibility/trait-bound filtering, lazy doc/signature resolution, and lazy auto-import (`additionalTextEdits`)
 - `textDocument/codeAction` + `codeAction/resolve` — verified same-file `MachineApplicable` quick fixes from `cargo check` / `cargo clippy` (when diagnostics are enabled) plus structural actions (auto-import unresolved symbols, fill missing struct fields, implement missing/default trait members, and fill missing match arms) with versioned `documentChanges`
-- `workspace.workspaceFolders` (`supported: true`, `changeNotifications: true`) — multi-root workspace isolation (per-root index, effective Cargo config, overlay, diagnostics, watcher, and CodeLens `workspaceRoot`) plus dynamic add/remove via `workspace/didChangeWorkspaceFolders`
+- `workspace.workspaceFolders` (`supported: true`, `changeNotifications: true`) & RA-compatible `linkedProjects` — multi-root workspace isolation (per-root `.rsym/` index, effective Cargo config, overlay, diagnostics, watcher, and CodeLens `workspaceRoot`), RA-style shallow 1-level auto-discovery with Cargo workspace member coalescing, lazy on-demand workspace activation (dormant projects incur zero indexing/mmap until opened), bounded indexing concurrency (`RSYM_MAX_CONCURRENT_INDEXERS`), originating-context routing for shared path dependencies / registry / sysroot files, and dynamic `workspace/didChangeWorkspaceFolders` + `linkedProjects` updates
 - `textDocument/codeLens` + `codeLens/resolve` — skeleton-based runnable lenses (`fn main`, `#[test]`, `#[tokio::test]`, `#[rstest]`, `#[bench]`, `#[cfg(test)] mod`), negotiating `rsym.runSingle` (preserving `rust-analyzer.runSingle` fallback for legacy drop-in clients) and passing active `--features` / `--target` and owning `workspaceRoot`
 - `textDocument/signatureHelp` — function, method, associated function, and closure parameter hints
 - `textDocument/inlayHint` + `inlayHint/resolve` — viewport-scoped read-only type, multi-line chaining, and optional parameter-name hints with clickable type/parameter locations (opt out via `initializationOptions.inlayHints = false` or `RSYM_INLAY_HINTS=off`)
@@ -105,6 +105,7 @@ The in-tree Zed extension (`editors/zed/`, extension `id = "rsym"`) registers `r
         "arguments": ["lsp"]
       },
       "initialization_options": {
+        "linkedProjects": [],
         "trustWorkspace": false,
         "diagnostics": "off",
         "syntaxDiagnostics": true,
@@ -154,7 +155,7 @@ language-servers = ["rsym"]
 The in-tree VS Code extension (`editors/vscode/`, `rsym-dev.rsym`) provides a status bar indicator, Cargo feature selector, opt-in workspace trust / diagnostics prompt, and portable runnable execution without hijacking `rust-analyzer`:
 
 - **Commands**: `rsym.runSingle`, `rsym.reloadWorkspace`, `rsym.retryIndex`, `rsym.enableFeature`, `rsym.selectFeatures`, `rsym.enableWorkspaceTrust`, `rsym.restartServer`
-- **Settings (`rsym.*`)**: `rsym.server.path`, `rsym.server.extraArgs`, `rsym.server.extraEnv`, `rsym.trustWorkspace` (`false`), `rsym.diagnostics` (`"off"|"check"|"clippy"`, default `"off"`), `rsym.syntaxDiagnostics` (`true`), `rsym.procMacros` (`false`), `rsym.inlayHints.enabled`, `rsym.inlayHints.parameterNames`, `rsym.outline.mode` (`"active"|"all"`), `rsym.cargo.{target,features,allFeatures,noDefaultFeatures}`, `rsym.idleGc` (`true`).
+- **Settings (`rsym.*`)**: `rsym.server.path`, `rsym.server.extraArgs`, `rsym.server.extraEnv`, `rsym.linkedProjects`, `rsym.trustWorkspace` (`false`), `rsym.diagnostics` (`"off"|"check"|"clippy"`, default `"off"`), `rsym.syntaxDiagnostics` (`true`), `rsym.procMacros` (`false`), `rsym.inlayHints.enabled`, `rsym.inlayHints.parameterNames`, `rsym.outline.mode` (`"active"|"all"`), `rsym.cargo.{target,features,allFeatures,noDefaultFeatures}`, `rsym.idleGc` (`true`).
 
 ### Option B — Drop-in via `rust-analyzer` binary override
 
@@ -257,6 +258,7 @@ Editors can pass `initializationOptions` in the LSP `initialize` request (subjec
 
 ```json
 {
+  "linkedProjects": ["./src/agent/Cargo.toml", "./src/libs/Cargo.toml"],
   "trustWorkspace": true,
   "diagnostics": "clippy",
   "syntaxDiagnostics": true,
@@ -274,6 +276,7 @@ Editors can pass `initializationOptions` in the LSP `initialize` request (subjec
 }
 ```
 
+- `linkedProjects`: RA-compatible list of manifest file paths (`Cargo.toml`, `rust-project.json`, or `.rust-project.json`; relative paths resolve from the first workspace folder). Non-empty `linkedProjects` replaces automatic project discovery; an empty list `[]` restores automatic upward + 1-level shallow discovery (also accepts `rust-analyzer.linkedProjects` / `rsym.linkedProjects` via `didChangeConfiguration`). Multi-workspace projects load lazily on demand and isolate indexes under each workspace's `.rsym/`.
 - `trustWorkspace`: `true` enables both `diagnostics` and `procMacros` (unless hard-disabled by CLI flags).
 - `diagnostics`: `false` / `"off"` disables diagnostics; `true` / `"check"` / `"clippy"` enables and selects the command.
 - `syntaxDiagnostics`: `true` (default) / `false` controls real-time pure-parser syntax diagnostics for open buffers.
@@ -296,4 +299,5 @@ Editors can pass `initializationOptions` in the LSP `initialize` request (subjec
 - `RSYM_INLAY_HINTS=off` — disable viewport-scoped `textDocument/inlayHint` globally.
 - `RSYM_PM_CACHE_DIR=/path/to/cache` — override the content-addressed proc-macro expansion disk cache (default `~/.cache/rsym/pm-cache`, or `%LOCALAPPDATA%\rsym\pm-cache` on Windows).
 - `RSYM_PROC_MACRO_SRV=/path/to/rust-analyzer-proc-macro-srv` — override automatic toolchain sysroot `rust-analyzer-proc-macro-srv` discovery.
+- `RSYM_MAX_CONCURRENT_INDEXERS=2` — maximum concurrent background workspace indexers in multi-workspace LSP sessions (default `2`, clamped to `1..=8`).
 - `CARGO_NET_OFFLINE=true` — prevent `rsym index` / `rsym lsp` from falling back to networked `cargo metadata` when offline metadata resolution fails.

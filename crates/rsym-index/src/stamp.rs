@@ -18,6 +18,7 @@ use rsym_store::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::discovery::{CargoConfig, DiscoveredWorkspace};
+use crate::extract::normalize_path;
 use crate::plan::{IndexPlan, PlanCrateStats};
 
 pub const STAMP_VERSION: u32 = 1;
@@ -494,17 +495,7 @@ pub(crate) fn collect_direct_path_dep_watch_files(
 }
 
 pub(crate) fn resolve_manifest_file(manifest_path: &Path) -> PathBuf {
-    if manifest_path.is_dir() {
-        let cargo_toml = manifest_path.join("Cargo.toml");
-        if cargo_toml.is_file() {
-            cargo_toml
-        } else {
-            let rp = manifest_path.join("rust-project.json");
-            if rp.is_file() { rp } else { cargo_toml }
-        }
-    } else {
-        manifest_path.to_path_buf()
-    }
+    crate::resolve_manifest_or_default(manifest_path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -527,9 +518,15 @@ pub(crate) fn write_world_stamp_with_sigs(
     let mut watched_dirs: FxHashSet<PathBuf> = FxHashSet::default();
 
     let manifest = resolve_manifest_file(manifest_path);
+    let is_rust_project = manifest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::is_rust_project_json_name);
     watched_files.insert(manifest);
-    watched_files.insert(discovered.workspace_root.join("Cargo.toml"));
-    watched_files.insert(discovered.workspace_root.join("Cargo.lock"));
+    if !is_rust_project {
+        watched_files.insert(discovered.workspace_root.join("Cargo.toml"));
+        watched_files.insert(discovered.workspace_root.join("Cargo.lock"));
+    }
     watched_files.insert(discovered.workspace_root.join(".rsym.toml"));
     watched_dirs.insert(discovered.workspace_root.clone());
 
@@ -537,7 +534,9 @@ pub(crate) fn write_world_stamp_with_sigs(
         if !c.is_workspace {
             continue;
         }
-        watched_files.insert(c.root_dir.join("Cargo.toml"));
+        if !is_rust_project {
+            watched_files.insert(c.root_dir.join("Cargo.toml"));
+        }
         watched_dirs.insert(c.root_dir.clone());
         for sub in ["src", "tests", "examples", "benches"] {
             let sd = c.root_dir.join(sub);
@@ -1195,6 +1194,9 @@ fn audit_world_stamp_inner(
     let mut saw_file_or_missing = false;
     let mut saw_end = false;
     let mut all_match = true;
+    let manifest_fname = manifest.file_name();
+    let canon_manifest = normalize_path(&canonicalize_clean(&manifest));
+    let mut saw_expected_manifest = false;
     for line in lines {
         if saw_end {
             return WorldStampAudit::default();
@@ -1214,6 +1216,12 @@ fn audit_world_stamp_inner(
                 return WorldStampAudit::default();
             };
             let path = Path::new(path_s);
+            if !saw_expected_manifest
+                && path.file_name() == manifest_fname
+                && normalize_path(&canonicalize_clean(path)) == canon_manifest
+            {
+                saw_expected_manifest = true;
+            }
             if !stop_on_mismatch {
                 audit
                     .recorded_file_sigs
@@ -1243,6 +1251,12 @@ fn audit_world_stamp_inner(
                 return WorldStampAudit::default();
             };
             let path = Path::new(path_s);
+            if !saw_expected_manifest
+                && path.file_name() == manifest_fname
+                && normalize_path(&canonicalize_clean(path)) == canon_manifest
+            {
+                saw_expected_manifest = true;
+            }
             if !stop_on_mismatch {
                 audit
                     .recorded_file_sigs
@@ -1325,7 +1339,7 @@ fn audit_world_stamp_inner(
             return WorldStampAudit::default();
         }
     }
-    if saw_end && saw_file_or_missing && entry_count > 0 {
+    if saw_end && saw_file_or_missing && entry_count > 0 && saw_expected_manifest {
         audit.stamp_valid = true;
         audit.is_fresh = all_match;
         audit
