@@ -11813,3 +11813,716 @@ fn multi_root_workspace_folders_isolation_same_name_crates_codelens_and_dynamic_
         .unwrap();
     srv.join().unwrap();
 }
+
+#[test]
+fn nested_workspace_root_removal_preserves_unsaved_open_docs_and_incremental_edits_e2e() {
+    let tmp = TempDir::new("nested-root-remove-open-doc");
+    let parent = tmp.0.join("parent_ws");
+    let nested = parent.join("nested_crate");
+    fs::create_dir_all(parent.join("src")).unwrap();
+    fs::create_dir_all(nested.join("src")).unwrap();
+    fs::write(
+        parent.join("Cargo.toml"),
+        "[package]\nname = \"parent_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        parent.join("src/lib.rs"),
+        "pub fn parent_fn() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        nested.join("Cargo.toml"),
+        "[package]\nname = \"nested_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let nested_lib = nested.join("src/lib.rs");
+    let disk_src = "pub fn disk_item() -> u32 { 1 }\n";
+    fs::write(&nested_lib, disk_src).unwrap();
+
+    let parent_uri = Url::from_file_path(&parent).unwrap().to_string();
+    let nested_uri = Url::from_file_path(&nested).unwrap().to_string();
+    let nested_lib_uri = Url::from_file_path(&nested_lib).unwrap().to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: None,
+        world_path: None,
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: false,
+        threads: 2,
+        isolate_indexer: false,
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("nested multi-root lsp server");
+    });
+
+    let _ = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({
+            "workspaceFolders": [
+                { "uri": parent_uri, "name": "parent_ws" },
+                { "uri": nested_uri, "name": "nested_crate" }
+            ],
+            "capabilities": {}
+        }),
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+    wait_index_done(&cli_conn);
+
+    // 1. Open nested file and make an UNSAVED edit adding `unsaved_item` (disk still has only `disk_item`).
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({
+                "textDocument": {
+                    "uri": nested_lib_uri,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": disk_src
+                }
+            }),
+        )))
+        .unwrap();
+    let unsaved_src = "pub fn disk_item() -> u32 { 1 }\npub fn unsaved_item() -> u32 { 2 }\n";
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": nested_lib_uri, "version": 2 },
+                "contentChanges": [{ "text": unsaved_src }]
+            }),
+        )))
+        .unwrap();
+
+    let syms_before = send_req(
+        &cli_conn,
+        2,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": nested_lib_uri } }),
+    );
+    assert!(
+        syms_before
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["name"] == json!("unsaved_item"))),
+        "expected unsaved_item before nested root removal: {syms_before:?}"
+    );
+
+    // 2. Remove the nested workspace root via `workspace/didChangeWorkspaceFolders`.
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeWorkspaceFolders".to_owned(),
+            json!({
+                "event": {
+                    "added": [],
+                    "removed": [{ "uri": nested_uri, "name": "nested_crate" }]
+                }
+            }),
+        )))
+        .unwrap();
+
+    // 3. `documentSymbol` MUST still return `unsaved_item` from the migrated buffer!
+    let syms_after_rm = send_req(
+        &cli_conn,
+        3,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": nested_lib_uri } }),
+    );
+    assert!(
+        syms_after_rm
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["name"] == json!("unsaved_item"))),
+        "removing nested root MUST migrate unsaved open doc into parent root: {syms_after_rm:?}"
+    );
+
+    // 4. Subsequent INCREMENTAL `didChange` (range edit at line 2) MUST apply cleanly against the
+    //    migrated unsaved text (NOT fall back to 1-line disk content!).
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": nested_lib_uri, "version": 3 },
+                "contentChanges": [{
+                    "range": {
+                        "start": { "line": 2, "character": 0 },
+                        "end": { "line": 2, "character": 0 }
+                    },
+                    "text": "pub fn incremental_after_remove() -> u32 { 3 }\n"
+                }]
+            }),
+        )))
+        .unwrap();
+
+    let syms_after_inc = send_req(
+        &cli_conn,
+        4,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": nested_lib_uri } }),
+    );
+    let names_after_inc: Vec<&str> = syms_after_inc
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        names_after_inc.contains(&"unsaved_item")
+            && names_after_inc.contains(&"incremental_after_remove"),
+        "incremental didChange after nested root removal must preserve unsaved buffer and apply cleanly: {names_after_inc:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}
+
+#[test]
+fn dynamically_added_root_inherits_cargo_target_and_all_features_e2e() {
+    let tmp = TempDir::new("dyn-root-cargo-cfg");
+    let root_a = tmp.0.join("root_a");
+    let root_b = tmp.0.join("root_b");
+    let root_c = tmp.0.join("root_c");
+    for (r, pkg, sym) in [
+        (&root_a, "pkg_a", "extra_a"),
+        (&root_b, "pkg_b", "extra_b"),
+        (&root_c, "pkg_c", "extra_c"),
+    ] {
+        fs::create_dir_all(r.join("src")).unwrap();
+        fs::write(
+            r.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = []\nextra = []\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            r.join("src/lib.rs"),
+            format!(
+                "#[cfg(feature = \"extra\")]\npub fn {sym}() -> u32 {{ 1 }}\n#[test]\nfn smoke_test() {{}}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let uri_a = Url::from_file_path(&root_a).unwrap().to_string();
+    let uri_b = Url::from_file_path(&root_b).unwrap().to_string();
+    let uri_c = Url::from_file_path(&root_c).unwrap().to_string();
+    let uri_b_lib = Url::from_file_path(root_b.join("src/lib.rs"))
+        .unwrap()
+        .to_string();
+    let uri_c_lib = Url::from_file_path(root_c.join("src/lib.rs"))
+        .unwrap()
+        .to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: None,
+        world_path: None,
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: false,
+        threads: 2,
+        isolate_indexer: false,
+        cargo_cfg: rsym_index::CargoConfig {
+            target: Some("x86_64-unknown-linux-gnu".to_owned()),
+            all_features: true,
+            ..rsym_index::CargoConfig::default()
+        },
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("dyn-root cargo cfg lsp server");
+    });
+
+    let _ = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({
+            "workspaceFolders": [{ "uri": uri_a, "name": "root_a" }],
+            "capabilities": {
+                "experimental": {
+                    "commands": { "commands": ["rsym.runSingle"] }
+                }
+            }
+        }),
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+
+    // 1. Dynamically add `root_b` -> must inherit CLI `--target` & `--all-features`!
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeWorkspaceFolders".to_owned(),
+            json!({
+                "event": {
+                    "added": [{ "uri": uri_b, "name": "root_b" }],
+                    "removed": []
+                }
+            }),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+
+    let lenses_b = send_req(
+        &cli_conn,
+        2,
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": uri_b_lib } }),
+    );
+    let res_b = send_req(&cli_conn, 3, "codeLens/resolve", lenses_b[0].clone());
+    let args_b: Vec<&str> = res_b
+        .pointer("/command/arguments/0/args/cargoArgs")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        args_b.contains(&"--all-features"),
+        "dynamically added root_b runnable must inherit --all-features: {args_b:?}"
+    );
+    assert!(
+        args_b
+            .windows(2)
+            .any(|w| w == ["--target", "x86_64-unknown-linux-gnu"]),
+        "dynamically added root_b runnable must inherit --target: {args_b:?}"
+    );
+    let syms_b = send_req(
+        &cli_conn,
+        4,
+        "workspace/symbol",
+        json!({ "query": "extra_b" }),
+    );
+    assert!(
+        syms_b
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["name"] == json!("extra_b"))),
+        "dynamically added root_b indexing must inherit --all-features: {syms_b:?}"
+    );
+
+    // 2. Live `didChangeConfiguration` updates target -> dynamically added `root_c` inherits it too!
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({
+                "settings": {
+                    "rsym": {
+                        "cargo": {
+                            "target": "aarch64-unknown-linux-gnu",
+                            "allFeatures": true
+                        }
+                    }
+                }
+            }),
+        )))
+        .unwrap();
+    // Both existing roots (`root_a`, `root_b`) reindex for the new target.
+    wait_index_done(&cli_conn);
+    wait_index_done(&cli_conn);
+
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeWorkspaceFolders".to_owned(),
+            json!({
+                "event": {
+                    "added": [{ "uri": uri_c, "name": "root_c" }],
+                    "removed": []
+                }
+            }),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+
+    let lenses_c = send_req(
+        &cli_conn,
+        5,
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": uri_c_lib } }),
+    );
+    let res_c = send_req(&cli_conn, 6, "codeLens/resolve", lenses_c[0].clone());
+    let args_c: Vec<&str> = res_c
+        .pointer("/command/arguments/0/args/cargoArgs")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        args_c.contains(&"--all-features"),
+        "dynamically added root_c runnable must inherit live didChangeConfiguration --all-features: {args_c:?}"
+    );
+    assert!(
+        args_c
+            .windows(2)
+            .any(|w| w == ["--target", "aarch64-unknown-linux-gnu"]),
+        "dynamically added root_c runnable must inherit live didChangeConfiguration --target: {args_c:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}
+
+#[test]
+fn compiler_quick_fix_survives_clean_save_and_world_swap_e2e() {
+    let tmp = TempDir::new("qf-clean-save-swap-e2e");
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"qf_save_swap\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let lib_path = ws.join("src/lib.rs");
+    let initial_src = "pub fn demo() -> u32 {\n    1\n}\n";
+    fs::write(&lib_path, initial_src).unwrap();
+
+    let root_uri = Url::from_file_path(&ws).unwrap().to_string();
+    let lib_uri = Url::from_file_path(&lib_path).unwrap().to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: Some(ws.join("Cargo.toml")),
+        world_path: Some(tmp.0.join("world.ridx")),
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: true,
+        threads: 2,
+        isolate_indexer: false,
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("qf save swap lsp server");
+    });
+
+    let _ = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({ "rootUri": root_uri, "capabilities": {} }),
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+
+    // 1. Open clean file (version 1).
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({
+                "textDocument": {
+                    "uri": lib_uri,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": initial_src
+                }
+            }),
+        )))
+        .unwrap();
+
+    // 2. Edit (version 2) to introduce `unused_mut` and save to disk (`didSave`).
+    //    Incremental index publishes a new world.ridx (resetting `doc_versions[key]` to 0)
+    //    while `cargo check` runs for version 2!
+    let saved_src = "pub fn demo() -> u32 {\n    let mut x = 1u32;\n    let _ = x;\n    x\n}\n";
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": saved_src }]
+            }),
+        )))
+        .unwrap();
+    fs::write(&lib_path, saved_src).unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didSave".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri } }),
+        )))
+        .unwrap();
+
+    let rustc_diags =
+        recv_publish_diagnostics_for(&cli_conn, &lib_uri, Duration::from_secs(30), |d| {
+            d.iter()
+                .any(|x| x["source"] == "rustc" && x["code"] == "unused_mut")
+        });
+    let mut_range = rustc_diags
+        .iter()
+        .find(|x| x["code"] == "unused_mut")
+        .unwrap()["range"]
+        .clone();
+
+    // Also force an explicit reload/world-swap cycle to be 100% certain reconciliation has run.
+    let _ = send_req(
+        &cli_conn,
+        2,
+        "workspace/executeCommand",
+        json!({ "command": "rsym.reloadWorkspace", "arguments": [lib_uri] }),
+    );
+    wait_index_done(&cli_conn);
+
+    // 3. Valid Quick Fix MUST still be offered after clean save + world swap!
+    let after_save_swap = send_req(
+        &cli_conn,
+        3,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": lib_uri },
+            "range": mut_range,
+            "context": { "only": ["quickfix"] }
+        }),
+    );
+    assert!(
+        after_save_swap
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "quickfix" && a["isPreferred"] == true),
+        "valid compiler quickfix must remain available after clean save + world swap: {after_save_swap:?}"
+    );
+
+    // 4. Subsequent edit changing content (`x += 1;`) MUST still reject the stale Quick Fix!
+    let edited_src = "pub fn demo() -> u32 {\n    let mut x = 1u32;\n    x += 1;\n    x\n}\n";
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 3 },
+                "contentChanges": [{ "text": edited_src }]
+            }),
+        )))
+        .unwrap();
+    let after_edit = send_req(
+        &cli_conn,
+        4,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": lib_uri },
+            "range": mut_range,
+            "context": { "only": ["quickfix"] }
+        }),
+    );
+    assert!(
+        !after_edit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["isPreferred"] == true),
+        "stale quickfix must STILL be rejected after editing to add `x += 1;`: {after_edit:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}
+
+#[test]
+fn empty_workspace_folders_no_underflow_panic_and_dynamic_add_e2e() {
+    let tmp = TempDir::new("empty-ws-folders-e2e");
+    let later_ws = tmp.0.join("later_ws");
+    fs::create_dir_all(later_ws.join("src")).unwrap();
+    fs::write(
+        later_ws.join("Cargo.toml"),
+        "[package]\nname = \"later_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = []\nextra = []\n",
+    )
+    .unwrap();
+    let later_lib = later_ws.join("src/lib.rs");
+    fs::write(
+        &later_lib,
+        "#[cfg(feature = \"extra\")]\npub fn later_extra() -> u32 { 7 }\n#[test]\nfn later_test() {}\n",
+    )
+    .unwrap();
+    let later_uri = Url::from_file_path(&later_ws).unwrap().to_string();
+    let later_lib_uri = Url::from_file_path(&later_lib).unwrap().to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: None,
+        world_path: None,
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: false,
+        threads: 2,
+        isolate_indexer: false,
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("empty workspaceFolders lsp server");
+    });
+
+    // 1. Initialize with explicitly empty `workspaceFolders: []` (no rootUri/rootPath).
+    let _ = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({ "workspaceFolders": [], "capabilities": {} }),
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+
+    // 2. Notifications & commands with empty `roots` MUST NOT underflow-panic in debug builds!
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({
+                "textDocument": {
+                    "uri": later_lib_uri,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": "pub fn orphan() {}\n"
+                }
+            }),
+        )))
+        .unwrap();
+    let enable_resp = send_req(
+        &cli_conn,
+        2,
+        "workspace/executeCommand",
+        json!({ "command": "rsym.enableFeature", "arguments": ["extra"] }),
+    );
+    assert_eq!(enable_resp["status"], json!("no_workspace"));
+
+    let empty_syms = send_req(
+        &cli_conn,
+        3,
+        "workspace/symbol",
+        json!({ "query": "later" }),
+    );
+    assert_eq!(empty_syms, json!([]));
+
+    // 3. `didChangeConfiguration` while `roots` is empty must STILL update `SessionDefaults`
+    //    so a workspace folder added later inherits `--target` & `--all-features`!
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({
+                "settings": {
+                    "rsym": {
+                        "cargo": {
+                            "target": "x86_64-unknown-linux-gnu",
+                            "allFeatures": true
+                        }
+                    }
+                }
+            }),
+        )))
+        .unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeWorkspaceFolders".to_owned(),
+            json!({
+                "event": {
+                    "added": [{ "uri": later_uri, "name": "later_ws" }],
+                    "removed": []
+                }
+            }),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+
+    let syms = send_req(
+        &cli_conn,
+        4,
+        "workspace/symbol",
+        json!({ "query": "later_extra" }),
+    );
+    assert!(
+        syms.as_array()
+            .is_some_and(|a| a.iter().any(|s| s["name"] == json!("later_extra"))),
+        "added root after empty workspaceFolders must inherit allFeatures from didChangeConfiguration: {syms:?}"
+    );
+    let lenses = send_req(
+        &cli_conn,
+        5,
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": later_lib_uri } }),
+    );
+    let resolved = send_req(&cli_conn, 6, "codeLens/resolve", lenses[0].clone());
+    let args: Vec<&str> = resolved
+        .pointer("/command/arguments/0/args/cargoArgs")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        args.contains(&"--all-features")
+            && args
+                .windows(2)
+                .any(|w| w == ["--target", "x86_64-unknown-linux-gnu"]),
+        "runnable on dynamically added root must inherit target & allFeatures: {args:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}

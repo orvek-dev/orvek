@@ -1593,6 +1593,7 @@ pub fn run_stdio(mut config: LspConfig) -> io::Result<()> {
 #[derive(Clone)]
 struct SessionDefaults {
     shards_dir: PathBuf,
+    include_std: bool,
     explicit_include_std: Option<bool>,
     diag_enabled: bool,
     check_cmd: String,
@@ -1657,7 +1658,9 @@ fn init_workspace_root_state(
         &world_path,
         &defaults.init_cargo_cfg,
         defaults.explicit_cargo_override,
-        defaults.explicit_include_std,
+        defaults
+            .explicit_include_std
+            .or((!defaults.include_std).then_some(false)),
     );
     let mut effective_cargo_cfg = EffectiveCargoConfig::from_requested(&ws_root, &cargo_cfg);
 
@@ -2024,7 +2027,7 @@ fn route_root_idx_for_path(
             return Some(idx);
         }
     }
-    Some(fallback_idx.min(roots.len() - 1))
+    Some(fallback_idx.min(roots.len().saturating_sub(1)))
 }
 
 fn route_root_idx_for_uri(roots: &[ServerState], uri: &str, fallback_idx: usize) -> Option<usize> {
@@ -2038,9 +2041,124 @@ fn route_root_idx_for_uri(roots: &[ServerState], uri: &str, fallback_idx: usize)
         return Some(pos);
     }
     let Some(path) = uri_to_path(uri) else {
-        return Some(fallback_idx.min(roots.len() - 1));
+        return Some(fallback_idx.min(roots.len().saturating_sub(1)));
     };
     route_root_idx_for_path(roots, &path, fallback_idx)
+}
+
+/// Find a surviving workspace root that strictly covers `key` (by longest canonical root prefix,
+/// falling back to indexed world containment — never returning an unrelated sibling root).
+fn find_matching_surviving_root_idx(roots: &[ServerState], key: &Path) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, root) in roots.iter().enumerate() {
+        if key.starts_with(&root.canon_ws_root) {
+            let depth = root.canon_ws_root.components().count();
+            if best.is_none_or(|(_, best_d)| depth > best_d) {
+                best = Some((idx, depth));
+            }
+        }
+    }
+    if let Some((idx, _)) = best {
+        return Some(idx);
+    }
+    for (idx, root) in roots.iter().enumerate() {
+        if root
+            .engine
+            .as_deref()
+            .is_some_and(|e| world_contains_source_path(e.world(), key))
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Migrate a single open document and all associated per-document maps (`docs`, `uri_to_key`,
+/// `open_texts`, `doc_versions`, `client_versions`, `syntax_diags`, `diag_uris`) from `from`
+/// into `to`, bumping `to`'s overlay generation and scheduling a fresh syntax diagnostic pass.
+fn migrate_open_doc_between_roots(
+    from: &mut ServerState,
+    to: &mut ServerState,
+    key: &Path,
+    scheduler: &QueryScheduler,
+    connection: &Connection,
+) {
+    let Some(mut doc) = from.docs.remove(key) else {
+        return;
+    };
+    let uri = doc.uri.clone();
+    from.uri_to_key.remove(&uri);
+    from.syntax_rt.remove_doc(key);
+    scheduler.cancel_syntax_for_key(key);
+    Arc::make_mut(&mut from.open_texts).remove(key);
+    let old_ver = Arc::make_mut(&mut from.doc_versions).remove(key);
+    let old_cver = Arc::make_mut(&mut from.client_versions).remove(key);
+    let old_syntax_diags = from.syntax_diags.remove(&uri);
+    let had_published_diags = from.diag_uris.remove(&uri);
+    from.inactive_cfg_diags.remove(&uri);
+    from.inactive_cfg_logged.remove(key);
+    Arc::make_mut(&mut from.inactive_cfg_files).remove(key);
+    from.dirty_overlay_stale = true;
+
+    // Drop any cached OverlayFile tied to the old root's engine/cfg; preserve `line_index`.
+    doc.parsed = None;
+    let is_dirty = doc.is_dirty;
+    let is_rs = is_rust_source_path(&doc.path);
+
+    if to.docs.contains_key(key) {
+        return;
+    }
+
+    Arc::make_mut(&mut to.open_texts).insert(key.to_path_buf(), Arc::clone(&doc.text));
+    if let Some(v) = old_ver {
+        Arc::make_mut(&mut to.doc_versions).insert(key.to_path_buf(), v);
+        to.next_doc_version = to.next_doc_version.max(v.wrapping_add(1)).max(1);
+    } else if is_dirty {
+        let v = to.next_doc_version;
+        to.next_doc_version = to.next_doc_version.wrapping_add(1).max(1);
+        Arc::make_mut(&mut to.doc_versions).insert(key.to_path_buf(), v);
+    }
+    if let Some(cv) = old_cver {
+        Arc::make_mut(&mut to.client_versions).insert(key.to_path_buf(), cv);
+    }
+    to.uri_to_key.insert(uri.clone(), key.to_path_buf());
+    to.docs.insert(key.to_path_buf(), doc);
+
+    to.dirty_overlay_stale = true;
+    to.overlay_gen = to.overlay_gen.wrapping_add(1);
+
+    if had_published_diags {
+        to.diag_uris.insert(uri.clone());
+    }
+    if let Some(diags) = old_syntax_diags
+        && to.syntax_diagnostics_enabled
+    {
+        to.syntax_diags.insert(uri.clone(), diags);
+    }
+    to.syntax_rt.last_checked_sig.remove(key);
+    if to.syntax_diagnostics_enabled && is_rs {
+        let now = Instant::now();
+        to.syntax_rt.pending.insert(
+            key.to_path_buf(),
+            PendingSyntaxCheck {
+                uri: uri.clone(),
+                scheduled_at: now,
+                due_at: now,
+            },
+        );
+    }
+    let (inactive_changed, log_msg) = refresh_inactive_cfg_for_doc(to, key);
+    if had_published_diags || inactive_changed || to.syntax_diags.contains_key(&uri) {
+        publish_effective_for_uri(connection, to, &uri);
+    }
+    if let Some(msg) = log_msg {
+        let _ = connection
+            .sender
+            .send(Message::Notification(Notification::new(
+                "window/logMessage".to_owned(),
+                json!({ "type": 3, "message": msg }),
+            )));
+    }
 }
 
 fn shrink_idle_root(state: &mut ServerState) {
@@ -2184,6 +2302,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         .unwrap_or_else(default_global_shards_dir);
     let mut session_defaults = SessionDefaults {
         shards_dir,
+        include_std: config.include_std,
         explicit_include_std: (!config.include_std).then_some(false),
         diag_enabled,
         check_cmd,
@@ -2589,7 +2708,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                     let idx_opt = match target_uri {
                                         Some(u) => route_root_idx_for_uri(&roots, u, last_active_root_idx),
                                         None => (!roots.is_empty())
-                                            .then_some(last_active_root_idx.min(roots.len() - 1)),
+                                            .then(|| last_active_root_idx.min(roots.len().saturating_sub(1))),
                                     };
                                     if let Some(idx) = idx_opt {
                                         let resp = handle_execute_command(
@@ -2654,7 +2773,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                 route_root_idx_for_uri(&roots, uri, last_active_root_idx)
                                     .unwrap_or(0)
                             }
-                            None => last_active_root_idx.min(roots.len() - 1),
+                            None => last_active_root_idx.min(roots.len().saturating_sub(1)),
                         };
                         last_active_root_idx = root_idx;
 
@@ -2742,7 +2861,10 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             if let Ok(p) =
                                 serde_json::from_value::<DidChangeWorkspaceFoldersParams>(not.params)
                             {
-                                // 1. Remove departed workspace folders cleanly.
+                                // 1. Detach departed workspace folders first (defer teardown until
+                                //    surviving/added roots are known so open unsaved buffers can
+                                //    migrate cleanly instead of being dropped!).
+                                let mut departed_roots: Vec<ServerState> = Vec::new();
                                 for folder in p.event.removed {
                                     let Some(rem_path) = uri_to_path(&folder.uri) else {
                                         continue;
@@ -2751,13 +2873,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                     if let Some(pos) =
                                         roots.iter().position(|r| r.canon_ws_root == rem_canon)
                                     {
-                                        let mut removed = roots.remove(pos);
-                                        removed.diag_runner.cancel_active();
-                                        scheduler.cancel_syntax_for_root(removed.root_id);
-                                        clear_root_published_diagnostics(connection, &mut removed);
-                                        let retired_eng = removed.engine.take();
-                                        scheduler.retire_root(removed.root_id, retired_eng);
-                                        cleanup_degraded_world(&mut removed.active_degraded_world);
+                                        departed_roots.push(roots.remove(pos));
                                     }
                                 }
                                 // 2. Add new workspace folders cleanly (independent config/world/overlay).
@@ -2796,34 +2912,13 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                             .cloned()
                                             .collect();
                                         for k in move_keys {
-                                            if let Some(doc) = old_root.docs.remove(&k) {
-                                                old_root.uri_to_key.remove(&doc.uri);
-                                                old_root.syntax_rt.remove_doc(&k);
-                                                scheduler.cancel_syntax_for_key(&k);
-                                                Arc::make_mut(&mut old_root.open_texts).remove(&k);
-                                                let old_ver = Arc::make_mut(&mut old_root.doc_versions)
-                                                    .remove(&k);
-                                                let old_cver = Arc::make_mut(&mut old_root.client_versions)
-                                                    .remove(&k);
-                                                old_root.dirty_overlay_stale = true;
-
-                                                Arc::make_mut(&mut new_root.open_texts)
-                                                    .insert(k.clone(), Arc::clone(&doc.text));
-                                                if let Some(v) = old_ver {
-                                                    Arc::make_mut(&mut new_root.doc_versions)
-                                                        .insert(k.clone(), v);
-                                                }
-                                                if let Some(cv) = old_cver {
-                                                    Arc::make_mut(&mut new_root.client_versions)
-                                                        .insert(k.clone(), cv);
-                                                }
-                                                new_root.uri_to_key.insert(doc.uri.clone(), k.clone());
-                                                let was_dirty = doc.is_dirty;
-                                                new_root.docs.insert(k, doc);
-                                                if was_dirty {
-                                                    new_root.dirty_overlay_stale = true;
-                                                }
-                                            }
+                                            migrate_open_doc_between_roots(
+                                                old_root,
+                                                &mut new_root,
+                                                &k,
+                                                &scheduler,
+                                                connection,
+                                            );
                                         }
                                     }
                                     start_root_initial_indexing(
@@ -2834,6 +2929,32 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                         &diag_tx,
                                     );
                                     roots.push(new_root);
+                                }
+                                // 3. Migrate open documents from each departed root into any
+                                //    matching surviving root (e.g. enclosing parent root) BEFORE
+                                //    dropping its ServerState and clearing remaining diagnostics.
+                                for mut removed in departed_roots {
+                                    let open_keys: Vec<PathBuf> =
+                                        removed.docs.keys().cloned().collect();
+                                    for k in open_keys {
+                                        if let Some(target_idx) =
+                                            find_matching_surviving_root_idx(&roots, &k)
+                                        {
+                                            migrate_open_doc_between_roots(
+                                                &mut removed,
+                                                &mut roots[target_idx],
+                                                &k,
+                                                &scheduler,
+                                                connection,
+                                            );
+                                        }
+                                    }
+                                    removed.diag_runner.cancel_active();
+                                    scheduler.cancel_syntax_for_root(removed.root_id);
+                                    clear_root_published_diagnostics(connection, &mut removed);
+                                    let retired_eng = removed.engine.take();
+                                    scheduler.retire_root(removed.root_id, retired_eng);
+                                    cleanup_degraded_world(&mut removed.active_degraded_world);
                                 }
                                 if last_active_root_idx >= roots.len() {
                                     last_active_root_idx = 0;
@@ -2874,19 +2995,13 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                         .trigger_with_doc_state(diag_tx.clone(), dv, cv);
                                 }
                             }
-                            // Sync session defaults for any workspace folders added later.
-                            if let Some(first) = roots.first() {
-                                session_defaults.diag_enabled = first.diag_runner.is_enabled();
-                                session_defaults.check_cmd = first.diag_runner.check_cmd().to_owned();
-                                session_defaults.syntax_diag_enabled = first.syntax_diagnostics_enabled;
-                                session_defaults.allow_proc_macros = first.allow_proc_macros;
-                                session_defaults.inlay_hints_enabled = first.inlay_hints_enabled;
-                                session_defaults.inlay_parameter_names = first.inlay_parameter_names;
-                                session_defaults.outline_active_only = first.outline_active_only;
-                                session_defaults.max_references = first.max_references;
-                                session_defaults.max_incoming_calls = first.max_incoming_calls;
-                                session_defaults.idle_gc_enabled = first.idle_gc_enabled;
-                            }
+                            // Sync session defaults (including Cargo target/features) directly from
+                            // the configuration payload so workspace folders added later inherit
+                            // them even if `roots` is currently empty.
+                            apply_did_change_configuration_to_session_defaults(
+                                &mut session_defaults,
+                                &params_val,
+                            );
                             if any_refresh_inlay && client_caps.inlay_hint_refresh_support {
                                 session_inlay_refresh_seq += 1;
                                 let req_id = RequestId::from(format!(
@@ -2973,7 +3088,10 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             .and_then(Value::as_str);
                         let Some(root_idx) = target_uri
                             .and_then(|u| route_root_idx_for_uri(&roots, u, last_active_root_idx))
-                            .or_else(|| (!roots.is_empty()).then_some(last_active_root_idx.min(roots.len() - 1)))
+                            .or_else(|| {
+                                (!roots.is_empty())
+                                    .then(|| last_active_root_idx.min(roots.len().saturating_sub(1)))
+                            })
                         else {
                             continue;
                         };
@@ -3224,6 +3342,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                         if r.idle_gc_enabled
                             && r.engine_state == EngineState::Full
                             && !r.indexing_in_flight
+                            && is_version_isolated_rsym_world_path(&r.world_path)
                             && r.last_idle_gc_at
                                 .is_none_or(|t| t.elapsed() >= IDLE_GC_COOLDOWN)
                         {

@@ -414,7 +414,8 @@ pub(super) fn effective_diagnostics_for_uri(state: &ServerState, uri: &str) -> V
             .get(uri)
             .copied()
             .is_some_and(|fp| fp != (0, 0) && (doc.text.len(), hash64_str(&doc.text)) != fp);
-        Some((doc.is_dirty, cur_ver != cargo_ver || fp_stale))
+        let ver_stale = doc.is_dirty && cur_ver != cargo_ver;
+        Some((doc.is_dirty, ver_stale || fp_stale))
     });
     let primary = match doc_state {
         Some((_, true)) => {
@@ -546,8 +547,11 @@ pub(super) fn handle_cargo_diagnostics_batch(
     state.compiler_quick_fixes = Arc::new(batch.quick_fixes);
 
     // Build exact per-open-document version bindings for compiler quick fixes so edits
-    // (including edits followed by revert or save before the next cargo run) NEVER offer stale fixes.
+    // (including edits followed by revert or save before the next cargo run) NEVER offer stale fixes,
+    // while clean save + world swap (which reconciles `doc_versions[key]` back to 0 without changing
+    // document content or `client_version`) preserves valid quick fixes cleanly.
     let mut bindings: FxHashMap<PathBuf, QuickFixDocBinding> = FxHashMap::default();
+    let mut normalized_cargo_keys: Vec<PathBuf> = Vec::new();
     for (key, doc) in &state.docs {
         let cur_doc_ver = state.doc_versions.get(key).copied().unwrap_or(0);
         let cur_client_ver = state.client_versions.get(key).copied();
@@ -557,10 +561,26 @@ pub(super) fn handle_cargo_diagnostics_batch(
                 .get(key)
                 .copied()
                 .unwrap_or(None);
+            let reconciled_unchanged = cur_doc_ver == 0
+                && !doc.is_dirty
+                && cur_client_ver == start_client_ver
+                && state
+                    .cargo_diag_fingerprints
+                    .get(&doc.uri)
+                    .copied()
+                    .is_some_and(|fp| {
+                        fp != (0, 0) && fp == (doc.text.len(), hash64_str(&doc.text))
+                    });
+            let effective_doc_ver = if reconciled_unchanged {
+                normalized_cargo_keys.push(key.clone());
+                0
+            } else {
+                start_doc_ver
+            };
             bindings.insert(
                 key.clone(),
                 QuickFixDocBinding {
-                    doc_version: start_doc_ver,
+                    doc_version: effective_doc_ver,
                     client_version: start_client_ver,
                 },
             );
@@ -587,6 +607,9 @@ pub(super) fn handle_cargo_diagnostics_batch(
                 },
             );
         }
+    }
+    for key in normalized_cargo_keys {
+        state.cargo_diag_doc_versions.remove(&key);
     }
     state.compiler_quick_fix_bindings = Arc::new(bindings);
 

@@ -3487,3 +3487,383 @@ fn route_root_idx_prefers_longest_prefix_and_avoids_sibling_prefix_collision() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn safe_idle_workspace_orphan_gc_skips_custom_world_outside_version_isolated_rsym_dir() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-idle-gc-custom-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let global_shards = dir.join("global-shards");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(&global_shards).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"gc_custom\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn live() -> u32 { 1 }\n").unwrap();
+
+    let old_time = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let write_aged = |p: &Path, data: &[u8]| {
+        fs::write(p, data).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    };
+
+    // Test three non-version-isolated custom `--world` locations:
+    // 1. `/shared/dir/world.ridx` (arbitrary shared directory)
+    // 2. `/shared/f1-s1/world.ridx` (compat dir name, but grandparent is NOT `.rsym`)
+    // 3. `<ws>/.rsym/world.ridx` (inside `.rsym`, but NOT inside a version-isolated `f*-s*` subdir)
+    let custom_worlds = [
+        dir.join("shared").join("world.ridx"),
+        dir.join("shared_compat").join("f1-s1").join("world.ridx"),
+        ws.join(".rsym").join("world.ridx"),
+    ];
+
+    for world_path in &custom_worlds {
+        let parent = world_path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        rsym_index::index_workspace(&rsym_index::IndexOptions {
+            manifest_path: ws.join("Cargo.toml"),
+            world_path: world_path.clone(),
+            shards_dir: global_shards.clone(),
+            include_std: false,
+            threads: 2,
+            allow_proc_macros: false,
+            cargo_cfg: CargoConfig::default(),
+        })
+        .unwrap();
+
+        let shards_dir = parent.join("shards");
+        let locks_dir = shards_dir.join(".locks");
+        fs::create_dir_all(&locks_dir).unwrap();
+        let sibling_ridx = shards_dir
+            .join("0000000000000000000000000000000000000000000000000000000000000000.ridx");
+        let sibling_tmp = shards_dir.join("other-user.ridx.tmp");
+        let sibling_lock = locks_dir.join("stale.lock");
+        let sibling_deg = parent.join("degraded-99999-1.ridx");
+        write_aged(&sibling_ridx, b"other-world-shard");
+        write_aged(&sibling_tmp, b"other-tmp");
+        write_aged(&sibling_lock, b"");
+        write_aged(&sibling_deg, b"other-deg");
+
+        assert!(
+            !is_version_isolated_rsym_world_path(world_path),
+            "custom world path {world_path:?} must NOT qualify as version-isolated .rsym/f*-s*/"
+        );
+        let report = run_safe_idle_workspace_orphan_gc(world_path, None, 600);
+        assert_eq!(
+            report,
+            IdleGcReport::default(),
+            "custom --world {world_path:?} MUST NO-OP idle GC"
+        );
+        assert!(
+            sibling_ridx.exists(),
+            "sibling .ridx in {world_path:?} must remain untouched"
+        );
+        assert!(
+            sibling_tmp.exists(),
+            "sibling .tmp in {world_path:?} must remain untouched"
+        );
+        assert!(
+            sibling_lock.exists(),
+            "sibling .lock in {world_path:?} must remain untouched"
+        );
+        assert!(
+            sibling_deg.exists(),
+            "sibling degraded .ridx in {world_path:?} must remain untouched"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_hard_overrides_block_did_change_configuration_for_diagnostics_and_proc_macros() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-hard-override-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut state = make_test_server_state(
+        &dir,
+        &rsym_index::default_world_path(&dir),
+        &dir.join("shards"),
+        None,
+        ClientCaps::default(),
+    );
+    state.diagnostics_forced_off = true;
+    state.proc_macros_forced_off = true;
+    state.syntax_diagnostics_forced_off = true;
+    state.diag_runner.set_enabled(false);
+    state.allow_proc_macros = false;
+    state.syntax_diagnostics_enabled = false;
+
+    let mut defaults = SessionDefaults {
+        shards_dir: dir.join("shards"),
+        include_std: false,
+        explicit_include_std: Some(false),
+        diag_enabled: false,
+        check_cmd: "check".to_owned(),
+        syntax_diag_enabled: false,
+        allow_proc_macros: false,
+        diagnostics_forced_off: true,
+        syntax_diagnostics_forced_off: true,
+        proc_macros_forced_off: true,
+        init_cargo_cfg: CargoConfig::default(),
+        explicit_cargo_override: false,
+        threads: 2,
+        isolate_indexer: false,
+        inlay_hints_enabled: true,
+        inlay_parameter_names: false,
+        outline_active_only: true,
+        max_references: 200,
+        max_incoming_calls: 100,
+        client_caps: ClientCaps::default(),
+        work_done_progress_active: false,
+        idle_gc_enabled: true,
+    };
+
+    let payloads = [
+        json!({ "settings": { "trustWorkspace": true, "diagnostics": true, "procMacros": true, "syntaxDiagnostics": true } }),
+        json!({ "settings": { "rsym": { "diagnostics": "check", "procMacros": { "enable": true }, "syntaxDiagnostics": { "enable": true } } } }),
+        json!({ "settings": { "rsym": { "diagnostics": "clippy", "procMacros": { "enabled": true } } } }),
+        json!({ "settings": { "diagnostics": { "enabled": true }, "cargo": { "target": "x86_64-unknown-linux-gnu", "allFeatures": true } } }),
+    ];
+
+    for payload in payloads {
+        let act = handle_did_change_configuration(&mut state, payload.clone());
+        assert!(
+            !state.diag_runner.is_enabled() && !act.diagnostics,
+            "diagnostics_forced_off must block didChangeConfiguration payload: {payload}"
+        );
+        assert!(
+            !state.allow_proc_macros,
+            "proc_macros_forced_off must block didChangeConfiguration payload: {payload}"
+        );
+        assert!(
+            !state.syntax_diagnostics_enabled,
+            "syntax_diagnostics_forced_off must block didChangeConfiguration payload: {payload}"
+        );
+
+        apply_did_change_configuration_to_session_defaults(&mut defaults, &payload);
+        assert!(!defaults.diag_enabled);
+        assert!(!defaults.allow_proc_macros);
+        assert!(!defaults.syntax_diag_enabled);
+    }
+
+    // Non-restricted Cargo settings still sync into SessionDefaults even while trust overrides hold.
+    assert_eq!(
+        defaults.init_cargo_cfg.target.as_deref(),
+        Some("x86_64-unknown-linux-gnu")
+    );
+    assert!(defaults.init_cargo_cfg.all_features);
+    assert!(defaults.explicit_cargo_override);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compiler_quick_fix_survives_clean_save_and_world_swap_in_both_orderings() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-qf-save-swap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = rsym_index::default_world_path(&ws);
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    let v1_src = "pub fn demo() -> u32 {\n    1\n}\n";
+    let v2_unused_mut = "pub fn demo() -> u32 {\n    let mut x = 1u32;\n    let _ = x;\n    x\n}\n";
+    let v3_used_mut = "pub fn demo() -> u32 {\n    let mut x = 1u32;\n    x += 1;\n    x\n}\n";
+    let mut_range = Range {
+        start: Position {
+            line: 1,
+            character: 8,
+        },
+        end: Position {
+            line: 1,
+            character: 12,
+        },
+    };
+    let v2_fp = (v2_unused_mut.len(), hash64_str(v2_unused_mut));
+    let lib_uri = path_to_uri(&lib_rs).unwrap();
+
+    let make_batch = |generation: u64,
+                      doc_vers: FxHashMap<PathBuf, u64>,
+                      client_vers: FxHashMap<PathBuf, Option<i32>>| {
+        let mut per_uri = FxHashMap::default();
+        per_uri.insert(
+            lib_uri.clone(),
+            vec![crate::proto::Diagnostic {
+                range: mut_range,
+                severity: 2,
+                code: Some("unused_mut".to_owned()),
+                source: "rustc",
+                message: "variable does not need to be mutable".to_owned(),
+                related_information: Vec::new(),
+                data: None,
+            }],
+        );
+        let mut quick_fixes = FxHashMap::default();
+        quick_fixes.insert(
+            lib_uri.clone(),
+            vec![CompilerQuickFix {
+                title: "remove this `mut`".to_owned(),
+                diag_range: mut_range,
+                content_fingerprint: v2_fp,
+                edits: vec![crate::diagnostics::CompilerFixEdit {
+                    range: mut_range,
+                    new_text: String::new(),
+                    expected_original: "mut ".to_owned(),
+                }],
+            }],
+        );
+        let mut file_fps = FxHashMap::default();
+        file_fps.insert(lib_uri.clone(), v2_fp);
+        DiagnosticsBatch {
+            root_id: 0,
+            generation,
+            per_uri,
+            quick_fixes,
+            file_fingerprints: file_fps,
+            doc_versions_at_start: doc_vers,
+            client_versions_at_start: client_vers,
+        }
+    };
+
+    let query_quickfixes = |st: &mut ServerState| -> Vec<Value> {
+        let snap = build_query_snapshot(st);
+        let res = handle_code_action(
+            &snap,
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": lib_uri },
+                "range": mut_range,
+                "context": { "only": ["quickfix"] }
+            }),
+        )
+        .expect("codeAction");
+        res.as_array().cloned().unwrap_or_default()
+    };
+
+    // --- Ordering A: Clean save -> world swap completes BEFORE Cargo diagnostics batch arrives ---
+    fs::write(&lib_rs, v1_src).unwrap();
+    let mut state_a =
+        make_test_server_state(&ws, &world_path, &shards, None, ClientCaps::default());
+    let lib_key = canonical_key(&lib_rs);
+    handle_notification(
+        &mut state_a,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri, "version": 1, "text": v1_src } }),
+        ),
+    );
+    handle_notification(
+        &mut state_a,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": v2_unused_mut }]
+            }),
+        ),
+    );
+    assert_ne!(state_a.doc_versions.get(&lib_key).copied().unwrap_or(0), 0);
+    // Clean save to disk, trigger Cargo (capturing non-zero doc_ver + client_ver 2).
+    fs::write(&lib_rs, v2_unused_mut).unwrap();
+    let (dv_a, cv_a) = capture_cargo_diag_doc_state(&state_a);
+    assert!(dv_a.contains_key(&lib_key));
+    // World swap completes FIRST and resets internal `doc_versions[key]` to 0!
+    reconcile_docs_after_world_swap(&mut state_a);
+    assert!(!state_a.docs.get(&lib_key).unwrap().is_dirty);
+    assert_eq!(state_a.doc_versions.get(&lib_key).copied().unwrap_or(0), 0);
+    // Now Cargo batch arrives -> MUST keep both Cargo diagnostic AND valid Quick Fix!
+    let (srv_a, _cli_a) = Connection::memory();
+    handle_cargo_diagnostics_batch(&srv_a, &mut state_a, make_batch(1, dv_a, cv_a));
+    assert_eq!(
+        effective_diagnostics_for_uri(&state_a, &lib_uri).len(),
+        1,
+        "Ordering A: Cargo diagnostic must stay visible after clean save + world swap"
+    );
+    let fixes_a = query_quickfixes(&mut state_a);
+    assert_eq!(
+        fixes_a.len(),
+        1,
+        "Ordering A: valid Quick Fix must survive clean save + world swap: {fixes_a:?}"
+    );
+    assert_eq!(fixes_a[0]["title"], json!("remove this `mut`"));
+    // Subsequent edit adding `x += 1;` MUST still reject the now-stale Quick Fix!
+    handle_notification(
+        &mut state_a,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 3 },
+                "contentChanges": [{ "text": v3_used_mut }]
+            }),
+        ),
+    );
+    assert!(
+        query_quickfixes(&mut state_a).is_empty(),
+        "Ordering A: adding `x += 1;` MUST reject stale Quick Fix"
+    );
+
+    // --- Ordering B: Clean save -> Cargo diagnostics batch arrives BEFORE world swap ---
+    fs::write(&lib_rs, v1_src).unwrap();
+    let mut state_b =
+        make_test_server_state(&ws, &world_path, &shards, None, ClientCaps::default());
+    handle_notification(
+        &mut state_b,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri, "version": 1, "text": v1_src } }),
+        ),
+    );
+    handle_notification(
+        &mut state_b,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": v2_unused_mut }]
+            }),
+        ),
+    );
+    fs::write(&lib_rs, v2_unused_mut).unwrap();
+    let (dv_b, cv_b) = capture_cargo_diag_doc_state(&state_b);
+    let (srv_b, _cli_b) = Connection::memory();
+    handle_cargo_diagnostics_batch(&srv_b, &mut state_b, make_batch(1, dv_b, cv_b));
+    assert_eq!(query_quickfixes(&mut state_b).len(), 1);
+    // Now world swap reconciles `doc_versions[key]` to 0 while content is unchanged!
+    reconcile_docs_after_world_swap(&mut state_b);
+    assert_eq!(state_b.doc_versions.get(&lib_key).copied().unwrap_or(0), 0);
+    let fixes_b = query_quickfixes(&mut state_b);
+    assert_eq!(
+        fixes_b.len(),
+        1,
+        "Ordering B: valid Quick Fix must survive subsequent world swap: {fixes_b:?}"
+    );
+    // Subsequent edit + save + world swap MUST still reject the stale Quick Fix!
+    handle_notification(
+        &mut state_b,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 3 },
+                "contentChanges": [{ "text": v3_used_mut }]
+            }),
+        ),
+    );
+    assert!(query_quickfixes(&mut state_b).is_empty());
+    fs::write(&lib_rs, v3_used_mut).unwrap();
+    reconcile_docs_after_world_swap(&mut state_b);
+    assert!(
+        query_quickfixes(&mut state_b).is_empty(),
+        "Ordering B: edited + saved file MUST still reject stale Quick Fix after world swap"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

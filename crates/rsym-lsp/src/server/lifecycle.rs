@@ -366,6 +366,37 @@ pub(super) fn capture_cargo_diag_doc_state(
     (doc_versions, client_versions)
 }
 
+fn clear_reconciled_doc_versions(state: &mut ServerState, cleaned_keys: Vec<PathBuf>) {
+    if cleaned_keys.is_empty() {
+        return;
+    }
+    let versions = Arc::make_mut(&mut state.doc_versions);
+    let mut normalize_qf_keys: Vec<PathBuf> = Vec::new();
+    for key in &cleaned_keys {
+        if let Some(prev_ver) = versions.remove(key) {
+            if state.cargo_diag_doc_versions.get(key) == Some(&prev_ver) {
+                state.cargo_diag_doc_versions.remove(key);
+            }
+            let cur_client_ver = state.client_versions.get(key).copied();
+            if state
+                .compiler_quick_fix_bindings
+                .get(key)
+                .is_some_and(|b| b.doc_version == prev_ver && b.client_version == cur_client_ver)
+            {
+                normalize_qf_keys.push(key.clone());
+            }
+        }
+    }
+    if !normalize_qf_keys.is_empty() {
+        let bindings = Arc::make_mut(&mut state.compiler_quick_fix_bindings);
+        for key in normalize_qf_keys {
+            if let Some(b) = bindings.get_mut(&key) {
+                b.doc_version = 0;
+            }
+        }
+    }
+}
+
 pub(super) fn reconcile_docs_after_world_swap(state: &mut ServerState) {
     let mut cleaned_keys: Vec<PathBuf> = Vec::new();
     for (key, doc) in &mut state.docs {
@@ -376,12 +407,7 @@ pub(super) fn reconcile_docs_after_world_swap(state: &mut ServerState) {
             cleaned_keys.push(key.clone());
         }
     }
-    if !cleaned_keys.is_empty() {
-        let versions = Arc::make_mut(&mut state.doc_versions);
-        for key in cleaned_keys {
-            versions.remove(&key);
-        }
-    }
+    clear_reconciled_doc_versions(state, cleaned_keys);
     state.syntax_rt.last_checked_sig.clear();
     state.dirty_overlay_stale = true;
 }
@@ -398,10 +424,7 @@ pub(super) fn reconcile_clean_docs_without_world_swap(state: &mut ServerState) {
         }
     }
     if !cleaned_keys.is_empty() {
-        let versions = Arc::make_mut(&mut state.doc_versions);
-        for key in cleaned_keys {
-            versions.remove(&key);
-        }
+        clear_reconciled_doc_versions(state, cleaned_keys);
         state.dirty_overlay_stale = true;
     }
 }
@@ -2539,9 +2562,11 @@ pub(super) fn handle_did_change_configuration(
 
     // 6. Proc-macros toggle (`procMacros`), honoring CLI `--no-proc-macros`.
     if let Some(pm) = opts.get("procMacros") {
-        let requested = pm
-            .as_bool()
-            .or_else(|| pm.get("enable").and_then(Value::as_bool));
+        let requested = pm.as_bool().or_else(|| {
+            pm.get("enable")
+                .or_else(|| pm.get("enabled"))
+                .and_then(Value::as_bool)
+        });
         if let Some(b) = requested
             && (!b || !state.proc_macros_forced_off)
             && b != state.allow_proc_macros
@@ -2553,46 +2578,7 @@ pub(super) fn handle_did_change_configuration(
 
     // 7. Cargo target/feature configuration updates (`cargo.*`).
     if let Some(cargo_obj) = opts.get("cargo").filter(|v| v.is_object()) {
-        let mut next_init = state.init_cargo_cfg.clone();
-        if let Some(t) = cargo_obj.get("target") {
-            next_init.target = t
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-        }
-        let explicit_all_features = cargo_obj.get("allFeatures").and_then(Value::as_bool);
-        if let Some(b) = explicit_all_features {
-            next_init.all_features = b;
-        }
-        if let Some(b) = cargo_obj.get("noDefaultFeatures").and_then(Value::as_bool) {
-            next_init.no_default_features = b;
-        }
-        if let Some(fv) = cargo_obj.get("features") {
-            next_init.features.clear();
-            if explicit_all_features.is_none() {
-                next_init.all_features = false;
-            }
-            if let Some(s) = fv.as_str() {
-                if s.eq_ignore_ascii_case("all") {
-                    next_init.all_features = true;
-                } else {
-                    for part in s.split(',') {
-                        let trimmed = part.trim();
-                        if !trimmed.is_empty() {
-                            next_init.features.push(trimmed.to_owned());
-                        }
-                    }
-                }
-            } else if let Some(arr) = fv.as_array() {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        next_init.features.push(s.to_owned());
-                    }
-                }
-            }
-        }
-        let next_init = next_init.normalized();
+        let next_init = apply_cargo_settings_object(&state.init_cargo_cfg, cargo_obj);
         if next_init != state.init_cargo_cfg || !state.explicit_cargo_override {
             state.explicit_cargo_override = true;
             state.init_cargo_cfg = next_init;
@@ -2617,6 +2603,184 @@ pub(super) fn handle_did_change_configuration(
     }
 
     action
+}
+
+fn apply_cargo_settings_object(current: &CargoConfig, cargo_obj: &Value) -> CargoConfig {
+    let mut next_init = current.clone();
+    if let Some(t) = cargo_obj.get("target") {
+        next_init.target = t
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    let explicit_all_features = cargo_obj.get("allFeatures").and_then(Value::as_bool);
+    if let Some(b) = explicit_all_features {
+        next_init.all_features = b;
+    }
+    if let Some(b) = cargo_obj.get("noDefaultFeatures").and_then(Value::as_bool) {
+        next_init.no_default_features = b;
+    }
+    if let Some(fv) = cargo_obj.get("features") {
+        next_init.features.clear();
+        if explicit_all_features.is_none() {
+            next_init.all_features = false;
+        }
+        if let Some(s) = fv.as_str() {
+            if s.eq_ignore_ascii_case("all") {
+                next_init.all_features = true;
+            } else {
+                for part in s.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        next_init.features.push(trimmed.to_owned());
+                    }
+                }
+            }
+        } else if let Some(arr) = fv.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    next_init.features.push(s.to_owned());
+                }
+            }
+        }
+    }
+    next_init.normalized()
+}
+
+/// Apply a `workspace/didChangeConfiguration` payload directly to `SessionDefaults` so
+/// dynamically added workspace folders inherit live configuration updates (including `cargo.*`
+/// target/features and even when `roots` was initially empty via `workspaceFolders: []`), without
+/// leaking per-root actions like `rsym.enableFeature`.
+pub(super) fn apply_did_change_configuration_to_session_defaults(
+    defaults: &mut SessionDefaults,
+    params: &Value,
+) {
+    let Some(raw_settings) = params.get("settings") else {
+        return;
+    };
+    let opts = raw_settings
+        .get("rsym")
+        .filter(|v| v.is_object())
+        .unwrap_or(raw_settings);
+    if !opts.is_object() {
+        return;
+    }
+
+    if let Some(mode) = opts
+        .pointer("/outline/mode")
+        .or_else(|| opts.get("outline").filter(|v| v.is_string()))
+        .or_else(|| opts.get("outlineMode"))
+        .and_then(Value::as_str)
+    {
+        if mode.eq_ignore_ascii_case("all") {
+            defaults.outline_active_only = false;
+        } else if mode.eq_ignore_ascii_case("active") {
+            defaults.outline_active_only = true;
+        }
+    }
+
+    if let Some(ih) = opts.get("inlayHints") {
+        if let Some(b) = ih.as_bool() {
+            defaults.inlay_hints_enabled = b;
+        } else if ih.is_object() {
+            if let Some(b) = ih
+                .get("enabled")
+                .or_else(|| ih.get("enable"))
+                .and_then(Value::as_bool)
+            {
+                defaults.inlay_hints_enabled = b;
+            }
+            if let Some(b) = ih.get("parameterNames").and_then(Value::as_bool) {
+                defaults.inlay_parameter_names = b;
+            }
+        }
+    }
+
+    if let Some(v) = opts
+        .get("maxReferences")
+        .or_else(|| opts.pointer("/limits/references"))
+        .and_then(Value::as_u64)
+    {
+        defaults.max_references = v as usize;
+    }
+    if let Some(v) = opts
+        .get("maxIncomingCalls")
+        .or_else(|| opts.pointer("/limits/incomingCalls"))
+        .and_then(Value::as_u64)
+    {
+        defaults.max_incoming_calls = v as usize;
+    }
+
+    if let Some(sd) = opts.get("syntaxDiagnostics") {
+        let requested = sd.as_bool().or_else(|| {
+            sd.get("enable")
+                .or_else(|| sd.get("enabled"))
+                .and_then(Value::as_bool)
+        });
+        if let Some(b) = requested
+            && (!b || !defaults.syntax_diagnostics_forced_off)
+        {
+            defaults.syntax_diag_enabled = b;
+        }
+    }
+
+    if let Some(cmd) = opts
+        .pointer("/check/command")
+        .or_else(|| opts.pointer("/checkOnSave/command"))
+        .and_then(Value::as_str)
+    {
+        defaults.check_cmd = normalize_check_cmd(cmd);
+    }
+    if let Some(d) = opts.get("diagnostics") {
+        if let Some(b) = d.as_bool() {
+            if !b || !defaults.diagnostics_forced_off {
+                defaults.diag_enabled = b;
+            }
+        } else if let Some(s) = d.as_str() {
+            let lower = s.to_ascii_lowercase();
+            if matches!(lower.as_str(), "off" | "0" | "false") {
+                defaults.diag_enabled = false;
+            } else if !defaults.diagnostics_forced_off {
+                if lower == "clippy" {
+                    defaults.diag_enabled = true;
+                    defaults.check_cmd = "clippy".to_owned();
+                } else if matches!(lower.as_str(), "check" | "on" | "1" | "true") {
+                    defaults.diag_enabled = true;
+                    defaults.check_cmd = "check".to_owned();
+                }
+            }
+        } else if let Some(b) = d
+            .get("enable")
+            .or_else(|| d.get("enabled"))
+            .and_then(Value::as_bool)
+            && (!b || !defaults.diagnostics_forced_off)
+        {
+            defaults.diag_enabled = b;
+        }
+    }
+
+    if let Some(b) = opts.get("idleGc").and_then(Value::as_bool) {
+        defaults.idle_gc_enabled = b;
+    }
+
+    if let Some(pm) = opts.get("procMacros") {
+        let requested = pm.as_bool().or_else(|| {
+            pm.get("enable")
+                .or_else(|| pm.get("enabled"))
+                .and_then(Value::as_bool)
+        });
+        if let Some(b) = requested
+            && (!b || !defaults.proc_macros_forced_off)
+        {
+            defaults.allow_proc_macros = b;
+        }
+    }
+
+    if let Some(cargo_obj) = opts.get("cargo").filter(|v| v.is_object()) {
+        defaults.init_cargo_cfg = apply_cargo_settings_object(&defaults.init_cargo_cfg, cargo_obj);
+        defaults.explicit_cargo_override = true;
+    }
 }
 
 pub(super) fn handle_notification(
@@ -2824,13 +2988,18 @@ pub(super) fn handle_notification(
                         if watcher_in_flight || watcher_already_indexed {
                             if watcher_already_indexed {
                                 state.watcher_observed_sigs.remove(&key);
-                                if let Some(doc) = state.docs.get_mut(&key)
+                                let reconciled = if let Some(doc) = state.docs.get_mut(&key)
                                     && doc.is_dirty
                                     && file_matches_text(&doc.path, &doc.text)
                                 {
                                     doc.is_dirty = false;
                                     doc.parsed = None;
-                                    Arc::make_mut(&mut state.doc_versions).remove(&key);
+                                    true
+                                } else {
+                                    false
+                                };
+                                if reconciled {
+                                    clear_reconciled_doc_versions(state, vec![key]);
                                     state.dirty_overlay_stale = true;
                                 }
                             }
@@ -3037,11 +3206,42 @@ pub(super) struct IdleGcReport {
     pub(super) orphan_degraded_removed: usize,
 }
 
+fn is_version_isolated_rsym_world_dir(dir: &Path) -> bool {
+    let parent_is_compat = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(rsym_index::is_compat_dir_name);
+    let grandparent_is_rsym = dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some(".rsym");
+    parent_is_compat && grandparent_is_rsym
+}
+
+/// Strictly verify `world_path` resides inside a version-isolated `<ws>/.rsym/f<F>-s<S>/`
+/// directory so custom `--world /shared/dir/world.ridx` overrides NEVER trigger idle GC!
+pub(super) fn is_version_isolated_rsym_world_path(world_path: &Path) -> bool {
+    let Some(active_world_dir) = world_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+    else {
+        return false;
+    };
+    if !is_version_isolated_rsym_world_dir(active_world_dir) {
+        return false;
+    }
+    let canon_dir = canonicalize_clean(active_world_dir);
+    is_version_isolated_rsym_world_dir(&canon_dir)
+}
+
 /// Strictly workspace-local, version-dir-scoped orphan shard/lock cleanup executed on the LSP
 /// idle reclaim timer.
 ///
 /// Safety invariants:
-/// - Operates STRICTLY inside `world_path`'s parent directory (e.g. `<ws>/.rsym/f1-s1/`).
+/// - Operates STRICTLY inside a version-isolated `<ws>/.rsym/f<F>-s<S>/` directory (parent
+///   matches `rsym_index::is_compat_dir_name` AND grandparent file_name == `".rsym"`). Custom
+///   `--world /shared/dir/world.ridx` paths outside `.rsym/f*-s*/` cleanly NO-OP!
 /// - NEVER touches active `world.ridx`, Windows snapshot pointers (`world.*.snap.ridx`),
 ///   any shard referenced by `world.ridx`, `plan.json`/`plan.bin`, `world.ridx.stamp`,
 ///   `index.lock`, `config-state.json`, other version directories (`f*-s*`), or global CAS!
@@ -3054,6 +3254,9 @@ pub(super) fn run_safe_idle_workspace_orphan_gc(
     min_age_secs: u64,
 ) -> IdleGcReport {
     let mut report = IdleGcReport::default();
+    if !is_version_isolated_rsym_world_path(world_path) {
+        return report;
+    }
     let Some(active_world_dir) = world_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && p.is_dir())

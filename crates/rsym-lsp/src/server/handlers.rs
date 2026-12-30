@@ -2123,10 +2123,17 @@ pub(super) fn handle_code_action(snap: &QuerySnapshot, method: &str, params: Val
         let cur_client_ver = snap.client_versions.get(&key).copied();
         let version_ok = match snap.compiler_quick_fix_bindings.get(&key) {
             Some(binding) => {
-                cur_doc_ver == binding.doc_version
-                    && binding
-                        .client_version
-                        .is_none_or(|exp_cv| cur_client_ver == Some(exp_cv))
+                // When a clean save triggers world swap, internal `doc_versions[key]` resets back
+                // to 0 while the live text and LSP `client_version` are unchanged. Accept
+                // `cur_doc_ver == 0` ONLY when `client_version` still matches (exact full-file
+                // content equality is additionally enforced by `fix.content_fingerprint == live_fp`
+                // below). Any edit mutating content or bumping `client_version` is still rejected!
+                let client_ver_ok = match binding.client_version {
+                    Some(exp_cv) => cur_client_ver == Some(exp_cv),
+                    None => cur_client_ver.is_none(),
+                };
+                let doc_ver_ok = cur_doc_ver == binding.doc_version || cur_doc_ver == 0;
+                doc_ver_ok && client_ver_ok
             }
             None => cur_doc_ver == 0,
         };

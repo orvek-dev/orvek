@@ -22,6 +22,7 @@ interface RunnablePayload {
 }
 
 let client: LanguageClient | undefined;
+let launchedUntrusted = false;
 let statusBarItem: vscode.StatusBarItem | undefined;
 let outputChannel: vscode.OutputChannel | undefined;
 
@@ -51,8 +52,8 @@ class RsymRunnableCommandFeature implements StaticFeature {
     return { kind: "static" };
   }
 
-  dispose(): void {
-    // Nothing to release.
+  clear(): void {
+    // Nothing to reset.
   }
 }
 
@@ -160,9 +161,13 @@ function resolveServerExecutable(): Executable {
     }
   }
 
+  // Hard process-level trust boundary: in untrusted workspaces always pass CLI overrides
+  // that cannot be lifted by environment variables or live LSP configuration notifications.
+  const trustArgs = isTrusted ? [] : ["--no-diagnostics", "--no-proc-macros"];
+
   return {
     command,
-    args: [...baseArgs, ...extraArgs],
+    args: [...baseArgs, ...trustArgs, ...extraArgs],
     options: {
       env: { ...process.env, ...extraEnv },
     },
@@ -473,19 +478,20 @@ async function statusBarMenuCommand(): Promise<void> {
   }
 }
 
-async function startLanguageClient(context: vscode.ExtensionContext): Promise<void> {
+async function startLanguageClient(): Promise<void> {
+  launchedUntrusted = !vscode.workspace.isTrusted;
   const executable = resolveServerExecutable();
   const serverOptions: ServerOptions = {
     run: executable,
     debug: executable,
   };
+  // Do NOT pass `synchronize: { configurationSection: "rsym" }`: raw VS Code config sync
+  // bypasses workspace-trust filtering on `workspace/didChangeConfiguration`. Instead we
+  // push trust-filtered settings explicitly in `onDidChangeConfiguration`.
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "rust" }],
     initializationOptions: buildInitializationOptions(),
     outputChannel,
-    synchronize: {
-      configurationSection: "rsym",
-    },
   };
 
   client = new LanguageClient("rsym", "rsym Language Server", serverOptions, clientOptions);
@@ -502,21 +508,15 @@ async function startLanguageClient(context: vscode.ExtensionContext): Promise<vo
       `Failed to start rsym language server (${executable.command}): ${msg}. Ensure \`rsym\` is installed and on PATH, or set \`rsym.server.path\`.`,
     );
   }
-
-  context.subscriptions.push({
-    dispose: () => {
-      void client?.stop();
-    },
-  });
 }
 
-async function restartServer(context: vscode.ExtensionContext): Promise<void> {
+async function restartServer(): Promise<void> {
   if (client) {
     const old = client;
     client = undefined;
     await old.stop();
   }
-  await startLanguageClient(context);
+  await startLanguageClient();
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -531,47 +531,55 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // `rsym-lsp` in `executeCommandProvider.commands` and automatically registered/forwarded by
   // `vscode-languageclient` — do NOT duplicate-register them here.
   context.subscriptions.push(
+    {
+      dispose: () => {
+        void client?.stop();
+      },
+    },
     vscode.commands.registerCommand("rsym._statusBarMenu", statusBarMenuCommand),
     vscode.commands.registerCommand("rsym.runSingle", runSingleCommand),
     vscode.commands.registerCommand("rsym.selectFeatures", selectFeaturesCommand),
     vscode.commands.registerCommand("rsym.enableWorkspaceTrust", configureTrustAndDiagnosticsCommand),
-    vscode.commands.registerCommand("rsym.restartServer", () => restartServer(context)),
+    vscode.commands.registerCommand("rsym.restartServer", () => restartServer()),
     vscode.workspace.onDidChangeConfiguration(async (ev) => {
       if (!ev.affectsConfiguration("rsym")) {
         return;
       }
       updateStatusBar();
       if (
-        ev.affectsConfiguration("rsym.server.path") ||
-        ev.affectsConfiguration("rsym.server.extraArgs") ||
-        ev.affectsConfiguration("rsym.server.extraEnv")
+        vscode.workspace.isTrusted &&
+        (ev.affectsConfiguration("rsym.server.path") ||
+          ev.affectsConfiguration("rsym.server.extraArgs") ||
+          ev.affectsConfiguration("rsym.server.extraEnv"))
       ) {
         const answer = await vscode.window.showInformationMessage(
           "rsym server launch settings changed. Restart the rsym language server?",
           "Restart",
         );
         if (answer === "Restart") {
-          await restartServer(context);
+          await restartServer();
         }
         return;
       }
       if (client) {
         await client.sendNotification("workspace/didChangeConfiguration", {
-          settings: { rsym: buildInitializationOptions() },
+          settings: buildInitializationOptions(),
         });
       }
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(async () => {
       updateStatusBar();
-      if (client) {
+      if (launchedUntrusted) {
+        await restartServer();
+      } else if (client) {
         await client.sendNotification("workspace/didChangeConfiguration", {
-          settings: { rsym: buildInitializationOptions() },
+          settings: buildInitializationOptions(),
         });
       }
     }),
   );
 
-  await startLanguageClient(context);
+  await startLanguageClient();
 }
 
 export async function deactivate(): Promise<void> {

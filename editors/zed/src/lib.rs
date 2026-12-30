@@ -113,28 +113,46 @@ impl RsymExtension {
             .ok_or_else(|| format!("release {} missing asset `{asset_name}`", release.version))?;
 
         let version_dir = format!("rsym-{}", release.version);
-        let binary_path = format!("{version_dir}/rsym-{target_triple}/rsym{bin_ext}");
+        let binary_path = match find_extracted_binary(
+            &version_dir,
+            &release.version,
+            target_triple,
+            bin_ext,
+        ) {
+            Some(existing) => existing,
+            None => {
+                zed::set_language_server_installation_status(
+                    language_server_id,
+                    &zed::LanguageServerInstallationStatus::Downloading,
+                );
+                zed::download_file(&asset.download_url, &version_dir, file_type)
+                    .map_err(|e| format!("failed to download `{asset_name}`: {e}"))?;
+                let extracted = find_extracted_binary(
+                    &version_dir,
+                    &release.version,
+                    target_triple,
+                    bin_ext,
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "downloaded archive `{asset_name}` did not contain `rsym{bin_ext}` under `{version_dir}`"
+                    )
+                })?;
+                zed::make_file_executable(&extracted)?;
 
-        if !fs::metadata(&binary_path).map_or(false, |stat| stat.is_file()) {
-            zed::set_language_server_installation_status(
-                language_server_id,
-                &zed::LanguageServerInstallationStatus::Downloading,
-            );
-            zed::download_file(&asset.download_url, &version_dir, file_type)
-                .map_err(|e| format!("failed to download `{asset_name}`: {e}"))?;
-            zed::make_file_executable(&binary_path)?;
-
-            if let Ok(entries) = fs::read_dir(".") {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if name.to_string_lossy().starts_with("rsym-")
-                        && name.to_str() != Some(version_dir.as_str())
-                    {
-                        let _ = fs::remove_dir_all(entry.path());
+                if let Ok(entries) = fs::read_dir(".") {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_string_lossy().starts_with("rsym-")
+                            && name.to_str() != Some(version_dir.as_str())
+                        {
+                            let _ = fs::remove_dir_all(entry.path());
+                        }
                     }
                 }
+                extracted
             }
-        }
+        };
 
         self.cached_binary_path = Some(binary_path.clone());
         let args = explicit_args.unwrap_or_else(|| vec!["lsp".to_string()]);
@@ -144,6 +162,46 @@ impl RsymExtension {
             env,
         })
     }
+}
+
+fn find_extracted_binary(
+    version_dir: &str,
+    version: &str,
+    target_triple: &str,
+    bin_ext: &str,
+) -> Option<String> {
+    let bin = format!("rsym{bin_ext}");
+    let candidates = [
+        format!("{version_dir}/rsym-{version}-{target_triple}/{bin}"),
+        format!("{version_dir}/rsym-{target_triple}/{bin}"),
+        format!("{version_dir}/{bin}"),
+    ];
+    for candidate in candidates {
+        if fs::metadata(&candidate).map_or(false, |stat| stat.is_file()) {
+            return Some(candidate);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(version_dir) {
+        let mut subdirs: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let is_dir = entry.file_type().map_or(false, |ft| ft.is_dir());
+                if !is_dir {
+                    return None;
+                }
+                let name = entry.file_name().into_string().ok()?;
+                name.starts_with("rsym-").then_some(name)
+            })
+            .collect();
+        subdirs.sort();
+        for name in subdirs {
+            let candidate = format!("{version_dir}/{name}/{bin}");
+            if fs::metadata(&candidate).map_or(false, |stat| stat.is_file()) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn default_args_for_binary(path: &str) -> Vec<String> {
@@ -199,3 +257,64 @@ impl zed::Extension for RsymExtension {
 }
 
 zed::register_extension!(RsymExtension);
+
+#[cfg(test)]
+mod tests {
+    use super::find_extracted_binary;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zed-rsym-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn prefers_versioned_release_archive_dir_with_fallbacks() {
+        let root = make_temp_dir("archive-layout");
+        let version_dir = root.join("rsym-v0.1.0");
+        let vdir_str = version_dir.to_string_lossy().into_owned();
+
+        // 1. Versioned release archive dir (`rsym-{version}-{target}/rsym`) takes priority.
+        let versioned = version_dir.join("rsym-v0.1.0-aarch64-apple-darwin");
+        let legacy = version_dir.join("rsym-aarch64-apple-darwin");
+        fs::create_dir_all(&versioned).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(versioned.join("rsym"), b"versioned").unwrap();
+        fs::write(legacy.join("rsym"), b"legacy").unwrap();
+        assert_eq!(
+            find_extracted_binary(&vdir_str, "v0.1.0", "aarch64-apple-darwin", ""),
+            Some(format!("{vdir_str}/rsym-v0.1.0-aarch64-apple-darwin/rsym"))
+        );
+
+        // 2. Removing versioned dir falls back cleanly to `rsym-{target}/rsym`.
+        fs::remove_dir_all(&versioned).unwrap();
+        assert_eq!(
+            find_extracted_binary(&vdir_str, "v0.1.0", "aarch64-apple-darwin", ""),
+            Some(format!("{vdir_str}/rsym-aarch64-apple-darwin/rsym"))
+        );
+
+        // 3. Removing legacy dir falls back to scanning immediate `rsym-*` subdir.
+        fs::remove_dir_all(&legacy).unwrap();
+        let alt = version_dir.join("rsym-0.1.0-x86_64-pc-windows-msvc");
+        fs::create_dir_all(&alt).unwrap();
+        fs::write(alt.join("rsym.exe"), b"win").unwrap();
+        assert_eq!(
+            find_extracted_binary(&vdir_str, "v0.1.0", "x86_64-pc-windows-msvc", ".exe"),
+            Some(format!(
+                "{vdir_str}/rsym-0.1.0-x86_64-pc-windows-msvc/rsym.exe"
+            ))
+        );
+
+        // 4. Empty directory returns None.
+        fs::remove_dir_all(&alt).unwrap();
+        assert_eq!(
+            find_extracted_binary(&vdir_str, "v0.1.0", "aarch64-apple-darwin", ""),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
