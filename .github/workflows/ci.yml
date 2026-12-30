@@ -103,3 +103,41 @@ jobs:
 
       - name: Verify MSRV check
         run: cargo check --workspace --all-targets --locked
+
+  editors:
+    name: Editor Extensions (VS Code & Zed WASM)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: editors/vscode/package-lock.json
+
+      - name: Typecheck and bundle VS Code extension
+        working-directory: editors/vscode
+        run: |
+          npm ci
+          npm run typecheck
+          npm run package-bundle
+          test -s out/extension.js
+          test -x out/terminateProcess.sh
+
+      - name: Install Rust toolchain (with wasm32-wasip1 for Zed extension)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-wasip1
+
+      - name: Test and WASM-check Zed extension
+        working-directory: editors/zed
+        run: |
+          cargo test --locked
+          cargo check --target wasm32-wasip1 --locked

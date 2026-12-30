@@ -5,7 +5,7 @@ First-class Zed extension registering **`rsym`** (`rsym lsp`) as a standalone Ru
 ## Features
 
 - Ultra-low-memory Rust navigation (`definition`, `declaration`, `typeDefinition`, `implementation`, `references`, `hover`, `completion`, `inlayHint`, `codeAction`, `codeLens`, `documentSymbol`, `workspace/symbol`, `callHierarchy`, `rename`, `foldingRange`, `selectionRange`).
-- Multi-root workspace support (`workspaceFolders` & dynamic add/remove).
+- Multi-workspace support (`linkedProjects`, `workspaceFolders`, shallow 1-level auto-discovery, lazy on-demand indexing, and dynamic add/remove).
 - **Untrusted-by-default security model**: pure-Rust navigation, real-time syntax diagnostics, and skeleton runnables work out of the box without running `build.rs` or loading proc-macro dylibs.
 - Automatic binary resolution:
   1. Explicit `lsp.rsym.binary.path` in Zed settings
@@ -50,6 +50,7 @@ By default, `rsym` keeps `cargo check`/`clippy` diagnostics and compiled proc-ma
   "lsp": {
     "rsym": {
       "initialization_options": {
+        "linkedProjects": [],
         "trustWorkspace": true,
         "diagnostics": "clippy",
         "syntaxDiagnostics": true,
@@ -67,6 +68,26 @@ By default, `rsym` keeps `cargo check`/`clippy` diagnostics and compiled proc-ma
           "noDefaultFeatures": false
         },
         "idleGc": true
+      }
+    }
+  }
+}
+```
+
+### Multi-Workspace Monorepos (`linkedProjects`)
+
+Pass `rust-analyzer`-compatible `linkedProjects` in `.zed/settings.json` for repositories containing multiple independent Cargo workspaces (untouched projects stay dormant with zero indexing until opened):
+
+```json
+{
+  "lsp": {
+    "rsym": {
+      "initialization_options": {
+        "linkedProjects": [
+          "./src/agent/Cargo.toml",
+          "./src/libs/Cargo.toml",
+          "./src/tools/ctl/Cargo.toml"
+        ]
       }
     }
   }

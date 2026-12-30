@@ -22,9 +22,12 @@ interface RunnablePayload {
 }
 
 let client: LanguageClient | undefined;
+let extensionContext: vscode.ExtensionContext | undefined;
 let launchedUntrusted = false;
 let statusBarItem: vscode.StatusBarItem | undefined;
 let outputChannel: vscode.OutputChannel | undefined;
+
+const RA_COEXISTENCE_SUPPRESS_KEY = "rsym.suppressRaCoexistenceNotice";
 
 /**
  * Advertises `rsym.runSingle` in `capabilities.experimental.commands.commands` so `rsym-lsp`
@@ -61,7 +64,7 @@ function getConfig(scope?: vscode.ConfigurationScope): vscode.WorkspaceConfigura
   return vscode.workspace.getConfiguration("rsym", scope);
 }
 
-function buildInitializationOptions(): Record<string, unknown> {
+function buildInitializationOptions(includeEmptyLinkedProjects = false): Record<string, unknown> {
   const cfg = getConfig();
   const isTrusted = vscode.workspace.isTrusted;
 
@@ -82,8 +85,15 @@ function buildInitializationOptions(): Record<string, unknown> {
   const features = cfg.get<string[]>("cargo.features", []);
   const allFeatures = cfg.get<boolean>("cargo.allFeatures", false);
   const noDefaultFeatures = cfg.get<boolean>("cargo.noDefaultFeatures", false);
+  const rawLinked = cfg.get<unknown>("linkedProjects", []);
+  const linkedProjects = Array.isArray(rawLinked)
+    ? rawLinked
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0)
+    : [];
 
-  return {
+  const opts: Record<string, unknown> = {
     trustWorkspace,
     diagnostics,
     syntaxDiagnostics: cfg.get<boolean>("syntaxDiagnostics", true),
@@ -104,6 +114,10 @@ function buildInitializationOptions(): Record<string, unknown> {
     idleGc: cfg.get<boolean>("idleGc", true),
     runnableCommand: "rsym.runSingle",
   };
+  if (linkedProjects.length > 0 || includeEmptyLinkedProjects) {
+    opts.linkedProjects = linkedProjects;
+  }
+  return opts;
 }
 
 function findBinaryOnPath(name: string): string | undefined {
@@ -130,7 +144,23 @@ function findBinaryOnPath(name: string): string | undefined {
   return undefined;
 }
 
-function resolveServerExecutable(): Executable {
+function findBundledBinary(context?: vscode.ExtensionContext): string | undefined {
+  if (!context) {
+    return undefined;
+  }
+  const binName = process.platform === "win32" ? "rsym.exe" : "rsym";
+  const candidate = context.asAbsolutePath(path.join("bin", binName));
+  try {
+    if (fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+  } catch {
+    // Universal fallback VSIX has no bundled binary.
+  }
+  return undefined;
+}
+
+function resolveServerExecutable(context?: vscode.ExtensionContext): Executable {
   const cfg = getConfig();
   const isTrusted = vscode.workspace.isTrusted;
   const explicitPath = isTrusted ? cfg.get<string>("server.path", "").trim() : "";
@@ -145,18 +175,24 @@ function resolveServerExecutable(): Executable {
     const lower = path.basename(explicitPath).toLowerCase();
     baseArgs = lower === "rsym-lsp" || lower === "rsym-lsp.exe" ? [] : ["lsp"];
   } else {
-    const rsymBin = findBinaryOnPath("rsym");
-    if (rsymBin) {
-      command = rsymBin;
+    const bundledBin = findBundledBinary(context);
+    if (bundledBin) {
+      command = bundledBin;
       baseArgs = ["lsp"];
     } else {
-      const rsymLspBin = findBinaryOnPath("rsym-lsp");
-      if (rsymLspBin) {
-        command = rsymLspBin;
-        baseArgs = [];
-      } else {
-        command = "rsym";
+      const rsymBin = findBinaryOnPath("rsym");
+      if (rsymBin) {
+        command = rsymBin;
         baseArgs = ["lsp"];
+      } else {
+        const rsymLspBin = findBinaryOnPath("rsym-lsp");
+        if (rsymLspBin) {
+          command = rsymLspBin;
+          baseArgs = [];
+        } else {
+          command = "rsym";
+          baseArgs = ["lsp"];
+        }
       }
     }
   }
@@ -480,7 +516,7 @@ async function statusBarMenuCommand(): Promise<void> {
 
 async function startLanguageClient(): Promise<void> {
   launchedUntrusted = !vscode.workspace.isTrusted;
-  const executable = resolveServerExecutable();
+  const executable = resolveServerExecutable(extensionContext);
   const serverOptions: ServerOptions = {
     run: executable,
     debug: executable,
@@ -519,7 +555,34 @@ async function restartServer(): Promise<void> {
   await startLanguageClient();
 }
 
+function maybePromptRustAnalyzerCoexistence(context: vscode.ExtensionContext): void {
+  if (context.globalState.get<boolean>(RA_COEXISTENCE_SUPPRESS_KEY, false)) {
+    return;
+  }
+  const raExt = vscode.extensions.getExtension("rust-lang.rust-analyzer");
+  if (!raExt) {
+    return;
+  }
+  void vscode.window
+    .showInformationMessage(
+      "Both rsym and rust-analyzer are installed. To avoid duplicate hovers, completions, and diagnostics, consider disabling rust-analyzer for this workspace.",
+      "Manage Extensions",
+      "Don't Show Again",
+    )
+    .then(async (choice) => {
+      if (choice === "Manage Extensions") {
+        await vscode.commands.executeCommand(
+          "workbench.extensions.search",
+          "@installed rust-lang.rust-analyzer",
+        );
+      } else if (choice === "Don't Show Again") {
+        await context.globalState.update(RA_COEXISTENCE_SUPPRESS_KEY, true);
+      }
+    });
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  extensionContext = context;
   outputChannel = vscode.window.createOutputChannel("rsym Language Server");
   context.subscriptions.push(outputChannel);
 
@@ -562,8 +625,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
       }
       if (client) {
+        const linkedChanged = ev.affectsConfiguration("rsym.linkedProjects");
         await client.sendNotification("workspace/didChangeConfiguration", {
-          settings: buildInitializationOptions(),
+          settings: buildInitializationOptions(linkedChanged),
         });
       }
     }),
@@ -580,6 +644,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
 
   await startLanguageClient();
+  maybePromptRustAnalyzerCoexistence(context);
 }
 
 export async function deactivate(): Promise<void> {

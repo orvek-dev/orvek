@@ -2,16 +2,11 @@
 
 Thin, zero-bloat VS Code extension connecting VS Code to **`rsym lsp`** with first-class multi-root workspace support, Cargo feature selection, opt-in diagnostics/trust controls, and portable runnable CodeLens (`rsym.runSingle`).
 
-## Prerequisites
+## Installation
 
-Install `rsym` (and `rust-src` for stdlib navigation):
-
-```bash
-cargo install --git https://github.com/rsym-dev/rsym rsym --locked
-rustup component add rust-src
-```
-
-Or install prebuilt release binaries via `scripts/install.sh` / `scripts/install.ps1`.
+- **VS Code Marketplace / Open VSX**: install `rsym-dev.rsym` (Platform-Specific `.vsix` bundles the `rsym` binary for `darwin-arm64`, `linux-x64`, `linux-arm64`, `alpine-x64`, and `win32-x64` — zero manual install required).
+- **Universal `.vsix` / Custom Binary**: falls back to `rsym.server.path` or `rsym` / `rsym-lsp` on `PATH` (install from source via `cargo install --git https://github.com/rsym-dev/rsym rsym --locked`).
+- Run `rustup component add rust-src` for standard library (`std`/`core`/`alloc`) navigation.
 
 ## Features
 
@@ -19,7 +14,7 @@ Or install prebuilt release binaries via `scripts/install.sh` / `scripts/install
 - **Interactive Feature Selector (`rsym.selectFeatures`)**: switch between default features, `--features auto`, `--all-features`, or individual features discovered from `Cargo.toml` without restarting the server.
 - **Untrusted-by-Default Security (`rsym.enableWorkspaceTrust`)**: pure-Rust navigation, real-time syntax diagnostics, outline, and folding work in untrusted workspaces. Background `cargo check` / `cargo clippy` diagnostics and compiled proc-macro dylib loading require VS Code Workspace Trust **and** explicit opt-in.
 - **Portable Runnables (`rsym.runSingle`)**: runs `fn main`, `#[test]`, `#[tokio::test]`, `#[rstest]`, `#[bench]`, and `#[cfg(test)] mod` directly via VS Code `ProcessExecution` tasks with each workspace folder's owning `workspaceRoot` and active Cargo features/target.
-- **Multi-root Workspaces**: supports multiple Cargo workspaces in one VS Code window, including dynamic folder add/remove via `workspace/didChangeWorkspaceFolders`.
+- **Multi-Workspace & RA `linkedProjects`**: supports multiple independent Cargo workspaces in one window via `workspaceFolders` or `rsym.linkedProjects` with lazy on-demand indexing and dynamic folder/config updates.
 
 ## Commands
 
@@ -36,7 +31,8 @@ Or install prebuilt release binaries via `scripts/install.sh` / `scripts/install
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `rsym.server.path` | `""` | Custom path to `rsym` or `rsym-lsp` (defaults to `PATH` lookup) |
+| `rsym.server.path` | `""` | Custom path to `rsym` or `rsym-lsp` (overrides bundled VSIX binary and `PATH`) |
+| `rsym.linkedProjects` | `[]` | RA-compatible manifest paths (`Cargo.toml` / `rust-project.json` / `.rust-project.json`) for multi-workspace monorepos |
 | `rsym.trustWorkspace` | `false` | Opt into both Cargo diagnostics and proc-macro loading (trusted workspaces only) |
 | `rsym.diagnostics` | `"off"` | Background Cargo diagnostics: `"off"`, `"check"`, or `"clippy"` |
 | `rsym.syntaxDiagnostics` | `true` | Real-time pure-parser syntax diagnostics for open buffers |
@@ -54,8 +50,9 @@ Or install prebuilt release binaries via `scripts/install.sh` / `scripts/install
 
 ```bash
 cd editors/vscode
-npm install
-npm run compile
-# Optional: package .vsix
+npm ci
+npm run typecheck
+npm run package-bundle
+# Optional: package .vsix (bundle bin/rsym for platform-specific VSIX)
 npx @vscode/vsce package
 ```
