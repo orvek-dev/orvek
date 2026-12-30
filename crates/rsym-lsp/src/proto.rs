@@ -502,6 +502,26 @@ pub struct DidChangeWatchedFilesParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct WorkspaceFolder {
+    pub uri: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkspaceFoldersChangeEvent {
+    #[serde(default)]
+    pub added: Vec<WorkspaceFolder>,
+    #[serde(default)]
+    pub removed: Vec<WorkspaceFolder>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DidChangeWorkspaceFoldersParams {
+    pub event: WorkspaceFoldersChangeEvent,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CancelParams {
     pub id: lsp_server::RequestId,
 }
@@ -1136,6 +1156,8 @@ pub struct CodeAction {
     pub is_preferred: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit: Option<WorkspaceEdit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<LspCommand>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }

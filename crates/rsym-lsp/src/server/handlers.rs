@@ -1574,41 +1574,93 @@ pub(super) fn handle_symbols_and_call_hierarchy(
 
         "workspace/symbol" => {
             let p: WorkspaceSymbolParams = parse_params(params)?;
-            let Some(engine) = &snap.engine else {
-                return Ok(json!([]));
-            };
             if p.query.is_empty() {
                 return Ok(json!([]));
             }
-            let hits = engine.search_symbols_with_overlay_cancel(
-                &p.query,
-                false,
-                100,
-                overlay_opt,
-                Some(cancel),
-            );
-            let syms: Vec<SymbolInformation> = hits
-                .iter()
-                .filter_map(|h| {
-                    let location = loc_narrowed_to_name(
+            let mut syms: Vec<SymbolInformation> = Vec::new();
+            let mut seen: FxHashSet<(String, Position, Position)> = FxHashSet::default();
+            if let Some(engine) = &snap.engine {
+                let hits = engine.search_symbols_with_overlay_cancel(
+                    &p.query,
+                    false,
+                    100,
+                    overlay_opt,
+                    Some(cancel),
+                );
+                for h in &hits {
+                    if syms.len() >= 100 {
+                        break;
+                    }
+                    let Some(location) = loc_narrowed_to_name(
                         snap,
                         &h.location,
                         &h.name,
                         &h.kind,
                         h.local_def,
                         line_cache,
-                    )?;
-                    Some(SymbolInformation {
-                        name: h.name.clone(),
-                        kind: def_kind_to_lsp_symbol_kind(&h.kind),
-                        location,
-                        container_name: h
-                            .container_name
-                            .clone()
-                            .or_else(|| Some(h.crate_name.clone())),
-                    })
-                })
-                .collect();
+                    ) else {
+                        continue;
+                    };
+                    if seen.insert((
+                        location.uri.clone(),
+                        location.range.start,
+                        location.range.end,
+                    )) {
+                        syms.push(SymbolInformation {
+                            name: h.name.clone(),
+                            kind: def_kind_to_lsp_symbol_kind(&h.kind),
+                            location,
+                            container_name: h
+                                .container_name
+                                .clone()
+                                .or_else(|| Some(h.crate_name.clone())),
+                        });
+                    }
+                }
+            }
+            for extra_engine in &snap.extra_workspace_engines {
+                if syms.len() >= 100 || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let remaining = 100 - syms.len();
+                let hits = extra_engine.search_symbols_with_overlay_cancel(
+                    &p.query,
+                    false,
+                    remaining,
+                    None,
+                    Some(cancel),
+                );
+                for h in &hits {
+                    if syms.len() >= 100 {
+                        break;
+                    }
+                    let Some(location) = loc_narrowed_to_name(
+                        snap,
+                        &h.location,
+                        &h.name,
+                        &h.kind,
+                        h.local_def,
+                        line_cache,
+                    ) else {
+                        continue;
+                    };
+                    if seen.insert((
+                        location.uri.clone(),
+                        location.range.start,
+                        location.range.end,
+                    )) {
+                        syms.push(SymbolInformation {
+                            name: h.name.clone(),
+                            kind: def_kind_to_lsp_symbol_kind(&h.kind),
+                            location,
+                            container_name: h
+                                .container_name
+                                .clone()
+                                .or_else(|| Some(h.crate_name.clone())),
+                        });
+                    }
+                }
+            }
             Ok(serde_json::to_value(syms).unwrap_or_else(|_| json!([])))
         }
 
@@ -1947,6 +1999,7 @@ pub(super) fn handle_editor_and_experimental(
             };
             let entries =
                 build_runnables_for_doc(snap, &p.text_document.uri, &path, &src, &line_idx, None);
+            let runnable_cmd = snap.client_caps.runnable_command.as_ref();
             let lenses: Vec<CodeLens> = entries
                 .into_iter()
                 .map(|e| CodeLens {
@@ -1954,6 +2007,7 @@ pub(super) fn handle_editor_and_experimental(
                     command: None,
                     data: Some(json!({
                         "title": e.lens_title,
+                        "command": runnable_cmd,
                         "runnable": e.runnable_json,
                     })),
                 })
@@ -1972,9 +2026,15 @@ pub(super) fn handle_editor_and_experimental(
                     .and_then(Value::as_str)
                     .unwrap_or("Run")
                     .to_owned();
+                let command = data
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(snap.client_caps.runnable_command.as_ref())
+                    .to_owned();
                 lens.command = Some(LspCommand {
                     title,
-                    command: "rust-analyzer.runSingle".to_owned(),
+                    command,
                     arguments: vec![runnable],
                 });
             }
@@ -2052,46 +2112,98 @@ pub(super) fn handle_code_action(snap: &QuerySnapshot, method: &str, params: Val
     let mut seen_titles: FxHashSet<String> = FxHashSet::default();
 
     // 1. Verified same-file `MachineApplicable` compiler quick fixes (rustc / clippy).
+    //    Strictly bound to BOTH exact document version AND full-file content fingerprint
+    //    so edits elsewhere in the file (e.g. adding `x += 1;` after `let mut x = 1;`) NEVER
+    //    offer stale compiler fixes even when the local edit span text still matches.
     if code_action_kind_allowed(only, "quickfix")
         && let Some(fixes) = snap.compiler_quick_fixes.get(&p.text_document.uri)
+        && !fixes.is_empty()
     {
-        for fix in fixes {
-            let overlaps = ranges_intersect(p.range, fix.diag_range)
-                || fix.edits.iter().any(|e| ranges_intersect(p.range, e.range));
-            if !overlaps {
-                continue;
+        let cur_doc_ver = snap.doc_versions.get(&key).copied().unwrap_or(0);
+        let cur_client_ver = snap.client_versions.get(&key).copied();
+        let version_ok = match snap.compiler_quick_fix_bindings.get(&key) {
+            Some(binding) => {
+                cur_doc_ver == binding.doc_version
+                    && binding
+                        .client_version
+                        .is_none_or(|exp_cv| cur_client_ver == Some(exp_cv))
             }
-            let mut text_edits: Vec<TextEdit> = Vec::with_capacity(fix.edits.len());
-            let mut verified = true;
-            for edit in &fix.edits {
-                let Some(s) = exact_utf16_byte_offset(&src, &line_idx, edit.range.start) else {
-                    verified = false;
-                    break;
-                };
-                let Some(e) = exact_utf16_byte_offset(&src, &line_idx, edit.range.end) else {
-                    verified = false;
-                    break;
-                };
-                if s > e || src.get(s..e) != Some(edit.expected_original.as_str()) {
-                    verified = false;
-                    break;
+            None => cur_doc_ver == 0,
+        };
+        let live_fp = (src.len(), hash64_str(&src));
+
+        if version_ok {
+            for fix in fixes {
+                if fix.content_fingerprint != live_fp {
+                    continue;
                 }
-                text_edits.push(TextEdit {
-                    range: edit.range,
-                    new_text: edit.new_text.clone(),
-                });
+                let overlaps = ranges_intersect(p.range, fix.diag_range)
+                    || fix.edits.iter().any(|e| ranges_intersect(p.range, e.range));
+                if !overlaps {
+                    continue;
+                }
+                let mut text_edits: Vec<TextEdit> = Vec::with_capacity(fix.edits.len());
+                let mut verified = true;
+                for edit in &fix.edits {
+                    let Some(s) = exact_utf16_byte_offset(&src, &line_idx, edit.range.start) else {
+                        verified = false;
+                        break;
+                    };
+                    let Some(e) = exact_utf16_byte_offset(&src, &line_idx, edit.range.end) else {
+                        verified = false;
+                        break;
+                    };
+                    if s > e || src.get(s..e) != Some(edit.expected_original.as_str()) {
+                        verified = false;
+                        break;
+                    }
+                    text_edits.push(TextEdit {
+                        range: edit.range,
+                        new_text: edit.new_text.clone(),
+                    });
+                }
+                if verified && !text_edits.is_empty() && seen_titles.insert(fix.title.clone()) {
+                    actions.push(CodeAction {
+                        title: fix.title.clone(),
+                        kind: "quickfix",
+                        is_preferred: true,
+                        edit: Some(build_single_file_workspace_edit(
+                            snap,
+                            &p.text_document.uri,
+                            &key,
+                            text_edits,
+                        )),
+                        command: None,
+                        data: None,
+                    });
+                }
             }
-            if verified && !text_edits.is_empty() && seen_titles.insert(fix.title.clone()) {
+        }
+    }
+
+    // 1b. Non-spammy quick-fix action on line 0 of a `#[cfg]`-inactive file gated by feature(s).
+    if code_action_kind_allowed(only, "quickfix")
+        && p.range.start.line == 0
+        && let Some(inactive) = snap.inactive_cfg_files.get(&key)
+        && !inactive.gating_features.is_empty()
+    {
+        let root_uri = path_to_uri(&snap.ws_root).unwrap_or_else(|| p.text_document.uri.clone());
+        for feat in &inactive.gating_features {
+            let title = format!(
+                "Enable Cargo feature `{feat}` for workspace (activates `#[cfg({})]`)",
+                inactive.cfg_expr
+            );
+            if seen_titles.insert(title.clone()) {
                 actions.push(CodeAction {
-                    title: fix.title.clone(),
+                    title: title.clone(),
                     kind: "quickfix",
-                    is_preferred: true,
-                    edit: Some(build_single_file_workspace_edit(
-                        snap,
-                        &p.text_document.uri,
-                        &key,
-                        text_edits,
-                    )),
+                    is_preferred: false,
+                    edit: None,
+                    command: Some(LspCommand {
+                        title,
+                        command: CMD_ENABLE_FEATURE.to_owned(),
+                        arguments: vec![json!(root_uri), json!(feat)],
+                    }),
                     data: None,
                 });
             }
@@ -2129,6 +2241,7 @@ pub(super) fn handle_code_action(snap: &QuerySnapshot, method: &str, params: Val
                         &key,
                         edits,
                     )),
+                    command: None,
                     data: None,
                 });
             }
@@ -2363,6 +2476,11 @@ pub(super) fn build_runnables_for_doc(
                         }
                     }
                 };
+                snap.effective_cargo_cfg.push_runnable_cargo_args(
+                    &mut cargo_args,
+                    manifest.as_deref(),
+                    pkg_name.as_deref(),
+                );
                 (format!("run {run_name}"), "▶ Run")
             }
             RunnableKind::TestFn => {
@@ -2372,6 +2490,11 @@ pub(super) fn build_runnables_for_doc(
                     cargo_args.push(pkg.clone());
                 }
                 push_target_flag(&mut cargo_args, &target);
+                snap.effective_cargo_cfg.push_runnable_cargo_args(
+                    &mut cargo_args,
+                    manifest.as_deref(),
+                    pkg_name.as_deref(),
+                );
                 cargo_args.push("--".to_owned());
                 cargo_args.push(filter_path);
                 cargo_args.push("--exact".to_owned());
@@ -2385,6 +2508,11 @@ pub(super) fn build_runnables_for_doc(
                     cargo_args.push(pkg.clone());
                 }
                 push_target_flag(&mut cargo_args, &target);
+                snap.effective_cargo_cfg.push_runnable_cargo_args(
+                    &mut cargo_args,
+                    manifest.as_deref(),
+                    pkg_name.as_deref(),
+                );
                 cargo_args.push("--".to_owned());
                 cargo_args.push(filter_path);
                 cargo_args.push("--show-output".to_owned());
@@ -2397,6 +2525,11 @@ pub(super) fn build_runnables_for_doc(
                     cargo_args.push(pkg.clone());
                 }
                 push_target_flag(&mut cargo_args, &target);
+                snap.effective_cargo_cfg.push_runnable_cargo_args(
+                    &mut cargo_args,
+                    manifest.as_deref(),
+                    pkg_name.as_deref(),
+                );
                 cargo_args.push("--".to_owned());
                 cargo_args.push(filter_path);
                 cargo_args.push("--exact".to_owned());

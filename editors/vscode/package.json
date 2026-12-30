@@ -1,0 +1,200 @@
+{
+  "name": "rsym",
+  "displayName": "rsym — Ultra-Low-Memory Rust LSP",
+  "description": "Fast, ultra-low-memory Rust navigation language server (rsym lsp) with multi-root workspaces, feature selection, opt-in diagnostics, and portable runnables.",
+  "version": "0.1.0",
+  "publisher": "rsym-dev",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rsym-dev/rsym.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "keywords": [
+    "rust",
+    "lsp",
+    "rsym",
+    "navigation",
+    "cargo"
+  ],
+  "activationEvents": [
+    "onLanguage:rust",
+    "workspaceContains:Cargo.toml",
+    "workspaceContains:rust-project.json"
+  ],
+  "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Pure-Rust navigation, syntax diagnostics, outline, and folding work in untrusted workspaces. Background cargo check/clippy diagnostics, proc-macro loading, and custom server binary overrides require workspace trust.",
+      "restrictedConfigurations": [
+        "rsym.trustWorkspace",
+        "rsym.diagnostics",
+        "rsym.procMacros",
+        "rsym.server.path",
+        "rsym.server.extraArgs",
+        "rsym.server.extraEnv"
+      ]
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "rsym.runSingle",
+        "title": "rsym: Run Single Target"
+      },
+      {
+        "command": "rsym.selectFeatures",
+        "title": "rsym: Select Cargo Features"
+      },
+      {
+        "command": "rsym.enableWorkspaceTrust",
+        "title": "rsym: Configure Diagnostics & Proc-Macro Trust"
+      },
+      {
+        "command": "rsym.reloadWorkspace",
+        "title": "rsym: Reload Workspace Index"
+      },
+      {
+        "command": "rsym.retryIndex",
+        "title": "rsym: Retry Workspace Index"
+      },
+      {
+        "command": "rsym.restartServer",
+        "title": "rsym: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "rsym",
+      "properties": {
+        "rsym.server.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Explicit path to the `rsym` or `rsym-lsp` binary. When empty, searches `rsym` then `rsym-lsp` on PATH."
+        },
+        "rsym.server.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "machine-overridable",
+          "description": "Extra CLI arguments passed to `rsym lsp`."
+        },
+        "rsym.server.extraEnv": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "scope": "machine-overridable",
+          "description": "Extra environment variables passed to the `rsym` language server process."
+        },
+        "rsym.trustWorkspace": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Opt into both lock-isolated Cargo diagnostics (`cargo check`/`clippy`) and compiled proc-macro dylib loading on trusted workspaces. Ignored when VS Code Workspace Trust is not granted."
+        },
+        "rsym.diagnostics": {
+          "type": "string",
+          "enum": [
+            "off",
+            "check",
+            "clippy"
+          ],
+          "default": "off",
+          "scope": "resource",
+          "description": "Opt-in lock-isolated background Cargo diagnostics (`target/rsym-check`). Requires VS Code Workspace Trust."
+        },
+        "rsym.syntaxDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Enable real-time pure-parser syntax diagnostics for open Rust files (safe in untrusted workspaces)."
+        },
+        "rsym.procMacros": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Opt into loading already-compiled proc-macro dylibs from `target/`. Requires VS Code Workspace Trust."
+        },
+        "rsym.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Enable viewport-scoped type and chaining inlay hints."
+        },
+        "rsym.inlayHints.parameterNames": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Show optional parameter-name inlay hints at call sites."
+        },
+        "rsym.outline.mode": {
+          "type": "string",
+          "enum": [
+            "active",
+            "all"
+          ],
+          "default": "active",
+          "scope": "resource",
+          "description": "Control whether `documentSymbol` outline hides `#[cfg]`-inactive items (`active`) or shows all items (`all`)."
+        },
+        "rsym.cargo.target": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Explicit Rust target triple (e.g. `x86_64-unknown-linux-gnu`) for single-active-config indexing, diagnostics, and runnables."
+        },
+        "rsym.cargo.features": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "description": "Explicit Cargo features to activate (use `[\"auto\"]` to auto-activate optional features on `default = []` crates)."
+        },
+        "rsym.cargo.allFeatures": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Activate all Cargo features (`--all-features`)."
+        },
+        "rsym.cargo.noDefaultFeatures": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Disable default Cargo features (`--no-default-features`)."
+        },
+        "rsym.idleGc": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Run safe workspace-local orphan shard/lock cleanup on the LSP idle reclaim timer."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

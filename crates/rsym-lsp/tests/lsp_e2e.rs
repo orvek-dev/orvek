@@ -11131,3 +11131,685 @@ fn cross_file_rename_hardening_and_live_rsym_toml() {
         .unwrap();
     srv_handle.join().expect("server clean exit");
 }
+
+#[test]
+fn stale_compiler_quick_fix_rejected_after_edit_elsewhere_in_file_e2e() {
+    let tmp = TempDir::new("stale-qf-elsewhere");
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"stale_qf_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let lib_src = "pub fn demo() -> u32 {\n    let mut x = 1u32;\n    let _ = x;\n    x\n}\n";
+    let lib_path = ws.join("src/lib.rs");
+    fs::write(&lib_path, lib_src).unwrap();
+
+    let root_uri = Url::from_file_path(&ws).unwrap().to_string();
+    let lib_uri = Url::from_file_path(&lib_path).unwrap().to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: Some(ws.join("Cargo.toml")),
+        world_path: Some(tmp.0.join("world.ridx")),
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: true,
+        threads: 2,
+        isolate_indexer: false,
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("lsp server");
+    });
+
+    let _ = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({ "rootUri": root_uri, "capabilities": {} }),
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri, "languageId": "rust", "version": 1, "text": lib_src } }),
+        )))
+        .unwrap();
+
+    let rustc_diags =
+        recv_publish_diagnostics_for(&cli_conn, &lib_uri, Duration::from_secs(30), |d| {
+            d.iter()
+                .any(|x| x["source"] == "rustc" && x["code"] == "unused_mut")
+        });
+    let mut_range = rustc_diags
+        .iter()
+        .find(|x| x["code"] == "unused_mut")
+        .unwrap()["range"]
+        .clone();
+
+    // 1. Untouched file offers preferred quickfix ("remove this `mut`").
+    let before = send_req(
+        &cli_conn,
+        2,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": lib_uri },
+            "range": mut_range,
+            "context": { "only": ["quickfix"] }
+        }),
+    );
+    assert!(
+        before
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "quickfix" && a["isPreferred"] == true),
+        "expected compiler quickfix before edit: {before:?}"
+    );
+
+    // 2. Edit line 2 to add `x += 1;` while leaving line 1 (`let mut x = 1u32;`) untouched!
+    //    Span text `"mut "` STILL matches, but content fingerprint + doc version changed -> MUST reject!
+    let edited = "pub fn demo() -> u32 {\n    let mut x = 1u32;\n    x += 1;\n    x\n}\n";
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": edited }]
+            }),
+        )))
+        .unwrap();
+    let after = send_req(
+        &cli_conn,
+        3,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": lib_uri },
+            "range": mut_range,
+            "context": { "only": ["quickfix"] }
+        }),
+    );
+    assert!(
+        !after
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["isPreferred"] == true),
+        "stale compiler quickfix MUST be rejected after adding `x += 1;` elsewhere: {after:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}
+
+#[test]
+fn didsave_with_syntax_error_preserves_syntax_diagnostics_after_index_e2e() {
+    let tmp = TempDir::new("didsave-syn-race-e2e");
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"syn_save\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let lib_path = ws.join("src/lib.rs");
+    let clean_src = "pub fn ok() -> u32 { 1 }\n";
+    fs::write(&lib_path, clean_src).unwrap();
+
+    let root_uri = Url::from_file_path(&ws).unwrap().to_string();
+    let lib_uri = Url::from_file_path(&lib_path).unwrap().to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: Some(ws.join("Cargo.toml")),
+        world_path: Some(tmp.0.join("world.ridx")),
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: false,
+        threads: 2,
+        isolate_indexer: false,
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("lsp server");
+    });
+
+    let _ = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({ "rootUri": root_uri, "capabilities": {} }),
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+
+    // Open clean file, immediately introduce syntax error AND save before the 300ms didChange debounce fires!
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri, "languageId": "rust", "version": 1, "text": clean_src } }),
+        )))
+        .unwrap();
+    let broken_src = "pub fn broken( {\n";
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": broken_src }]
+            }),
+        )))
+        .unwrap();
+    fs::write(&lib_path, broken_src).unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didSave".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri } }),
+        )))
+        .unwrap();
+
+    // Must receive syntax-error diagnostic cleanly even as fast incremental reindex completes!
+    let diags = recv_publish_diagnostics_for(&cli_conn, &lib_uri, Duration::from_secs(10), |d| {
+        d.iter()
+            .any(|x| x["source"] == "rsym" && x["code"] == "syntax-error")
+    });
+    assert!(
+        diags.iter().any(|x| x["code"] == "syntax-error"),
+        "expected syntax-error diagnostic after didSave: {diags:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}
+
+#[test]
+fn cfg_inactive_file_hint_and_enable_feature_action_e2e() {
+    let tmp = TempDir::new("cfg-inactive-hint");
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"gpu_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = []\ngpu = []\n",
+    )
+    .unwrap();
+    let lib_path = ws.join("src/lib.rs");
+    let gpu_path = ws.join("src/gpu.rs");
+    fs::write(
+        &lib_path,
+        "#[cfg(feature = \"gpu\")]\npub mod gpu;\npub fn base() {}\n",
+    )
+    .unwrap();
+    let gpu_src = "pub fn launch_kernel() -> u32 { 42 }\n";
+    fs::write(&gpu_path, gpu_src).unwrap();
+
+    let root_uri = Url::from_file_path(&ws).unwrap().to_string();
+    let gpu_uri = Url::from_file_path(&gpu_path).unwrap().to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: Some(ws.join("Cargo.toml")),
+        world_path: Some(tmp.0.join("world.ridx")),
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: false,
+        threads: 2,
+        isolate_indexer: false,
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("lsp server");
+    });
+
+    let init = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({ "rootUri": root_uri, "capabilities": {} }),
+    );
+    let cmds = init
+        .pointer("/capabilities/executeCommandProvider/commands")
+        .and_then(Value::as_array)
+        .expect("executeCommandProvider.commands");
+    assert!(
+        cmds.iter().any(|c| c == "rsym.enableFeature"),
+        "expected rsym.enableFeature in advertised commands: {cmds:?}"
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+
+    // 1. Open `src/gpu.rs` while feature `gpu` is inactive -> receives non-spammy Hint diagnostic!
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": gpu_uri, "languageId": "rust", "version": 1, "text": gpu_src } }),
+        )))
+        .unwrap();
+    let hint_diags =
+        recv_publish_diagnostics_for(&cli_conn, &gpu_uri, Duration::from_secs(10), |d| {
+            d.iter()
+                .any(|x| x["source"] == "rsym" && x["code"] == "inactive-cfg" && x["severity"] == 4)
+        });
+    let msg = hint_diags[0]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("feature = \"gpu\"") && msg.contains("gpu_demo"),
+        "inactive-cfg hint must explain gating feature and crate: {msg}"
+    );
+
+    // 2. Request `textDocument/codeAction` on line 0 -> offers `rsym.enableFeature` action!
+    let actions = send_req(
+        &cli_conn,
+        2,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": gpu_uri },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+            "context": { "only": ["quickfix"] }
+        }),
+    );
+    let enable_act = actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a.pointer("/command/command") == Some(&json!("rsym.enableFeature")))
+        .unwrap_or_else(|| panic!("expected rsym.enableFeature code action, got {actions:?}"));
+    let cmd_args = enable_act.pointer("/command/arguments").cloned().unwrap();
+
+    // 3. Execute `rsym.enableFeature` -> reindexes with `gpu` active, clears hint, activates `launch_kernel`!
+    let exec_res = send_req(
+        &cli_conn,
+        3,
+        "workspace/executeCommand",
+        json!({ "command": "rsym.enableFeature", "arguments": cmd_args }),
+    );
+    assert_eq!(exec_res["status"], json!("scheduled"));
+
+    let cleared = recv_publish_diagnostics_for(&cli_conn, &gpu_uri, Duration::from_secs(20), |d| {
+        !d.iter().any(|x| x["code"] == "inactive-cfg")
+    });
+    assert!(
+        cleared.is_empty(),
+        "inactive-cfg hint must clear once gpu feature is enabled"
+    );
+
+    let syms = send_req(
+        &cli_conn,
+        4,
+        "workspace/symbol",
+        json!({ "query": "launch_kernel" }),
+    );
+    assert!(
+        syms.as_array()
+            .is_some_and(|a| a.iter().any(|s| s["name"] == json!("launch_kernel"))),
+        "launch_kernel must become indexed after enabling gpu feature: {syms:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}
+
+#[test]
+fn multi_root_workspace_folders_isolation_same_name_crates_codelens_and_dynamic_add_remove_e2e() {
+    let tmp = TempDir::new("multi-root-e2e");
+    let root_a = tmp.0.join("root_a");
+    let root_b = tmp.0.join("root_b");
+    let root_c = tmp.0.join("root_c");
+    for r in [&root_a, &root_b, &root_c] {
+        fs::create_dir_all(r.join("src")).unwrap();
+    }
+
+    // Both `root_a` and `root_b` intentionally use the EXACT SAME package name `shared_pkg`
+    // AND independent `.rsym.toml` feature sets!
+    fs::write(
+        root_a.join("Cargo.toml"),
+        "[package]\nname = \"shared_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = []\nfeat_a = []\n",
+    )
+    .unwrap();
+    fs::write(
+        root_a.join(".rsym.toml"),
+        "[cargo]\nfeatures = [\"feat_a\"]\n",
+    )
+    .unwrap();
+    let lib_a_src = concat!(
+        "pub fn common_fn() -> u32 { 100 }\n",
+        "#[cfg(feature = \"feat_a\")]\n",
+        "pub fn alpha_only() -> u32 { common_fn() }\n",
+        "#[test]\n",
+        "fn smoke_test() {}\n",
+    );
+    let lib_a_path = root_a.join("src/lib.rs");
+    fs::write(&lib_a_path, lib_a_src).unwrap();
+
+    fs::write(
+        root_b.join("Cargo.toml"),
+        "[package]\nname = \"shared_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = []\nfeat_b = []\n",
+    )
+    .unwrap();
+    fs::write(
+        root_b.join(".rsym.toml"),
+        "[cargo]\nfeatures = [\"feat_b\"]\n",
+    )
+    .unwrap();
+    let lib_b_src = concat!(
+        "// extra header line so common_fn is on a different line than root_a!\n",
+        "// second header line\n",
+        "pub fn common_fn() -> &'static str { \"from_b\" }\n",
+        "#[cfg(feature = \"feat_b\")]\n",
+        "pub fn beta_only() -> &'static str { common_fn() }\n",
+        "#[test]\n",
+        "fn smoke_test() {}\n",
+    );
+    let lib_b_path = root_b.join("src/lib.rs");
+    fs::write(&lib_b_path, lib_b_src).unwrap();
+
+    fs::write(
+        root_c.join("Cargo.toml"),
+        "[package]\nname = \"gamma_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let lib_c_src = "pub fn gamma_only() -> u32 { 3 }\n#[test]\nfn gamma_test() {}\n";
+    let lib_c_path = root_c.join("src/lib.rs");
+    fs::write(&lib_c_path, lib_c_src).unwrap();
+
+    let uri_a_root = Url::from_file_path(&root_a).unwrap().to_string();
+    let uri_b_root = Url::from_file_path(&root_b).unwrap().to_string();
+    let uri_c_root = Url::from_file_path(&root_c).unwrap().to_string();
+    let uri_a_lib = Url::from_file_path(&lib_a_path).unwrap().to_string();
+    let uri_b_lib = Url::from_file_path(&lib_b_path).unwrap().to_string();
+    let uri_c_lib = Url::from_file_path(&lib_c_path).unwrap().to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: None,
+        world_path: None,
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: false,
+        threads: 2,
+        isolate_indexer: false,
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("multi-root lsp server");
+    });
+
+    // 1. Initialize with two workspaceFolders + portable `rsym.runSingle` command capability.
+    let init = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({
+            "workspaceFolders": [
+                { "uri": uri_a_root, "name": "root_a" },
+                { "uri": uri_b_root, "name": "root_b" }
+            ],
+            "capabilities": {
+                "experimental": {
+                    "commands": { "commands": ["rsym.runSingle"] }
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        init.pointer("/capabilities/workspace/workspaceFolders/supported"),
+        Some(&json!(true)),
+        "initialize must advertise workspace.workspaceFolders.supported = true"
+    );
+    assert_eq!(
+        init.pointer("/capabilities/workspace/workspaceFolders/changeNotifications"),
+        Some(&json!(true)),
+        "initialize must advertise workspace.workspaceFolders.changeNotifications = true"
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+
+    // Wait for BOTH initial roots to complete indexing (`$/progress` kind == "end" twice).
+    wait_index_done(&cli_conn);
+    wait_index_done(&cli_conn);
+
+    // 2. Same-named crate isolation: `common_fn()` in `root_a` jumps to `root_a/src/lib.rs:0`,
+    //    while `common_fn()` in `root_b` jumps to `root_b/src/lib.rs:2`!
+    let def_a = send_req(
+        &cli_conn,
+        2,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": uri_a_lib },
+            "position": { "line": 2, "character": 31 }
+        }),
+    );
+    let defs_a = def_a.as_array().expect("defs_a");
+    assert!(
+        !defs_a.is_empty(),
+        "expected definition in root_a: {defs_a:?}"
+    );
+    assert_eq!(defs_a[0]["uri"], json!(uri_a_lib));
+    assert_eq!(defs_a[0]["range"]["start"]["line"], json!(0));
+
+    let def_b = send_req(
+        &cli_conn,
+        3,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": uri_b_lib },
+            "position": { "line": 4, "character": 39 }
+        }),
+    );
+    let defs_b = def_b.as_array().expect("defs_b");
+    assert!(
+        !defs_b.is_empty(),
+        "expected definition in root_b: {defs_b:?}"
+    );
+    assert_eq!(defs_b[0]["uri"], json!(uri_b_lib));
+    assert_eq!(defs_b[0]["range"]["start"]["line"], json!(2));
+
+    // 3. Independent features + workspace/symbol across BOTH roots!
+    let syms_all = send_req(
+        &cli_conn,
+        4,
+        "workspace/symbol",
+        json!({ "query": "_only" }),
+    );
+    let sym_names: Vec<&str> = syms_all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        sym_names.contains(&"alpha_only") && sym_names.contains(&"beta_only"),
+        "workspace/symbol must search both roots with independent features: {sym_names:?}"
+    );
+
+    // 4. CodeLens + runnables workspaceRoot & active-feature isolation (NEVER leak root_a onto root_b!).
+    let lenses_a = send_req(
+        &cli_conn,
+        5,
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": uri_a_lib } }),
+    );
+    let res_a = send_req(&cli_conn, 6, "codeLens/resolve", lenses_a[0].clone());
+    assert_eq!(
+        res_a.pointer("/command/command"),
+        Some(&json!("rsym.runSingle"))
+    );
+    assert_eq!(
+        res_a.pointer("/command/arguments/0/args/workspaceRoot"),
+        Some(&json!(root_a.to_string_lossy()))
+    );
+    let args_a: Vec<&str> = res_a
+        .pointer("/command/arguments/0/args/cargoArgs")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        args_a.windows(2).any(|w| w == ["--features", "feat_a"]),
+        "root_a runnable must carry root_a's feat_a: {args_a:?}"
+    );
+
+    let lenses_b = send_req(
+        &cli_conn,
+        7,
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": uri_b_lib } }),
+    );
+    let res_b = send_req(&cli_conn, 8, "codeLens/resolve", lenses_b[0].clone());
+    assert_eq!(
+        res_b.pointer("/command/command"),
+        Some(&json!("rsym.runSingle"))
+    );
+    assert_eq!(
+        res_b.pointer("/command/arguments/0/args/workspaceRoot"),
+        Some(&json!(root_b.to_string_lossy())),
+        "root_b runnable MUST use root_b workspaceRoot (never leak root_a!)"
+    );
+    let args_b: Vec<&str> = res_b
+        .pointer("/command/arguments/0/args/cargoArgs")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        args_b.windows(2).any(|w| w == ["--features", "feat_b"]),
+        "root_b runnable must carry root_b's feat_b: {args_b:?}"
+    );
+
+    // 5. Dynamic workspace folder ADD (`root_c`) via `workspace/didChangeWorkspaceFolders`.
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeWorkspaceFolders".to_owned(),
+            json!({
+                "event": {
+                    "added": [{ "uri": uri_c_root, "name": "root_c" }],
+                    "removed": []
+                }
+            }),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+
+    let syms_gamma = send_req(
+        &cli_conn,
+        9,
+        "workspace/symbol",
+        json!({ "query": "gamma_only" }),
+    );
+    assert!(
+        syms_gamma
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["name"] == json!("gamma_only"))),
+        "dynamically added root_c must appear in workspace/symbol: {syms_gamma:?}"
+    );
+    let lenses_c = send_req(
+        &cli_conn,
+        10,
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": uri_c_lib } }),
+    );
+    let res_c = send_req(&cli_conn, 11, "codeLens/resolve", lenses_c[0].clone());
+    assert_eq!(
+        res_c.pointer("/command/arguments/0/args/workspaceRoot"),
+        Some(&json!(root_c.to_string_lossy()))
+    );
+
+    // 6. Dynamic workspace folder REMOVE (`root_b`): symbols from `root_b` disappear while
+    //    `root_a` and `root_c` keep serving cleanly!
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeWorkspaceFolders".to_owned(),
+            json!({
+                "event": {
+                    "added": [],
+                    "removed": [{ "uri": uri_b_root, "name": "root_b" }]
+                }
+            }),
+        )))
+        .unwrap();
+
+    let syms_after_rm = send_req(
+        &cli_conn,
+        12,
+        "workspace/symbol",
+        json!({ "query": "_only" }),
+    );
+    let names_after: Vec<&str> = syms_after_rm
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        names_after.contains(&"alpha_only")
+            && names_after.contains(&"gamma_only")
+            && !names_after.contains(&"beta_only"),
+        "removed root_b must disappear from workspace/symbol while root_a & root_c stay live: {names_after:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}

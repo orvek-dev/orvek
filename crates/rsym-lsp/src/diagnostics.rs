@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use rsym_index::CargoConfig;
+use rsym_store::hash64_str;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 
+use crate::config::EffectiveCargoConfig;
 use crate::proto::{
     Diagnostic, DiagnosticRelatedInformation, LspLocation, Position, Range, path_to_uri,
 };
@@ -40,27 +42,36 @@ pub struct CompilerFixEdit {
 pub struct CompilerQuickFix {
     pub title: String,
     pub diag_range: Range,
+    /// Exact `(byte_len, hash64)` content fingerprint of the file when this diagnostic ran
+    /// (prevents offering stale fixes when edits elsewhere in the file invalidate the diagnostic).
+    pub content_fingerprint: (usize, u64),
     pub edits: Vec<CompilerFixEdit>,
 }
 
 #[derive(Debug)]
 pub struct DiagnosticsBatch {
+    pub root_id: u64,
     pub generation: u64,
     pub per_uri: FxHashMap<String, Vec<Diagnostic>>,
     pub quick_fixes: FxHashMap<String, Vec<CompilerQuickFix>>,
+    /// Exact `(byte_len, hash64)` content fingerprints of files on disk when Cargo diagnostics ran.
+    pub file_fingerprints: FxHashMap<String, (usize, u64)>,
     /// Per-open-document monotonic versions observed when this Cargo run was triggered,
     /// used to suppress stale Cargo diagnostics on dirty documents edited after trigger time.
     pub doc_versions_at_start: FxHashMap<PathBuf, u64>,
+    /// Per-open-document LSP client versions observed when this Cargo run was triggered,
+    /// used to bind compiler quick fixes to the exact client document version.
+    pub client_versions_at_start: FxHashMap<PathBuf, Option<i32>>,
 }
 
 /// Build the argument vector for lock-isolated `cargo check` / `cargo clippy`, propagating the
-/// active [`CargoConfig`] (`--target`, `--all-features`, `--no-default-features`, `--features`)
-/// while skipping rsym's synthetic `"auto"` feature sentinel and avoiding flag duplication with
+/// resolved [`EffectiveCargoConfig`] (`--target`, `--all-features`, `--no-default-features`,
+/// `--features`) — including `--features auto` upgrades — while avoiding flag duplication with
 /// explicit `RSYM_CHECK_ARGS`.
-pub(crate) fn build_cargo_check_args(
+pub(crate) fn build_cargo_check_args_effective(
     check_cmd: &str,
     target_dir: &Path,
-    cargo_cfg: &CargoConfig,
+    effective_cfg: &EffectiveCargoConfig,
     extra_args: Option<&str>,
 ) -> Vec<OsString> {
     let extra_tokens: Vec<&str> = extra_args
@@ -86,24 +97,7 @@ pub(crate) fn build_cargo_check_args(
         target_dir.as_os_str().to_os_string(),
     ];
 
-    let norm = cargo_cfg.normalized();
-    if !extra_has_target && let Some(ref tgt) = norm.target {
-        args.push(OsString::from("--target"));
-        args.push(OsString::from(tgt));
-    }
-    if !extra_has_features {
-        if norm.all_features {
-            args.push(OsString::from("--all-features"));
-        } else {
-            if norm.no_default_features {
-                args.push(OsString::from("--no-default-features"));
-            }
-            if !norm.features.is_empty() && !norm.is_auto_features() {
-                args.push(OsString::from("--features"));
-                args.push(OsString::from(norm.features.join(",")));
-            }
-        }
-    }
+    effective_cfg.push_cargo_check_args(&mut args, extra_has_target, extra_has_features);
 
     for tok in extra_tokens {
         args.push(OsString::from(tok));
@@ -111,14 +105,27 @@ pub(crate) fn build_cargo_check_args(
     args
 }
 
+/// Convenience wrapper for unit tests constructing args from a raw [`CargoConfig`].
+#[cfg(test)]
+pub(crate) fn build_cargo_check_args(
+    check_cmd: &str,
+    target_dir: &Path,
+    cargo_cfg: &CargoConfig,
+    extra_args: Option<&str>,
+) -> Vec<OsString> {
+    let eff = EffectiveCargoConfig::from_cargo_config_only(cargo_cfg);
+    build_cargo_check_args_effective(check_cmd, target_dir, &eff, extra_args)
+}
+
 /// Manages single-flight background `cargo check` / `cargo clippy` execution with a 280 ms
 /// trailing debounce and atomic generation cancellation.
 pub struct DiagnosticsRunner {
+    root_id: u64,
     ws_root: PathBuf,
     target_dir: PathBuf,
     enabled: bool,
     check_cmd: String,
-    cargo_cfg: CargoConfig,
+    effective_cfg: EffectiveCargoConfig,
     debounce: Duration,
     generation: Arc<AtomicU64>,
     debounce_wake: Arc<(Mutex<u64>, Condvar)>,
@@ -142,14 +149,26 @@ impl DiagnosticsRunner {
         check_cmd: &str,
         cargo_cfg: CargoConfig,
     ) -> Self {
+        let eff = EffectiveCargoConfig::from_requested(&ws_root, &cargo_cfg);
+        Self::with_root_and_effective_config(0, ws_root, enabled, check_cmd, eff)
+    }
+
+    pub fn with_root_and_effective_config(
+        root_id: u64,
+        ws_root: PathBuf,
+        enabled: bool,
+        check_cmd: &str,
+        effective_cfg: EffectiveCargoConfig,
+    ) -> Self {
         let target_dir = ws_root.join("target").join("rsym-check");
         let normalized = normalize_check_cmd(check_cmd);
         Self {
+            root_id,
             ws_root,
             target_dir,
             enabled,
             check_cmd: normalized,
-            cargo_cfg: cargo_cfg.normalized(),
+            effective_cfg,
             debounce: DIAG_TRAILING_DEBOUNCE,
             generation: Arc::new(AtomicU64::new(0)),
             debounce_wake: Arc::new((Mutex::new(0), Condvar::new())),
@@ -184,7 +203,11 @@ impl DiagnosticsRunner {
     }
 
     pub fn set_cargo_cfg(&mut self, cargo_cfg: CargoConfig) {
-        self.cargo_cfg = cargo_cfg.normalized();
+        self.effective_cfg = EffectiveCargoConfig::from_requested(&self.ws_root, &cargo_cfg);
+    }
+
+    pub fn set_effective_cargo_cfg(&mut self, effective_cfg: EffectiveCargoConfig) {
+        self.effective_cfg = effective_cfg;
     }
 
     pub fn latest_requested_generation(&self) -> u64 {
@@ -193,7 +216,7 @@ impl DiagnosticsRunner {
 
     /// Trigger a debounced single-flight `cargo check` / `cargo clippy`, killing any superseded in-flight run.
     pub fn trigger(&self, tx: Sender<DiagnosticsBatch>) {
-        let _ = self.trigger_with_doc_versions(tx, FxHashMap::default());
+        let _ = self.trigger_with_doc_state(tx, FxHashMap::default(), FxHashMap::default());
     }
 
     /// Trigger a debounced single-flight `cargo check` / `cargo clippy` capturing open document versions
@@ -202,6 +225,17 @@ impl DiagnosticsRunner {
         &self,
         tx: Sender<DiagnosticsBatch>,
         doc_versions_at_start: FxHashMap<PathBuf, u64>,
+    ) -> Option<u64> {
+        self.trigger_with_doc_state(tx, doc_versions_at_start, FxHashMap::default())
+    }
+
+    /// Trigger a debounced single-flight `cargo check` / `cargo clippy` capturing both server monotonic
+    /// and LSP client document versions so stale diagnostics and quick fixes are strictly rejected.
+    pub fn trigger_with_doc_state(
+        &self,
+        tx: Sender<DiagnosticsBatch>,
+        doc_versions_at_start: FxHashMap<PathBuf, u64>,
+        client_versions_at_start: FxHashMap<PathBuf, Option<i32>>,
     ) -> Option<u64> {
         if !self.enabled {
             return None;
@@ -225,10 +259,11 @@ impl DiagnosticsRunner {
             });
         }
 
+        let root_id = self.root_id;
         let ws_root = self.ws_root.clone();
         let target_dir = self.target_dir.clone();
         let check_cmd = self.check_cmd.clone();
-        let cargo_cfg = self.cargo_cfg.clone();
+        let effective_cfg = self.effective_cfg.clone();
         let debounce = self.debounce;
         let gen_counter = Arc::clone(&self.generation);
         let debounce_wake = Arc::clone(&self.debounce_wake);
@@ -275,8 +310,12 @@ impl DiagnosticsRunner {
                 };
 
                 let extra = std::env::var("RSYM_CHECK_ARGS").ok();
-                let args =
-                    build_cargo_check_args(&check_cmd, &target_dir, &cargo_cfg, extra.as_deref());
+                let args = build_cargo_check_args_effective(
+                    &check_cmd,
+                    &target_dir,
+                    &effective_cfg,
+                    extra.as_deref(),
+                );
                 let mut cmd = Command::new("cargo");
                 cmd.current_dir(&ws_root).args(args);
 
@@ -322,6 +361,7 @@ impl DiagnosticsRunner {
 
                 let mut per_uri: FxHashMap<String, Vec<Diagnostic>> = FxHashMap::default();
                 let mut quick_fixes: FxHashMap<String, Vec<CompilerQuickFix>> = FxHashMap::default();
+                let mut file_fingerprints: FxHashMap<String, (usize, u64)> = FxHashMap::default();
                 let mut fix_bytes = 0usize;
                 let mut dedup: FxHashSet<(String, u32, u32, String)> = FxHashSet::default();
                 let mut file_cache: FxHashMap<PathBuf, Option<String>> = FxHashMap::default();
@@ -350,6 +390,7 @@ impl DiagnosticsRunner {
                             diag,
                             &mut per_uri,
                             &mut quick_fixes,
+                            &mut file_fingerprints,
                             &mut fix_bytes,
                             &mut dedup,
                             &mut file_cache,
@@ -400,10 +441,13 @@ impl DiagnosticsRunner {
                         }
                     } else {
                         let _ = tx.send(DiagnosticsBatch {
+                            root_id,
                             generation: run_gen,
                             per_uri,
                             quick_fixes,
+                            file_fingerprints,
                             doc_versions_at_start,
+                            client_versions_at_start,
                         });
                     }
                 }
@@ -484,11 +528,13 @@ struct RustcSpan {
 }
 
 #[cold]
+#[allow(clippy::too_many_arguments)]
 fn collect_compiler_diagnostic(
     ws_root: &Path,
     raw: RustcDiagnostic,
     per_uri: &mut FxHashMap<String, Vec<Diagnostic>>,
     quick_fixes: &mut FxHashMap<String, Vec<CompilerQuickFix>>,
+    file_fingerprints: &mut FxHashMap<String, (usize, u64)>,
     fix_bytes: &mut usize,
     dedup: &mut FxHashSet<(String, u32, u32, String)>,
     file_cache: &mut FxHashMap<PathBuf, Option<String>>,
@@ -540,8 +586,14 @@ fn collect_compiler_diagnostic(
         return;
     }
 
+    // Record exact content fingerprint of the diagnosed file so stale diagnostics and quick fixes
+    // can be rejected immediately if the file is edited (even elsewhere in the file).
+    let primary_fp = *file_fingerprints
+        .entry(uri.clone())
+        .or_insert_with(|| file_content_fingerprint(&primary_path, file_cache).unwrap_or((0, 0)));
+
     // Collect verified same-file `MachineApplicable` quick-fix suggestions (bounded to 256 KiB total).
-    if *fix_bytes < MAX_QUICK_FIX_BYTES {
+    if *fix_bytes < MAX_QUICK_FIX_BYTES && primary_fp != (0, 0) {
         let mut try_collect_fix = |title: &str, spans: &[RustcSpan]| {
             if *fix_bytes >= MAX_QUICK_FIX_BYTES {
                 return;
@@ -613,7 +665,7 @@ fn collect_compiler_diagnostic(
             let entry_bytes: usize = clean_title.len()
                 + edits
                     .iter()
-                    .map(|e| e.new_text.len() + e.expected_original.len() + 32)
+                    .map(|e| e.new_text.len() + e.expected_original.len() + 48)
                     .sum::<usize>();
             if *fix_bytes + entry_bytes > MAX_QUICK_FIX_BYTES {
                 return;
@@ -625,6 +677,7 @@ fn collect_compiler_diagnostic(
                 .push(CompilerQuickFix {
                     title: clean_title,
                     diag_range: range,
+                    content_fingerprint: primary_fp,
                     edits,
                 });
         };
@@ -670,6 +723,17 @@ fn collect_compiler_diagnostic(
         related_information: related,
         data: None,
     });
+}
+
+fn file_content_fingerprint(
+    file_path: &Path,
+    file_cache: &mut FxHashMap<PathBuf, Option<String>>,
+) -> Option<(usize, u64)> {
+    let text = file_cache
+        .entry(file_path.to_path_buf())
+        .or_insert_with(|| std::fs::read_to_string(file_path).ok())
+        .as_deref()?;
+    Some((text.len(), hash64_str(text)))
 }
 
 fn extract_utf16_range_text(
@@ -948,6 +1012,7 @@ mod tests {
 
         let mut per_uri = FxHashMap::default();
         let mut quick_fixes = FxHashMap::default();
+        let mut file_fingerprints = FxHashMap::default();
         let mut fix_bytes = 0usize;
         let mut dedup = FxHashSet::default();
         let mut file_cache = FxHashMap::default();
@@ -1061,6 +1126,7 @@ mod tests {
             raw,
             &mut per_uri,
             &mut quick_fixes,
+            &mut file_fingerprints,
             &mut fix_bytes,
             &mut dedup,
             &mut file_cache,
@@ -1074,6 +1140,15 @@ mod tests {
             "only exact MachineApplicable same-file non-macro fix allowed: {fixes:?}"
         );
         assert_eq!(fixes[0].title, "remove this `mut`");
+        let lib_src = std::fs::read_to_string(&lib_rs).unwrap();
+        assert_eq!(
+            fixes[0].content_fingerprint,
+            (lib_src.len(), hash64_str(&lib_src))
+        );
+        assert_eq!(
+            file_fingerprints.get(&lib_uri).copied(),
+            Some((lib_src.len(), hash64_str(&lib_src)))
+        );
         assert_eq!(fixes[0].edits.len(), 1);
         assert_eq!(fixes[0].edits[0].expected_original, "mut ");
         assert_eq!(fixes[0].edits[0].new_text, "");

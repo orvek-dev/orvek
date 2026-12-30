@@ -32,7 +32,13 @@ pub(super) fn file_matches_text(path: &Path, expected_str: &str) -> bool {
 }
 
 pub(super) enum VerifiedOpen {
-    Loaded(Arc<NavEngine>, FileSig, Vec<WsCrateManifestSnapshot>),
+    Loaded(
+        Arc<NavEngine>,
+        FileSig,
+        Vec<WsCrateManifestSnapshot>,
+        Option<String>,
+        Vec<(u16, Vec<String>)>,
+    ),
     Incompatible(FileSig),
     Unavailable,
 }
@@ -86,20 +92,30 @@ pub(super) fn open_verified_engine(
                 }
                 // Bind the minimal active cfg/feature table immediately to this engine instance so
                 // subsequent edits remain isolated even if another client overwrites `.rsym/plan.json`.
-                let manifest_snap = if let Some(vp) = plan {
+                let (manifest_snap, host_cfg_raw, ws_crate_features) = if let Some(vp) = plan {
                     let snap = vp.ws_manifest_snapshot.clone();
+                    let hcfg = vp.host_cfg_raw.clone();
+                    let feats = vp.ws_crate_features.clone();
                     attach_verified_world_plan(&eng, vp, cargo_cfg);
-                    snap
+                    (snap, hcfg, feats)
                 } else if let Some(vp) =
                     rsym_index::read_verified_world_plan_for_sig(world_path, world_sig)
                 {
                     let snap = vp.ws_manifest_snapshot.clone();
+                    let hcfg = vp.host_cfg_raw.clone();
+                    let feats = vp.ws_crate_features.clone();
                     attach_verified_world_plan(&eng, vp, cargo_cfg);
-                    snap
+                    (snap, hcfg, feats)
                 } else {
-                    Vec::new()
+                    (Vec::new(), None, Vec::new())
                 };
-                return VerifiedOpen::Loaded(Arc::new(eng), world_sig, manifest_snap);
+                return VerifiedOpen::Loaded(
+                    Arc::new(eng),
+                    world_sig,
+                    manifest_snap,
+                    host_cfg_raw,
+                    ws_crate_features,
+                );
             }
             rsym_index::WorldIdentityCheck::Incompatible { world_sig } => {
                 return VerifiedOpen::Incompatible(world_sig);
@@ -117,6 +133,8 @@ pub(super) struct VerifiedPublishedWorld {
     pub(super) world_sig: FileSig,
     pub(super) ws_manifest_snapshot: Vec<WsCrateManifestSnapshot>,
     pub(super) verified_file_sigs: Option<Vec<(PathBuf, FileSig)>>,
+    pub(super) host_cfg_raw: Option<String>,
+    pub(super) ws_crate_features: Vec<(u16, Vec<String>)>,
 }
 
 /// Unified verified-open routine for ALL post-index publication paths (in-process fast-only,
@@ -142,12 +160,16 @@ pub(super) fn open_engine_for_published_report(
         } else {
             vp.ws_manifest_snapshot.clone()
         };
+        let host_cfg_raw = vp.host_cfg_raw.clone();
+        let ws_crate_features = vp.ws_crate_features.clone();
         attach_verified_world_plan(&eng, vp, &opts.cargo_cfg);
         return Some(VerifiedPublishedWorld {
             engine: Arc::new(eng),
             world_sig: exp_sig,
             ws_manifest_snapshot: snap,
             verified_file_sigs: report_verified_sigs,
+            host_cfg_raw,
+            ws_crate_features,
         });
     }
 
@@ -158,7 +180,7 @@ pub(super) fn open_engine_for_published_report(
         opts.allow_proc_macros,
         &opts.cargo_cfg,
     ) {
-        VerifiedOpen::Loaded(eng, actual_sig, snap) => {
+        VerifiedOpen::Loaded(eng, actual_sig, snap, host_cfg_raw, ws_crate_features) => {
             let same_gen = expected_sig == Some(actual_sig);
             Some(VerifiedPublishedWorld {
                 engine: eng,
@@ -169,6 +191,8 @@ pub(super) fn open_engine_for_published_report(
                     snap
                 },
                 verified_file_sigs: if same_gen { report_verified_sigs } else { None },
+                host_cfg_raw,
+                ws_crate_features,
             })
         }
         _ => None,
@@ -240,7 +264,7 @@ pub(super) fn maybe_reload_external_world(state: &mut ServerState) -> Option<Arc
         state.allow_proc_macros,
         &state.cargo_cfg,
     ) {
-        VerifiedOpen::Loaded(new_engine, sig, manifest_snap) => {
+        VerifiedOpen::Loaded(new_engine, sig, manifest_snap, host_cfg_raw, ws_crate_features) => {
             if !compat.status.is_fresh()
                 && !rsym_index::world_required_shards_valid(new_engine.world())
             {
@@ -260,6 +284,17 @@ pub(super) fn maybe_reload_external_world(state: &mut ServerState) -> Option<Arc
                 return None;
             }
             let non_ws_dirs = non_workspace_crate_dirs(new_engine.world());
+            state.effective_cargo_cfg.apply_indexed_world(
+                new_engine.world(),
+                host_cfg_raw,
+                ws_crate_features,
+            );
+            state.active_cfg = state
+                .effective_cargo_cfg
+                .build_in_process_cfg(&state.ws_root);
+            state
+                .diag_runner
+                .set_effective_cargo_cfg(state.effective_cargo_cfg.clone());
             let old_engine = state.engine.replace(new_engine);
             let had_degraded = state.active_degraded_world.is_some();
             state.engine_state = EngineState::Full;
@@ -300,6 +335,7 @@ pub(super) fn prune_observed_disk_changes(state: &mut ServerState) {
 /// Capture document versions ONLY for open files whose live buffer matches disk (clean or just
 /// saved), so stale disk-based Cargo diagnostics are NEVER falsely treated as matching an unsaved
 /// dirty buffer when another file is saved.
+#[cfg(test)]
 pub(super) fn capture_cargo_diag_doc_versions(state: &ServerState) -> FxHashMap<PathBuf, u64> {
     let mut versions = FxHashMap::default();
     for (key, doc) in &state.docs {
@@ -310,6 +346,24 @@ pub(super) fn capture_cargo_diag_doc_versions(state: &ServerState) -> FxHashMap<
         }
     }
     versions
+}
+
+/// Capture both server monotonic versions and client LSP versions for clean/disk-matching open
+/// files in a single pass (only called when Cargo diagnostics are enabled!).
+pub(super) fn capture_cargo_diag_doc_state(
+    state: &ServerState,
+) -> (FxHashMap<PathBuf, u64>, FxHashMap<PathBuf, Option<i32>>) {
+    let mut doc_versions = FxHashMap::default();
+    let mut client_versions = FxHashMap::default();
+    for (key, doc) in &state.docs {
+        if !doc.is_dirty || file_matches_text(&doc.path, &doc.text) {
+            if let Some(&ver) = state.doc_versions.get(key) {
+                doc_versions.insert(key.clone(), ver);
+            }
+            client_versions.insert(key.clone(), state.client_versions.get(key).copied());
+        }
+    }
+    (doc_versions, client_versions)
 }
 
 pub(super) fn reconcile_docs_after_world_swap(state: &mut ServerState) {
@@ -356,11 +410,14 @@ pub(super) fn reconcile_clean_docs_without_world_swap(state: &mut ServerState) {
 /// `selectionRange`, `matchingBrace`, `openCargoToml`, `runnables`, `codeLens`).
 pub(super) fn build_text_snapshot(state: &ServerState) -> QuerySnapshot {
     QuerySnapshot {
+        root_id: state.root_id,
         ws_root: Arc::clone(&state.ws_root),
         world_path: Arc::new(state.world_path.clone()),
         world_file_sig: state.world_file_sig,
         cargo_cfg: Arc::new(state.cargo_cfg.clone()),
+        effective_cargo_cfg: Arc::new(state.effective_cargo_cfg.clone()),
         engine: None,
+        extra_workspace_engines: Vec::new(),
         world_gen: state.world_gen,
         overlay_gen: state.overlay_gen,
         inlay_hints_enabled: state.inlay_hints_enabled,
@@ -368,7 +425,7 @@ pub(super) fn build_text_snapshot(state: &ServerState) -> QuerySnapshot {
         outline_active_only: state.outline_active_only,
         max_references: state.max_references,
         max_incoming_calls: state.max_incoming_calls,
-        client_caps: state.client_caps,
+        client_caps: state.client_caps.clone(),
         active_cfg: Arc::clone(&state.active_cfg),
         dirty_overlay: Arc::clone(&state.dirty_overlay),
         pending_dirty_docs: Arc::new(Vec::new()),
@@ -376,6 +433,8 @@ pub(super) fn build_text_snapshot(state: &ServerState) -> QuerySnapshot {
         doc_versions: Arc::clone(&state.doc_versions),
         client_versions: Arc::clone(&state.client_versions),
         compiler_quick_fixes: Arc::clone(&state.compiler_quick_fixes),
+        compiler_quick_fix_bindings: Arc::clone(&state.compiler_quick_fix_bindings),
+        inactive_cfg_files: Arc::clone(&state.inactive_cfg_files),
         stale_disk_files: Arc::clone(&state.stale_disk_files),
         stale_crate_dirs: Arc::clone(&state.stale_crate_dirs),
     }
@@ -406,11 +465,14 @@ pub(super) fn build_lightweight_query_snapshot(state: &mut ServerState) -> Query
     }
 
     QuerySnapshot {
+        root_id: state.root_id,
         ws_root: Arc::clone(&state.ws_root),
         world_path: Arc::new(state.world_path.clone()),
         world_file_sig: state.world_file_sig,
         cargo_cfg: Arc::new(state.cargo_cfg.clone()),
+        effective_cargo_cfg: Arc::new(state.effective_cargo_cfg.clone()),
         engine: state.engine.as_ref().map(Arc::clone),
+        extra_workspace_engines: Vec::new(),
         world_gen: state.world_gen,
         overlay_gen: state.overlay_gen,
         inlay_hints_enabled: state.inlay_hints_enabled,
@@ -418,7 +480,7 @@ pub(super) fn build_lightweight_query_snapshot(state: &mut ServerState) -> Query
         outline_active_only: state.outline_active_only,
         max_references: state.max_references,
         max_incoming_calls: state.max_incoming_calls,
-        client_caps: state.client_caps,
+        client_caps: state.client_caps.clone(),
         active_cfg: Arc::clone(&state.active_cfg),
         dirty_overlay: Arc::new(DirtyOverlay::new()),
         pending_dirty_docs: Arc::clone(&state.dirty_docs_snapshot),
@@ -426,6 +488,8 @@ pub(super) fn build_lightweight_query_snapshot(state: &mut ServerState) -> Query
         doc_versions: Arc::clone(&state.doc_versions),
         client_versions: Arc::clone(&state.client_versions),
         compiler_quick_fixes: Arc::clone(&state.compiler_quick_fixes),
+        compiler_quick_fix_bindings: Arc::clone(&state.compiler_quick_fix_bindings),
+        inactive_cfg_files: Arc::clone(&state.inactive_cfg_files),
         stale_disk_files: Arc::clone(&state.stale_disk_files),
         stale_crate_dirs: Arc::clone(&state.stale_crate_dirs),
     }
@@ -492,11 +556,14 @@ pub(super) fn build_query_snapshot(state: &mut ServerState) -> QuerySnapshot {
     }
 
     QuerySnapshot {
+        root_id: state.root_id,
         ws_root: Arc::clone(&state.ws_root),
         world_path: Arc::new(state.world_path.clone()),
         world_file_sig: state.world_file_sig,
         cargo_cfg: Arc::new(state.cargo_cfg.clone()),
+        effective_cargo_cfg: Arc::new(state.effective_cargo_cfg.clone()),
         engine: state.engine.as_ref().map(Arc::clone),
+        extra_workspace_engines: Vec::new(),
         world_gen: state.world_gen,
         overlay_gen: state.overlay_gen,
         inlay_hints_enabled: state.inlay_hints_enabled,
@@ -504,7 +571,7 @@ pub(super) fn build_query_snapshot(state: &mut ServerState) -> QuerySnapshot {
         outline_active_only: state.outline_active_only,
         max_references: state.max_references,
         max_incoming_calls: state.max_incoming_calls,
-        client_caps: state.client_caps,
+        client_caps: state.client_caps.clone(),
         active_cfg: Arc::clone(&state.active_cfg),
         dirty_overlay: Arc::clone(&state.dirty_overlay),
         pending_dirty_docs: Arc::new(Vec::new()),
@@ -512,6 +579,8 @@ pub(super) fn build_query_snapshot(state: &mut ServerState) -> QuerySnapshot {
         doc_versions: Arc::clone(&state.doc_versions),
         client_versions: Arc::clone(&state.client_versions),
         compiler_quick_fixes: Arc::clone(&state.compiler_quick_fixes),
+        compiler_quick_fix_bindings: Arc::clone(&state.compiler_quick_fix_bindings),
+        inactive_cfg_files: Arc::clone(&state.inactive_cfg_files),
         stale_disk_files: Arc::clone(&state.stale_disk_files),
         stale_crate_dirs: Arc::clone(&state.stale_crate_dirs),
     }
@@ -524,6 +593,12 @@ pub(super) fn build_capabilities(inlay_hints: bool) -> Value {
             "openClose": true,
             "change": 2,
             "save": { "includeText": false }
+        },
+        "workspace": {
+            "workspaceFolders": {
+                "supported": true,
+                "changeNotifications": true
+            }
         },
         "definitionProvider": true,
         "declarationProvider": true,
@@ -564,7 +639,7 @@ pub(super) fn build_capabilities(inlay_hints: bool) -> Value {
             json!(false)
         },
         "executeCommandProvider": {
-            "commands": [CMD_RETRY_INDEX, CMD_RELOAD_WORKSPACE]
+            "commands": [CMD_RETRY_INDEX, CMD_RELOAD_WORKSPACE, CMD_ENABLE_FEATURE]
         },
         "experimental": {
             "hoverRange": true,
@@ -578,17 +653,9 @@ pub(super) fn build_capabilities(inlay_hints: bool) -> Value {
     })
 }
 
+#[cfg(test)]
 pub(super) fn build_in_process_cfg(cargo_cfg: &CargoConfig) -> Arc<CfgOptions> {
-    let base = match cargo_cfg.target.as_deref() {
-        Some(triple) => CfgOptions::target_fallback(triple),
-        None => CfgOptions::host_fallback(),
-    };
-    let feats: &[String] = if cargo_cfg.is_auto_features() {
-        &[]
-    } else {
-        &cargo_cfg.features
-    };
-    Arc::new(base.with_crate_features(feats.iter().map(String::as_str), true))
+    EffectiveCargoConfig::from_cargo_config_only(cargo_cfg).build_in_process_cfg(Path::new("."))
 }
 
 pub(super) fn parse_init_options(
@@ -778,6 +845,74 @@ pub(super) fn parse_limit_init_options(init_params: &Value) -> (usize, usize) {
         }
     }
     (max_refs, max_incoming)
+}
+
+/// Extract all initial workspace folder roots from `initialize` params (preserving order and
+/// client-facing un-canonicalized paths, deduplicating by canonical path).
+pub(super) fn resolve_workspace_roots(
+    init_params: &Value,
+    explicit_manifest: Option<&Path>,
+) -> io::Result<Vec<PathBuf>> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
+    if let Some(folders) = init_params
+        .get("workspaceFolders")
+        .and_then(Value::as_array)
+    {
+        for f in folders {
+            if let Some(uri) = f.get("uri").and_then(Value::as_str)
+                && let Some(p) = uri_to_path(uri)
+            {
+                let canon = canonical_key_tolerant(&p);
+                if seen.insert(canon) {
+                    roots.push(p);
+                }
+            }
+        }
+        if !roots.is_empty() {
+            return Ok(roots);
+        }
+        // Client explicitly passed empty `workspaceFolders: []` without `rootUri`/`rootPath`:
+        // still fall back to `rootUri`/`rootPath`/`explicit_manifest` if provided, else empty!
+        if init_params.get("rootUri").and_then(Value::as_str).is_none()
+            && init_params
+                .get("rootPath")
+                .and_then(Value::as_str)
+                .is_none()
+            && explicit_manifest.is_none()
+        {
+            return Ok(Vec::new());
+        }
+    }
+    let single = resolve_workspace_root(init_params, explicit_manifest)?;
+    Ok(vec![single])
+}
+
+pub(super) fn resolve_manifest_path_for_root(
+    ws_root: &Path,
+    explicit_manifest: Option<&Path>,
+) -> PathBuf {
+    match explicit_manifest {
+        Some(p) if p.is_file() => p.to_path_buf(),
+        Some(p) => {
+            let cargo = p.join("Cargo.toml");
+            if cargo.is_file() {
+                cargo
+            } else {
+                let rp = p.join("rust-project.json");
+                if rp.is_file() { rp } else { cargo }
+            }
+        }
+        None => {
+            let cargo = ws_root.join("Cargo.toml");
+            if cargo.is_file() {
+                cargo
+            } else {
+                let rp = ws_root.join("rust-project.json");
+                if rp.is_file() { rp } else { cargo }
+            }
+        }
+    }
 }
 
 pub(super) fn resolve_workspace_root(
@@ -1229,6 +1364,40 @@ pub(super) fn record_watched_file_changes(
     relevant
 }
 
+pub(super) fn enable_feature_on_root(state: &mut ServerState, feature: &str) -> bool {
+    let feat = feature.trim();
+    if feat.is_empty() {
+        return false;
+    }
+    let mut next_init = state.init_cargo_cfg.clone();
+    if next_init.is_auto_features() {
+        next_init.features.clear();
+    }
+    if feat.eq_ignore_ascii_case("all") {
+        next_init.all_features = true;
+    } else if !next_init.features.iter().any(|f| f == feat) {
+        next_init.features.push(feat.to_owned());
+    }
+    let next_init = next_init.normalized();
+    state.explicit_cargo_override = true;
+    state.init_cargo_cfg = next_init;
+    let resolved =
+        rsym_index::resolve_cargo_config_with_file(&state.ws_root, &state.init_cargo_cfg);
+    if resolved != state.cargo_cfg {
+        state.cargo_cfg = resolved;
+        state.effective_cargo_cfg =
+            EffectiveCargoConfig::from_requested(&state.ws_root, &state.cargo_cfg);
+        state.active_cfg = state
+            .effective_cargo_cfg
+            .build_in_process_cfg(&state.ws_root);
+        state
+            .diag_runner
+            .set_effective_cargo_cfg(state.effective_cargo_cfg.clone());
+        return true;
+    }
+    false
+}
+
 pub(super) fn handle_execute_command(
     connection: &Connection,
     state: &mut ServerState,
@@ -1255,6 +1424,41 @@ pub(super) fn handle_execute_command(
                 Response::new_ok(req.id, json!({ "status": "manifest_missing" }))
             }
         }
+        CMD_ENABLE_FEATURE => {
+            let feature = req
+                .params
+                .get("arguments")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() >= 2 {
+                        arr[1].as_str()
+                    } else {
+                        arr.first().and_then(Value::as_str)
+                    }
+                })
+                .unwrap_or("");
+            if feature.trim().is_empty() {
+                return Response::new_err(
+                    req.id,
+                    ErrorCode::InvalidParams as i32,
+                    "missing feature name argument".to_owned(),
+                );
+            }
+            let changed = enable_feature_on_root(state, feature);
+            if changed && state.manifest_path.is_file() {
+                state.retry_attempt = 0;
+                state.next_retry_at = None;
+                if !state.indexing_in_flight {
+                    spawn_background_index(connection, state, index_tx, false);
+                } else {
+                    state.pending_trailing_reindex = true;
+                }
+            }
+            Response::new_ok(
+                req.id,
+                json!({ "status": if changed { "scheduled" } else { "unchanged" }, "feature": feature }),
+            )
+        }
         _ => Response::new_err(
             req.id,
             ErrorCode::InvalidParams as i32,
@@ -1263,12 +1467,18 @@ pub(super) fn handle_execute_command(
     }
 }
 
+pub(super) struct IndexDoneOutcome {
+    pub(super) retired_engine: Option<Arc<NavEngine>>,
+    pub(super) effective_cfg_changed: bool,
+}
+
 pub(super) fn handle_index_done(
     connection: &Connection,
     state: &mut ServerState,
     res: Result<IndexSuccess, IndexFailure>,
-) -> Option<Arc<NavEngine>> {
+) -> IndexDoneOutcome {
     let mut retired_engine = None;
+    let mut effective_cfg_changed = false;
     match res {
         Ok(ok) if ok.completeness == IndexCompleteness::Full => {
             let same_world_hash = state.engine_state == EngineState::Full
@@ -1286,6 +1496,19 @@ pub(super) fn handle_index_done(
                 if ok.world_sig.is_some() {
                     state.world_file_sig = ok.world_sig;
                 }
+                if state.effective_cargo_cfg.apply_indexed_world(
+                    ok.engine.world(),
+                    ok.host_cfg_raw,
+                    ok.ws_crate_features,
+                ) {
+                    effective_cfg_changed = true;
+                    state
+                        .diag_runner
+                        .set_effective_cargo_cfg(state.effective_cargo_cfg.clone());
+                }
+                state.active_cfg = state
+                    .effective_cargo_cfg
+                    .build_in_process_cfg(&state.ws_root);
                 state.rejected_world_sig = None;
                 state.retry_attempt = 0;
                 state.next_retry_at = None;
@@ -1297,11 +1520,28 @@ pub(super) fn handle_index_done(
                 }
                 prune_observed_disk_changes(state);
                 reconcile_clean_docs_without_world_swap(state);
+                refresh_all_open_inactive_cfg(connection, state);
                 drop(ok.engine);
                 send_progress_end(connection, state, &ok.summary_msg);
-                return None;
+                return IndexDoneOutcome {
+                    retired_engine: None,
+                    effective_cfg_changed,
+                };
             }
             let non_ws_dirs = non_workspace_crate_dirs(ok.engine.world());
+            if state.effective_cargo_cfg.apply_indexed_world(
+                ok.engine.world(),
+                ok.host_cfg_raw,
+                ok.ws_crate_features,
+            ) {
+                effective_cfg_changed = true;
+                state
+                    .diag_runner
+                    .set_effective_cargo_cfg(state.effective_cargo_cfg.clone());
+            }
+            state.active_cfg = state
+                .effective_cargo_cfg
+                .build_in_process_cfg(&state.ws_root);
             let old_degraded = state.active_degraded_world.take();
             let old_engine = state.engine.replace(ok.engine);
             state.engine_state = EngineState::Full;
@@ -1320,6 +1560,7 @@ pub(super) fn handle_index_done(
             }
             prune_observed_disk_changes(state);
             reconcile_docs_after_world_swap(state);
+            refresh_all_open_inactive_cfg(connection, state);
             if let Some(p) = old_degraded {
                 drop(old_engine);
                 let _ = fs::remove_file(p);
@@ -1375,6 +1616,19 @@ pub(super) fn handle_index_done(
                 notify_index_status_once(connection, state, EngineState::StaleFull, cat, notice, 2);
             } else {
                 let non_ws_dirs = non_workspace_crate_dirs(ok.engine.world());
+                if state.effective_cargo_cfg.apply_indexed_world(
+                    ok.engine.world(),
+                    ok.host_cfg_raw,
+                    ok.ws_crate_features,
+                ) {
+                    effective_cfg_changed = true;
+                    state
+                        .diag_runner
+                        .set_effective_cargo_cfg(state.effective_cargo_cfg.clone());
+                }
+                state.active_cfg = state
+                    .effective_cargo_cfg
+                    .build_in_process_cfg(&state.ws_root);
                 let old_degraded = state.active_degraded_world.take();
                 let old_engine = state.engine.replace(ok.engine);
                 state.engine_state = EngineState::WorkspaceOnly;
@@ -1388,6 +1642,7 @@ pub(super) fn handle_index_done(
                 refresh_freshness_from_workspace_only(state);
                 prune_observed_disk_changes(state);
                 reconcile_docs_after_world_swap(state);
+                refresh_all_open_inactive_cfg(connection, state);
                 if let Some(p) = old_degraded {
                     drop(old_engine);
                     if state.active_degraded_world.as_ref() != Some(&p) {
@@ -1485,7 +1740,10 @@ pub(super) fn handle_index_done(
             }
         }
     }
-    retired_engine
+    IndexDoneOutcome {
+        retired_engine,
+        effective_cfg_changed,
+    }
 }
 
 pub(super) fn handle_server_request_response(state: &mut ServerState, resp: Response) {
@@ -1516,7 +1774,10 @@ pub(super) fn send_progress_begin(connection: &Connection, state: &mut ServerSta
         return;
     }
     state.progress_seq += 1;
-    let req_id = RequestId::from(format!("rsym-prog-{}", state.progress_seq));
+    let req_id = RequestId::from(format!(
+        "rsym-prog-{}-{}",
+        state.root_id, state.progress_seq
+    ));
     if state.pending_server_reqs.len() >= 128 {
         state
             .pending_server_reqs
@@ -1525,10 +1786,11 @@ pub(super) fn send_progress_begin(connection: &Connection, state: &mut ServerSta
     state
         .pending_server_reqs
         .insert(req_id.clone(), ServerRequestKind::WorkDoneProgressCreate);
+    let token = state.progress_token.as_str();
     let create_req = Request::new(
         req_id,
         "window/workDoneProgress/create".to_owned(),
-        json!({ "token": PROGRESS_TOKEN }),
+        json!({ "token": token }),
     );
     let _ = connection.sender.send(Message::Request(create_req));
     let _ = connection
@@ -1536,7 +1798,7 @@ pub(super) fn send_progress_begin(connection: &Connection, state: &mut ServerSta
         .send(Message::Notification(Notification::new(
             "$/progress".to_owned(),
             json!({
-                "token": PROGRESS_TOKEN,
+                "token": token,
                 "value": { "kind": "begin", "title": "rsym", "message": message }
             }),
         )));
@@ -1601,6 +1863,7 @@ pub(super) fn spawn_background_index(
 ) {
     state.indexing_in_flight = true;
     state.index_gen = state.index_gen.wrapping_add(1);
+    let root_id = state.root_id;
     let index_gen = state.index_gen;
     send_progress_begin(connection, state, "Indexing workspace...");
 
@@ -1616,8 +1879,14 @@ pub(super) fn spawn_background_index(
     );
     if refreshed_cfg != state.cargo_cfg {
         state.cargo_cfg = refreshed_cfg;
-        state.active_cfg = build_in_process_cfg(&state.cargo_cfg);
-        state.diag_runner.set_cargo_cfg(state.cargo_cfg.clone());
+        state.effective_cargo_cfg =
+            EffectiveCargoConfig::from_requested(&state.ws_root, &state.cargo_cfg);
+        state.active_cfg = state
+            .effective_cargo_cfg
+            .build_in_process_cfg(&state.ws_root);
+        state
+            .diag_runner
+            .set_effective_cargo_cfg(state.effective_cargo_cfg.clone());
     }
     state.include_std = refreshed_include_std;
 
@@ -1677,6 +1946,8 @@ pub(super) fn spawn_background_index(
                                     error_category: None,
                                     ws_manifest_snapshot: verified.ws_manifest_snapshot,
                                     verified_file_sigs: verified.verified_file_sigs,
+                                    host_cfg_raw: verified.host_cfg_raw,
+                                    ws_crate_features: verified.ws_crate_features,
                                     summary_msg,
                                 })
                             } else {
@@ -1701,12 +1972,17 @@ pub(super) fn spawn_background_index(
                     summary: "background indexer worker panicked".to_owned(),
                 }),
             };
-            let _ = tx.send(IndexDone { index_gen, result });
+            let _ = tx.send(IndexDone {
+                root_id,
+                index_gen,
+                result,
+            });
             release_parser_scratch();
             mimalloc_collect();
         })
     {
         let _ = tx_err.send(IndexDone {
+            root_id,
             index_gen,
             result: Err(IndexFailure {
                 category: IndexErrorCategory::Unknown,
@@ -1766,6 +2042,8 @@ pub(super) fn run_in_process_indexer(
         }
     })?;
     if report.completeness == IndexCompleteness::WorkspaceOnly {
+        let hcfg = report.host_cfg_raw.clone();
+        let ws_feats = report.ws_crate_features.clone();
         let eng = open_degraded_engine(
             &report.effective_world_path,
             report.host_cfg_raw,
@@ -1794,6 +2072,8 @@ pub(super) fn run_in_process_indexer(
             error_category: Some(cat),
             ws_manifest_snapshot: report.ws_manifest_snapshot,
             verified_file_sigs: None,
+            host_cfg_raw: hcfg,
+            ws_crate_features: ws_feats,
             summary_msg,
         });
     }
@@ -1827,6 +2107,8 @@ pub(super) fn run_in_process_indexer(
             error_category: None,
             ws_manifest_snapshot: verified.ws_manifest_snapshot,
             verified_file_sigs: verified.verified_file_sigs,
+            host_cfg_raw: verified.host_cfg_raw,
+            ws_crate_features: verified.ws_crate_features,
             summary_msg,
         }),
         None => Err(IndexFailure {
@@ -1954,6 +2236,8 @@ pub(super) fn run_isolated_indexer_child(
         let eff_path = p
             .effective_world_path
             .unwrap_or_else(|| degraded_world.to_path_buf());
+        let hcfg = p.host_cfg_raw.clone();
+        let ws_feats = p.ws_crate_features.clone();
         let eng = open_degraded_engine(
             &eff_path,
             p.host_cfg_raw,
@@ -1981,6 +2265,8 @@ pub(super) fn run_isolated_indexer_child(
             error_category: Some(cat),
             ws_manifest_snapshot: p.ws_manifest_snapshot,
             verified_file_sigs: None,
+            host_cfg_raw: hcfg,
+            ws_crate_features: ws_feats,
             summary_msg,
         });
     }
@@ -2021,6 +2307,8 @@ pub(super) fn run_isolated_indexer_child(
             error_category: None,
             ws_manifest_snapshot: verified.ws_manifest_snapshot,
             verified_file_sigs: None,
+            host_cfg_raw: verified.host_cfg_raw,
+            ws_crate_features: verified.ws_crate_features,
             summary_msg,
         }),
         None => Err(IndexFailure {
@@ -2051,7 +2339,7 @@ pub(super) fn send_progress_end(connection: &Connection, state: &ServerState, me
         .send(Message::Notification(Notification::new(
             "$/progress".to_owned(),
             json!({
-                "token": PROGRESS_TOKEN,
+                "token": state.progress_token.as_str(),
                 "value": { "kind": "end", "message": message }
             }),
         )));
@@ -2061,6 +2349,7 @@ pub(super) fn send_progress_end(connection: &Connection, state: &ServerState, me
 pub(super) struct NotificationAction {
     pub(super) reindex: bool,
     pub(super) diagnostics: bool,
+    pub(super) opened_doc_key: Option<PathBuf>,
     pub(super) closed_doc: Option<(PathBuf, String, usize)>,
     pub(super) cancel_syntax_key: Option<PathBuf>,
     pub(super) cancel_all_syntax: bool,
@@ -2227,7 +2516,10 @@ pub(super) fn handle_did_change_configuration(
         state.diag_runner.set_enabled(new_diag_enabled);
         if !new_diag_enabled {
             state.cargo_diag_doc_versions.clear();
+            state.cargo_diag_client_versions.clear();
+            state.cargo_diag_fingerprints.clear();
             state.compiler_quick_fixes = Arc::new(FxHashMap::default());
+            state.compiler_quick_fix_bindings = Arc::new(FxHashMap::default());
             for (uri, _) in state.cargo_diags.drain() {
                 if !action.republish_diag_uris.contains(&uri) {
                     action.republish_diag_uris.push(uri);
@@ -2238,6 +2530,11 @@ pub(super) fn handle_did_change_configuration(
         }
     } else if new_diag_enabled && new_check_cmd != prev_check_cmd {
         action.diagnostics = true;
+    }
+
+    // 5b. Optional idle workspace orphan GC toggle (`idleGc`).
+    if let Some(b) = opts.get("idleGc").and_then(Value::as_bool) {
+        state.idle_gc_enabled = b;
     }
 
     // 6. Proc-macros toggle (`procMacros`), honoring CLI `--no-proc-macros`.
@@ -2303,8 +2600,14 @@ pub(super) fn handle_did_change_configuration(
                 rsym_index::resolve_cargo_config_with_file(&state.ws_root, &state.init_cargo_cfg);
             if resolved != state.cargo_cfg {
                 state.cargo_cfg = resolved;
-                state.active_cfg = build_in_process_cfg(&state.cargo_cfg);
-                state.diag_runner.set_cargo_cfg(state.cargo_cfg.clone());
+                state.effective_cargo_cfg =
+                    EffectiveCargoConfig::from_requested(&state.ws_root, &state.cargo_cfg);
+                state.active_cfg = state
+                    .effective_cargo_cfg
+                    .build_in_process_cfg(&state.ws_root);
+                state
+                    .diag_runner
+                    .set_effective_cargo_cfg(state.effective_cargo_cfg.clone());
                 action.reindex = true;
                 if state.diag_runner.is_enabled() {
                     action.diagnostics = true;
@@ -2358,7 +2661,7 @@ pub(super) fn handle_notification(
                 }
                 state.uri_to_key.insert(uri.clone(), key.clone());
                 state.docs.insert(
-                    key,
+                    key.clone(),
                     OpenDocument {
                         uri,
                         path,
@@ -2371,6 +2674,10 @@ pub(super) fn handle_notification(
                 if is_dirty {
                     state.dirty_overlay_stale = true;
                 }
+                return NotificationAction {
+                    opened_doc_key: Some(key),
+                    ..NotificationAction::default()
+                };
             }
             NotificationAction::default()
         }
@@ -2563,6 +2870,8 @@ pub(super) fn handle_notification(
                     .or_else(|| uri_to_path(&uri).map(|path| canonical_key(&path)));
                 if let Some(key) = key_opt {
                     state.syntax_rt.remove_doc(&key);
+                    state.inactive_cfg_logged.remove(&key);
+                    Arc::make_mut(&mut state.inactive_cfg_files).remove(&key);
                     Arc::make_mut(&mut state.open_texts).remove(&key);
                     Arc::make_mut(&mut state.doc_versions).remove(&key);
                     Arc::make_mut(&mut state.client_versions).remove(&key);
@@ -2623,4 +2932,260 @@ pub(super) fn handle_notification(
         "workspace/didChangeConfiguration" => handle_did_change_configuration(state, not.params),
         _ => NotificationAction::default(),
     }
+}
+
+/// Rate-limited `stat(2)`-only fallback source-signature recheck used ONLY when the client
+/// declined or does not support dynamic `workspace/didChangeWatchedFiles` registration.
+/// Detects external agent edits to manifests and indexed `.rs` files without full file reads.
+pub(super) fn poll_fallback_watched_files(state: &mut ServerState) -> bool {
+    if state.indexing_in_flight || !state.manifest_path.is_file() {
+        return false;
+    }
+    let interval_ms = std::env::var("RSYM_FALLBACK_POLL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let interval = interval_ms
+        .map(Duration::from_millis)
+        .unwrap_or(FALLBACK_WATCHER_RECHECK_INTERVAL);
+    if state.last_fallback_sig_check.elapsed() < interval {
+        return false;
+    }
+    state.last_fallback_sig_check = Instant::now();
+
+    let mut changed = false;
+
+    // 1. Check key workspace manifest & config files.
+    for rel in [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".rsym.toml",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "rust-project.json",
+    ] {
+        let p = state.ws_root.join(rel);
+        let key = canonical_key_tolerant(&p);
+        let cur_sig = stat_file_sig(&key);
+        let recorded = state.indexed_file_sigs.get(&key).copied();
+        if let Some(rec) = recorded {
+            if cur_sig != Some(rec) && state.observed_disk_changes.get(&key).copied() != cur_sig {
+                changed = true;
+                if let Some(sig) = cur_sig {
+                    state.observed_disk_changes.insert(key, sig);
+                } else {
+                    state.observed_disk_changes.remove(&key);
+                }
+            }
+        } else if let Some(sig) = cur_sig
+            && matches!(rel, ".rsym.toml" | "rust-toolchain" | "rust-toolchain.toml")
+            && state.observed_disk_changes.get(&key).copied() != Some(sig)
+        {
+            // Newly appeared config/toolchain file.
+            state.observed_disk_changes.insert(key, sig);
+            changed = true;
+        }
+    }
+
+    // 2. Check indexed `.rs` / path-dep files via fast `stat(2)` only (zero file reads).
+    let mut newly_stale: Vec<PathBuf> = Vec::new();
+    for (key, &rec_sig) in &state.indexed_file_sigs {
+        let cur_sig = stat_file_sig(key);
+        if cur_sig == Some(rec_sig) {
+            continue;
+        }
+        if cur_sig.is_some() && state.observed_disk_changes.get(key).copied() == cur_sig {
+            continue;
+        }
+        changed = true;
+        if let Some(sig) = cur_sig {
+            state.observed_disk_changes.insert(key.clone(), sig);
+        } else {
+            state.observed_disk_changes.remove(key);
+        }
+        if is_rust_source_path(key) {
+            newly_stale.push(key.clone());
+        } else if key.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
+            && let Some(parent) = key.parent()
+        {
+            let dir_key = canonical_key_tolerant(parent);
+            if state.non_ws_crate_dirs.contains(&dir_key) {
+                let stale_dirs = Arc::make_mut(&mut state.stale_crate_dirs);
+                if !stale_dirs.contains(&dir_key) {
+                    stale_dirs.push(dir_key);
+                }
+            }
+        }
+    }
+    if !newly_stale.is_empty() {
+        let stale = Arc::make_mut(&mut state.stale_disk_files);
+        for key in newly_stale {
+            stale.insert(key);
+        }
+    }
+
+    changed
+}
+
+/// Summary of safe idle workspace-local orphan cleanup inside the current version dir.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IdleGcReport {
+    pub(super) orphan_shards_removed: usize,
+    pub(super) orphan_locks_removed: usize,
+    pub(super) orphan_degraded_removed: usize,
+}
+
+/// Strictly workspace-local, version-dir-scoped orphan shard/lock cleanup executed on the LSP
+/// idle reclaim timer.
+///
+/// Safety invariants:
+/// - Operates STRICTLY inside `world_path`'s parent directory (e.g. `<ws>/.rsym/f1-s1/`).
+/// - NEVER touches active `world.ridx`, Windows snapshot pointers (`world.*.snap.ridx`),
+///   any shard referenced by `world.ridx`, `plan.json`/`plan.bin`, `world.ridx.stamp`,
+///   `index.lock`, `config-state.json`, other version directories (`f*-s*`), or global CAS!
+/// - NEVER removes any file newer than `min_age_secs` (default 600s).
+/// - NEVER removes any held `.lock` file (verified via non-blocking exclusive `File::try_lock()`).
+/// - Fails closed (deletes nothing) if `world.ridx` cannot be opened/validated cleanly.
+pub(super) fn run_safe_idle_workspace_orphan_gc(
+    world_path: &Path,
+    active_degraded: Option<&Path>,
+    min_age_secs: u64,
+) -> IdleGcReport {
+    let mut report = IdleGcReport::default();
+    let Some(active_world_dir) = world_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+    else {
+        return report;
+    };
+    let Ok(world) = rsym_store::MmapWorld::open(world_path) else {
+        // Fail closed: if active world.ridx is missing or unreadable, never prune shards!
+        return report;
+    };
+    let now = std::time::SystemTime::now();
+    let age_secs = |md: &fs::Metadata| -> u64 {
+        md.modified()
+            .ok()
+            .and_then(|mt| now.duration_since(mt).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+
+    let mut protected_shards: FxHashSet<String> =
+        FxHashSet::with_capacity_and_hasher(world.crates().len(), Default::default());
+    for c in world.crates() {
+        let mut hex = String::with_capacity(69);
+        for b in c.crate_blake3 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex.push_str(".ridx");
+        protected_shards.insert(hex);
+    }
+
+    // 1. Prune strictly unreferenced old `.ridx` and orphan `.tmp` files in `<active_world_dir>/shards/`.
+    let ws_shards_dir = active_world_dir.join("shards");
+    if let Ok(rd) = fs::read_dir(&ws_shards_dir) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            let is_ridx = name.ends_with(".ridx");
+            let is_tmp = name.ends_with(".tmp");
+            if !is_ridx && !is_tmp {
+                continue;
+            }
+            if is_ridx && protected_shards.contains(name) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if age_secs(&md) < min_age_secs {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                report.orphan_shards_removed += 1;
+            }
+        }
+    }
+
+    // 2. Prune strictly unheld, old `.lock` files in `<active_world_dir>/shards/.locks/`.
+    let locks_dir = ws_shards_dir.join(".locks");
+    if let Ok(rd) = fs::read_dir(&locks_dir) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name();
+            if !fname.to_str().is_some_and(|n| n.ends_with(".lock")) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if age_secs(&md) < min_age_secs {
+                continue;
+            }
+            let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            if file.try_lock().is_err() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                drop(file);
+                if fs::remove_file(&path).is_ok() {
+                    report.orphan_locks_removed += 1;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if fs::remove_file(&path).is_ok() {
+                    report.orphan_locks_removed += 1;
+                }
+                drop(file);
+            }
+        }
+    }
+
+    // 3. Prune old orphan `degraded-*.ridx` files inside `<active_world_dir>/` (never touching
+    //    `active_degraded`, `world.ridx`, or `world.*.snap.ridx`).
+    let active_deg_canon = active_degraded.map(canonical_key_tolerant);
+    if let Ok(rd) = fs::read_dir(active_world_dir) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if !(name.starts_with("degraded-") && name.ends_with(".ridx")) {
+                continue;
+            }
+            let path = entry.path();
+            if active_deg_canon.as_ref() == Some(&canonical_key_tolerant(&path)) {
+                continue;
+            }
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if age_secs(&md) < min_age_secs {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                report.orphan_degraded_removed += 1;
+            }
+        }
+    }
+
+    report
 }

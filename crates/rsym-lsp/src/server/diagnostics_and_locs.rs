@@ -2,6 +2,271 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QuickFixDocBinding {
+    pub(super) doc_version: u64,
+    pub(super) client_version: Option<i32>,
+}
+
+/// Metadata for an open `.rs` file that is currently inactive under the workspace's active
+/// Cargo target / feature configuration (e.g. behind `#[cfg(feature = "gpu")]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InactiveCfgInfo {
+    pub(super) crate_name: String,
+    pub(super) cfg_expr: String,
+    pub(super) gating_features: Vec<String>,
+}
+
+/// Extract feature names from `feature = "..."` clauses inside a `cfg(...)` expression string.
+pub(super) fn extract_cfg_feature_names(cfg_expr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = cfg_expr;
+    while let Some(pos) = rest.find("feature") {
+        // Ensure `feature` is a whole identifier (not `my_feature` or `features`).
+        let before_ok = pos == 0
+            || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && rest.as_bytes()[pos - 1] != b'_';
+        let after_ident = &rest[pos + "feature".len()..];
+        if before_ok {
+            let trimmed = after_ident.trim_start();
+            if let Some(after_eq) = trimmed.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if let Some(after_quote) = after_eq.strip_prefix('"')
+                    && let Some(end_q) = after_quote.find('"')
+                {
+                    let feat = &after_quote[..end_q];
+                    if !feat.is_empty() && !out.iter().any(|x| x == feat) {
+                        out.push(feat.to_owned());
+                    }
+                    rest = &after_quote[end_q + 1..];
+                    continue;
+                }
+            }
+        }
+        rest = after_ident;
+    }
+    out
+}
+
+/// Inspect the indexed workspace engine to determine if canonical file path `key` is completely
+/// inactive under the active `#[cfg(...)]` / feature set, returning the exact gating cfg expression
+/// and any feature names that gate it.
+pub(super) fn detect_inactive_cfg_for_file(
+    engine: &NavEngine,
+    key: &Path,
+) -> Option<InactiveCfgInfo> {
+    let world = engine.world();
+    let num_ws = world.header().num_ws_crates as usize;
+    let mut inactive_match: Option<InactiveCfgInfo> = None;
+
+    for cid_usize in 0..num_ws {
+        let cid = cid_usize as u16;
+        let Some(shard) = engine.cache().get_shard(cid) else {
+            continue;
+        };
+        let view = shard.view();
+        let files = view.files();
+        let defs = view.defs();
+        let root_cfg_id = files
+            .first()
+            .map_or(0u16, |rf| (rf.file_flags >> 16) as u16);
+        let root_active = world.is_cfg_active(cid, root_cfg_id);
+
+        for (fid, f) in files.iter().enumerate() {
+            let fp = view.file_path(fid as u16);
+            if fp.is_empty() {
+                continue;
+            }
+            if canonical_key_tolerant(Path::new(fp)) != key {
+                continue;
+            }
+            if (f.file_flags & rsym_store::FILE_FLAG_UNATTACHED) != 0 {
+                continue;
+            }
+
+            let mut blocking_exprs: Vec<String> = Vec::new();
+            let push_cfg = |expr: &str, out: &mut Vec<String>| {
+                let t = expr.trim();
+                if !t.is_empty() && !out.iter().any(|x| x == t) {
+                    out.push(t.to_owned());
+                }
+            };
+
+            if !root_active {
+                push_cfg(view.cfg_expr(root_cfg_id), &mut blocking_exprs);
+            }
+            let file_cfg_id = (f.file_flags >> 16) as u16;
+            if !world.is_cfg_active(cid, file_cfg_id) {
+                push_cfg(view.cfg_expr(file_cfg_id), &mut blocking_exprs);
+            }
+
+            let mut cur_mod = f.parent_mod_def;
+            let mut hops = 0u8;
+            while cur_mod != u32::MAX && hops < 16 {
+                let Some(mdef) = defs.get(cur_mod as usize) else {
+                    break;
+                };
+                let (mdef_cfg_id, _) = view.def_sig(mdef);
+                if !world.is_cfg_active(cid, mdef_cfg_id) {
+                    push_cfg(view.cfg_expr(mdef_cfg_id), &mut blocking_exprs);
+                }
+                if let Some(mf) = files.get(mdef.file_id as usize) {
+                    let mf_cfg_id = (mf.file_flags >> 16) as u16;
+                    if !world.is_cfg_active(cid, mf_cfg_id) {
+                        push_cfg(view.cfg_expr(mf_cfg_id), &mut blocking_exprs);
+                    }
+                    if mf.parent_mod_def == cur_mod {
+                        break;
+                    }
+                    cur_mod = mf.parent_mod_def;
+                } else {
+                    break;
+                }
+                hops += 1;
+            }
+
+            if blocking_exprs.is_empty() {
+                // Active in at least one workspace crate target -> file is active!
+                return None;
+            }
+            if inactive_match.is_none() {
+                let cfg_expr = blocking_exprs.join("; ");
+                let gating_features = extract_cfg_feature_names(&cfg_expr);
+                inactive_match = Some(InactiveCfgInfo {
+                    crate_name: world.crate_name(cid).to_owned(),
+                    cfg_expr,
+                    gating_features,
+                });
+            }
+        }
+    }
+
+    inactive_match
+}
+
+pub(super) fn build_inactive_cfg_hint_diagnostic(info: &InactiveCfgInfo) -> Diagnostic {
+    let hint_tail = if !info.gating_features.is_empty() {
+        let feat_list = info
+            .gating_features
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Enable feature {feat_list} via Quick Fix, editor `rsym.cargo.features`, or `.rsym.toml` to activate symbols."
+        )
+    } else {
+        "Configure `cargo.target` or `cargo.features` in `.rsym.toml` or editor settings to activate symbols."
+            .to_owned()
+    };
+    Diagnostic {
+        range: Range {
+            start: Position {
+                line: 0,
+                character: 0,
+            },
+            end: Position {
+                line: 0,
+                character: 0,
+            },
+        },
+        severity: 4, // Hint (non-intrusive)
+        code: Some("inactive-cfg".to_owned()),
+        source: "rsym",
+        message: format!(
+            "File is inactive under the current Cargo config in crate `{}` (gated by `#[cfg({})]`). {hint_tail}",
+            info.crate_name, info.cfg_expr
+        ),
+        related_information: Vec::new(),
+        data: None,
+    }
+}
+
+/// Recompute `#[cfg]`-inactive status for a single open document, updating `inactive_cfg_files`
+/// and `inactive_cfg_diags` and returning `(changed, optional_one_time_log_message)`.
+pub(super) fn refresh_inactive_cfg_for_doc(
+    state: &mut ServerState,
+    key: &Path,
+) -> (bool, Option<String>) {
+    let Some(doc) = state.docs.get(key) else {
+        let removed_file = Arc::make_mut(&mut state.inactive_cfg_files)
+            .remove(key)
+            .is_some();
+        state.inactive_cfg_logged.remove(key);
+        return (removed_file, None);
+    };
+    let uri = doc.uri.clone();
+    if !is_rust_source_path(&doc.path) {
+        let removed = state.inactive_cfg_diags.remove(&uri).is_some()
+            | Arc::make_mut(&mut state.inactive_cfg_files)
+                .remove(key)
+                .is_some();
+        return (removed, None);
+    }
+    let next_info = state
+        .engine
+        .as_deref()
+        .and_then(|eng| detect_inactive_cfg_for_file(eng, key));
+    match next_info {
+        Some(info) => {
+            let prev_same = state.inactive_cfg_files.get(key) == Some(&info);
+            if prev_same && state.inactive_cfg_diags.contains_key(&uri) {
+                return (false, None);
+            }
+            let log_msg = if state.inactive_cfg_logged.get(key).map(String::as_str)
+                != Some(info.cfg_expr.as_str())
+            {
+                state
+                    .inactive_cfg_logged
+                    .insert(key.to_path_buf(), info.cfg_expr.clone());
+                Some(format!(
+                    "rsym: {} is inactive under the current Cargo config in crate `{}` (gated by #[cfg({})])",
+                    doc.path.display(),
+                    info.crate_name,
+                    info.cfg_expr
+                ))
+            } else {
+                None
+            };
+            let diag = build_inactive_cfg_hint_diagnostic(&info);
+            state.inactive_cfg_diags.insert(uri, vec![diag]);
+            Arc::make_mut(&mut state.inactive_cfg_files).insert(key.to_path_buf(), info);
+            (true, log_msg)
+        }
+        None => {
+            let removed_diag = state.inactive_cfg_diags.remove(&uri).is_some();
+            let removed_info = Arc::make_mut(&mut state.inactive_cfg_files)
+                .remove(key)
+                .is_some();
+            state.inactive_cfg_logged.remove(key);
+            (removed_diag || removed_info, None)
+        }
+    }
+}
+
+/// Refresh `#[cfg]`-inactive hints for all currently open documents (e.g. after world swap).
+pub(super) fn refresh_all_open_inactive_cfg(connection: &Connection, state: &mut ServerState) {
+    let keys: Vec<(PathBuf, String)> = state
+        .docs
+        .iter()
+        .map(|(k, d)| (k.clone(), d.uri.clone()))
+        .collect();
+    for (key, uri) in keys {
+        let (changed, log_msg) = refresh_inactive_cfg_for_doc(state, &key);
+        if changed {
+            publish_effective_for_uri(connection, state, &uri);
+        }
+        if let Some(msg) = log_msg {
+            let _ = connection
+                .sender
+                .send(Message::Notification(Notification::new(
+                    "window/logMessage".to_owned(),
+                    json!({ "type": 3, "message": msg }),
+                )));
+        }
+    }
+}
+
 pub(super) fn compute_syntax_diagnostics(src: &str, edition: Edition) -> Vec<Diagnostic> {
     let raw = rsym_resolve::syntax_diagnostics_in_source(src, edition, MAX_SYNTAX_DIAGS_PER_FILE);
     if raw.is_empty() {
@@ -84,6 +349,7 @@ pub(super) fn dispatch_due_syntax_checks(
             prev.store(true, Ordering::Relaxed);
         }
         scheduler.push_syntax_check(SyntaxCheckTask {
+            root_id: state.root_id,
             key,
             uri: entry.uri,
             doc_ver,
@@ -95,16 +361,45 @@ pub(super) fn dispatch_due_syntax_checks(
     }
 }
 
-pub(super) fn effective_diagnostics_for_uri<'a>(
-    state: &'a ServerState,
-    uri: &str,
-) -> &'a [Diagnostic] {
+pub(super) fn is_cargo_diag_stale_for_open_doc(state: &ServerState, uri: &str) -> bool {
+    let Some(p) = uri_to_path(uri) else {
+        return false;
+    };
+    let key = canonical_key(&p);
+    let Some(doc) = state.docs.get(&key) else {
+        return false;
+    };
+    let cur_ver = state.doc_versions.get(&key).copied().unwrap_or(0);
+    let cargo_ver = state
+        .cargo_diag_doc_versions
+        .get(&key)
+        .copied()
+        .unwrap_or(0);
+    if doc.is_dirty && cur_ver != cargo_ver {
+        return true;
+    }
+    if let Some(&recorded_fp) = state.cargo_diag_fingerprints.get(uri)
+        && recorded_fp != (0, 0)
+        && (doc.text.len(), hash64_str(&doc.text)) != recorded_fp
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn effective_diagnostics_for_uri(state: &ServerState, uri: &str) -> Vec<Diagnostic> {
     let syntax = state
         .syntax_diags
         .get(uri)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let cargo = state.cargo_diags.get(uri).map(Vec::as_slice).unwrap_or(&[]);
+    let inactive = state
+        .inactive_cfg_diags
+        .get(uri)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
     let doc_state = uri_to_path(uri).and_then(|p| {
         let key = canonical_key(&p);
         let doc = state.docs.get(&key)?;
@@ -114,12 +409,18 @@ pub(super) fn effective_diagnostics_for_uri<'a>(
             .get(&key)
             .copied()
             .unwrap_or(0);
-        Some((doc.is_dirty, cur_ver != cargo_ver))
+        let fp_stale = state
+            .cargo_diag_fingerprints
+            .get(uri)
+            .copied()
+            .is_some_and(|fp| fp != (0, 0) && (doc.text.len(), hash64_str(&doc.text)) != fp);
+        Some((doc.is_dirty, cur_ver != cargo_ver || fp_stale))
     });
-    match doc_state {
-        Some((true, true)) => {
-            // Document is dirty and its content changed after the active Cargo run started:
-            // suppress stale Cargo diagnostics so outdated squiggles do not flash on edited text.
+    let primary = match doc_state {
+        Some((_, true)) => {
+            // Document content changed after the active Cargo run analyzed it (either unsaved
+            // dirty edit or saved before a new Cargo run completed): suppress stale Cargo
+            // diagnostics so outdated squiggles do not flash or hide valid syntax errors.
             syntax
         }
         Some((true, false)) => {
@@ -136,7 +437,14 @@ pub(super) fn effective_diagnostics_for_uri<'a>(
                 syntax
             }
         }
+    };
+    if inactive.is_empty() {
+        return primary.to_vec();
     }
+    let mut combined = Vec::with_capacity(primary.len() + inactive.len());
+    combined.extend_from_slice(primary);
+    combined.extend_from_slice(inactive);
+    combined
 }
 
 pub(super) fn publish_effective_for_uri(
@@ -144,7 +452,7 @@ pub(super) fn publish_effective_for_uri(
     state: &mut ServerState,
     uri: &str,
 ) {
-    let eff = effective_diagnostics_for_uri(state, uri).to_vec();
+    let eff = effective_diagnostics_for_uri(state, uri);
     if eff.is_empty() {
         if state.diag_uris.remove(uri) {
             let _ = connection
@@ -179,8 +487,23 @@ pub(super) fn handle_syntax_check_result(
     let Some(doc) = state.docs.get(&res.key) else {
         return;
     };
+    if doc.uri != res.uri {
+        return;
+    }
     let cur_ver = state.doc_versions.get(&res.key).copied().unwrap_or(0);
-    if cur_ver != res.doc_ver || doc.uri != res.uri {
+    // Accept the syntax result if EITHER the monotonic doc_ver still matches OR the live
+    // document content & edition still match `res.content_sig`. This closes the `didSave` vs
+    // index-publication race where `reconcile_docs_after_world_swap` resets `doc_versions[key]`
+    // back to 0 (clean) while a syntax check dispatched for the saved content is still in flight!
+    let cur_edition = state
+        .engine
+        .as_ref()
+        .map_or(Edition::Edition2021, |eng| eng.file_edition(&doc.path));
+    let live_sig = (doc.text.len(), hash64_str(&doc.text), cur_edition);
+    let content_matches = live_sig.0 == res.content_sig.0
+        && live_sig.1 == res.content_sig.1
+        && live_sig.2 == res.content_sig.2;
+    if cur_ver != res.doc_ver && !content_matches {
         return;
     }
     state
@@ -199,6 +522,7 @@ pub(super) fn handle_syntax_check_result(
         state.syntax_diags.insert(res.uri.clone(), res.diagnostics);
     }
     if !is_dirty
+        && !is_cargo_diag_stale_for_open_doc(state, &res.uri)
         && state
             .cargo_diags
             .get(&res.uri)
@@ -217,13 +541,63 @@ pub(super) fn handle_cargo_diagnostics_batch(
     state.last_diag_gen = batch.generation;
     state.cargo_diags = batch.per_uri;
     state.cargo_diag_doc_versions = batch.doc_versions_at_start;
+    state.cargo_diag_client_versions = batch.client_versions_at_start;
+    state.cargo_diag_fingerprints = batch.file_fingerprints;
     state.compiler_quick_fixes = Arc::new(batch.quick_fixes);
+
+    // Build exact per-open-document version bindings for compiler quick fixes so edits
+    // (including edits followed by revert or save before the next cargo run) NEVER offer stale fixes.
+    let mut bindings: FxHashMap<PathBuf, QuickFixDocBinding> = FxHashMap::default();
+    for (key, doc) in &state.docs {
+        let cur_doc_ver = state.doc_versions.get(key).copied().unwrap_or(0);
+        let cur_client_ver = state.client_versions.get(key).copied();
+        if let Some(&start_doc_ver) = state.cargo_diag_doc_versions.get(key) {
+            let start_client_ver = state
+                .cargo_diag_client_versions
+                .get(key)
+                .copied()
+                .unwrap_or(None);
+            bindings.insert(
+                key.clone(),
+                QuickFixDocBinding {
+                    doc_version: start_doc_ver,
+                    client_version: start_client_ver,
+                },
+            );
+        } else if let Some(&start_client_ver) = state.cargo_diag_client_versions.get(key) {
+            // Document was open and clean (`doc_version == 0`) when Cargo started.
+            bindings.insert(
+                key.clone(),
+                QuickFixDocBinding {
+                    doc_version: 0,
+                    client_version: start_client_ver,
+                },
+            );
+        } else if !doc.is_dirty
+            && let Some(&fp) = state.cargo_diag_fingerprints.get(&doc.uri)
+            && fp != (0, 0)
+            && fp == (doc.text.len(), hash64_str(&doc.text))
+        {
+            // Document was opened cleanly after Cargo started and matches the analyzed file bytes.
+            bindings.insert(
+                key.clone(),
+                QuickFixDocBinding {
+                    doc_version: cur_doc_ver,
+                    client_version: cur_client_ver,
+                },
+            );
+        }
+    }
+    state.compiler_quick_fix_bindings = Arc::new(bindings);
 
     let mut candidate_uris: FxHashSet<String> = state.diag_uris.clone();
     for uri in state.cargo_diags.keys() {
         candidate_uris.insert(uri.clone());
     }
     for uri in state.syntax_diags.keys() {
+        candidate_uris.insert(uri.clone());
+    }
+    for uri in state.inactive_cfg_diags.keys() {
         candidate_uris.insert(uri.clone());
     }
     for uri in candidate_uris {

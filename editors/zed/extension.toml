@@ -1,0 +1,11 @@
+id = "rsym"
+name = "rsym"
+version = "0.1.0"
+schema_version = 1
+authors = ["rsym contributors"]
+description = "Ultra-low-memory Rust navigation language server powered by rsym"
+repository = "https://github.com/rsym-dev/rsym"
+
+[language_servers.rsym]
+name = "rsym"
+languages = ["Rust"]
