@@ -9,6 +9,7 @@
 //!   private non-exportable items pruned).
 //! - For workspace crates, extracts the function-level inverted index in the same single pass.
 
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use rsym_parser::{
@@ -178,6 +179,8 @@ pub struct CrateShardBuilder {
     pub(crate) exported_macro_fids: Vec<u16>,
     // Reusable scratch for inverted-index per-fn deduplication
     scratch_fn_idents: FxHashMap<u64, u8>,
+    /// Set if any infallible `extract_file` / `extract_included_file*` call hit the `u16` file-ID cap.
+    file_id_overflow_err: Option<String>,
 }
 
 impl CrateShardBuilder {
@@ -228,6 +231,7 @@ impl CrateShardBuilder {
             has_exported_macro_tokens: false,
             exported_macro_fids: Vec::new(),
             scratch_fn_idents: FxHashMap::default(),
+            file_id_overflow_err: None,
         }
     }
 
@@ -417,9 +421,64 @@ impl CrateShardBuilder {
         false
     }
 
+    /// Return an `io::Error` if any extraction or `include!()` exceeded the `u16` file-ID limit.
+    pub(crate) fn check_file_id_capacity(&self) -> io::Result<()> {
+        if let Some(ref msg) = self.file_id_overflow_err {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg.clone()));
+        }
+        if self.files.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "crate `{}` exceeds maximum supported file count ({} > {})",
+                    self.crate_name,
+                    self.files.len(),
+                    u16::MAX
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn checked_next_file_id(&self, file_path: &Path) -> io::Result<u16> {
+        let len = self.files.len();
+        if len >= u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "crate `{}` exceeds maximum supported file count ({} files; cannot add {})",
+                    self.crate_name,
+                    u16::MAX,
+                    file_path.display()
+                ),
+            ));
+        }
+        u16::try_from(len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "crate `{}` file ID overflow for {}",
+                    self.crate_name,
+                    file_path.display()
+                ),
+            )
+        })
+    }
+
     /// Parse and extract a single `.rs` source file in `ParseMode::SkeletonOnly`.
+    /// Records an overflow error (without wrapping file IDs) if the crate exceeds `u16::MAX` files;
+    /// fallible callers should prefer [`Self::try_extract_file`].
     pub fn extract_file(&mut self, file_path: &Path, src: &str) {
-        self.extract_file_inner(file_path, src, u32::MAX, "", false);
+        if let Err(e) = self.try_extract_file(file_path, src)
+            && self.file_id_overflow_err.is_none()
+        {
+            self.file_id_overflow_err = Some(e.to_string());
+        }
+    }
+
+    /// Fallible version of [`Self::extract_file`] enforcing explicit `u16` file-ID capacity bounds.
+    pub fn try_extract_file(&mut self, file_path: &Path, src: &str) -> io::Result<()> {
+        self.extract_file_inner(file_path, src, u32::MAX, "", false)
     }
 
     /// Extract an `include!(...)` / `OUT_DIR` generated `.rs` file as a real `ShardFileEntry`
@@ -432,6 +491,62 @@ impl CrateShardBuilder {
         inherited_cfg: &str,
     ) {
         self.extract_included_file_from(0, included_path, src, parent_mod_def, inherited_cfg);
+    }
+
+    /// Fallible version of [`Self::extract_included_file_from`] enforcing `u16` file-ID capacity.
+    pub fn try_extract_included_file_from(
+        &mut self,
+        caller_file_idx: u16,
+        included_path: &Path,
+        src: &str,
+        parent_mod_def: u32,
+        inherited_cfg: &str,
+    ) -> io::Result<()> {
+        let norm_inc = normalize_path(included_path);
+        if let Some(existing_fid) = self
+            .file_paths
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, p)| {
+                let f = self.files.get(i)?;
+                let is_unattached_candidate = (f.file_flags & FILE_FLAG_UNATTACHED) != 0
+                    && (f.file_flags & FILE_FLAG_INCLUDED) == 0
+                    && f.parent_mod_def == u32::MAX;
+                (is_unattached_candidate && normalize_path(p) == norm_inc).then_some(i)
+            })
+        {
+            let existing_fid_u16 = u16::try_from(existing_fid).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "crate `{}` file ID overflow attaching {}",
+                        self.crate_name,
+                        included_path.display()
+                    ),
+                )
+            })?;
+            let inc_cfg = self.intern_cfg(inherited_cfg);
+            let existing_own = self.file_own_cfgs.get(existing_fid).copied().unwrap_or(0);
+            let combined_own = self.combine_cfg_ids(inc_cfg, existing_own);
+            if let Some(slot) = self.file_own_cfgs.get_mut(existing_fid) {
+                *slot = combined_own;
+            }
+            let existing_cfg = (self.files[existing_fid].file_flags >> 16) as u16;
+            let combined = self.combine_cfg_ids(inc_cfg, existing_cfg);
+            let low = ((self.files[existing_fid].file_flags & 0xFFFF) | FILE_FLAG_INCLUDED)
+                & !FILE_FLAG_UNATTACHED;
+            self.files[existing_fid].parent_mod_def = parent_mod_def;
+            self.files[existing_fid].file_flags = low | ((combined as u32) << 16);
+            self.include_edges.push((caller_file_idx, existing_fid_u16));
+            return Ok(());
+        }
+        let child_fid = self.checked_next_file_id(included_path)?;
+        self.extract_file_inner(included_path, src, parent_mod_def, inherited_cfg, true)?;
+        if (child_fid as usize) < self.files.len() {
+            self.include_edges.push((caller_file_idx, child_fid));
+        }
+        Ok(())
     }
 
     /// Same as [`Self::extract_included_file`], recording the exact declaring `caller_file_idx`
@@ -449,40 +564,15 @@ impl CrateShardBuilder {
         parent_mod_def: u32,
         inherited_cfg: &str,
     ) {
-        let norm_inc = normalize_path(included_path);
-        if let Some(existing_fid) = self
-            .file_paths
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find_map(|(i, p)| {
-                let f = self.files.get(i)?;
-                let is_unattached_candidate = (f.file_flags & FILE_FLAG_UNATTACHED) != 0
-                    && (f.file_flags & FILE_FLAG_INCLUDED) == 0
-                    && f.parent_mod_def == u32::MAX;
-                (is_unattached_candidate && normalize_path(p) == norm_inc).then_some(i)
-            })
+        if let Err(e) = self.try_extract_included_file_from(
+            caller_file_idx,
+            included_path,
+            src,
+            parent_mod_def,
+            inherited_cfg,
+        ) && self.file_id_overflow_err.is_none()
         {
-            let inc_cfg = self.intern_cfg(inherited_cfg);
-            let existing_own = self.file_own_cfgs.get(existing_fid).copied().unwrap_or(0);
-            let combined_own = self.combine_cfg_ids(inc_cfg, existing_own);
-            if let Some(slot) = self.file_own_cfgs.get_mut(existing_fid) {
-                *slot = combined_own;
-            }
-            let existing_cfg = (self.files[existing_fid].file_flags >> 16) as u16;
-            let combined = self.combine_cfg_ids(inc_cfg, existing_cfg);
-            let low = ((self.files[existing_fid].file_flags & 0xFFFF) | FILE_FLAG_INCLUDED)
-                & !FILE_FLAG_UNATTACHED;
-            self.files[existing_fid].parent_mod_def = parent_mod_def;
-            self.files[existing_fid].file_flags = low | ((combined as u32) << 16);
-            self.include_edges
-                .push((caller_file_idx, existing_fid as u16));
-            return;
-        }
-        let child_fid = self.files.len() as u16;
-        self.extract_file_inner(included_path, src, parent_mod_def, inherited_cfg, true);
-        if (child_fid as usize) < self.files.len() {
-            self.include_edges.push((caller_file_idx, child_fid));
+            self.file_id_overflow_err = Some(e.to_string());
         }
     }
 
@@ -493,8 +583,8 @@ impl CrateShardBuilder {
         parent_mod_def: u32,
         inherited_cfg: &str,
         is_included: bool,
-    ) {
-        let local_file_idx = self.files.len() as u16;
+    ) -> io::Result<()> {
+        let local_file_idx = self.checked_next_file_id(file_path)?;
         let path_str = file_path.to_string_lossy().into_owned();
         let path_off = self.str_pool.intern(&path_str);
         let line_count = src.as_bytes().iter().filter(|&&b| b == b'\n').count() as u32 + 1;
@@ -567,6 +657,7 @@ impl CrateShardBuilder {
             let actual_fns = (ws.fn_spans.len() - fn_count_start).min(u16::MAX as usize) as u16;
             ws.file_fn_counts.push(actual_fns);
         }
+        Ok(())
     }
 
     /// Extract skeleton items from a macro-expanded Rust snippet, attributing every generated
@@ -3889,5 +3980,37 @@ impl AtomicUsize {
             load_parents[0], load_parents[1],
             "each cfg-gated load() method must attach to its own impl block"
         );
+    }
+
+    #[test]
+    fn extract_file_enforces_u16_file_id_capacity_without_wrapping() {
+        let mut builder =
+            CrateShardBuilder::new(0, "huge_crate".to_owned(), true, 0, Edition::Edition2024);
+        // Simulate a crate that has already reached the `u16::MAX` file limit.
+        builder.files.resize(
+            u16::MAX as usize,
+            ShardFileEntry {
+                path_off: 0,
+                byte_len: 0,
+                line_count: 1,
+                fn_count: 0,
+                parent_mod_def: u32::MAX,
+                file_flags: 0,
+            },
+        );
+        let err = builder
+            .try_extract_file(Path::new("src/overflow.rs"), "pub fn f() {}\n")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("maximum supported file count"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(builder.files.len(), u16::MAX as usize);
+
+        // Infallible wrapper must also refuse to wrap and record the error for capacity checks.
+        builder.extract_file(Path::new("src/overflow2.rs"), "pub fn g() {}\n");
+        assert_eq!(builder.files.len(), u16::MAX as usize);
+        assert!(builder.check_file_id_capacity().is_err());
     }
 }

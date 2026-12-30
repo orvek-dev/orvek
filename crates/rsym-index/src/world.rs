@@ -67,6 +67,46 @@ fn sort_impl_indices_by_self(indices: &mut [u32], impls: &[ImplRecord]) {
     });
 }
 
+fn checked_ws_file_index(current_len: usize, add_count: usize) -> io::Result<u16> {
+    let total = current_len.checked_add(add_count).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "workspace file count overflow")
+    })?;
+    if total > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "workspace exceeds maximum supported file count ({total} > {})",
+                u16::MAX
+            ),
+        ));
+    }
+    u16::try_from(current_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "workspace file ID {current_len} exceeds u16::MAX ({})",
+                u16::MAX
+            ),
+        )
+    })
+}
+
+fn checked_ws_global_file_id(file_base: u16, local_f: u16, ws_files_len: usize) -> io::Result<u32> {
+    let g = file_base
+        .checked_add(local_f)
+        .filter(|&id| id < u16::MAX && (id as usize) < ws_files_len)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "workspace global file ID out of bounds ({file_base} + {local_f}, limit {}, ws_files={ws_files_len})",
+                    u16::MAX - 1
+                ),
+            )
+        })?;
+    Ok(u32::from(g))
+}
+
 pub(crate) fn build_world_index_with_cfg(
     mut shards: Vec<BuiltShardMeta>,
     host_cfg: &CfgOptions,
@@ -124,26 +164,56 @@ pub(crate) fn build_world_index_with_cfg(
         let cfg_bits_off = cfg_bits.len() as u32;
 
         shard_read_buf.clear();
-        let cfg_bits_len = if let Ok(mut f) = File::open(&meta.shard_path)
-            && f.read_to_end(&mut shard_read_buf).is_ok()
-            && let Ok(view) = ShardSliceView::parse(&shard_read_buf)
-        {
-            let (byte_len, cfg_active) = eval_shard_cfg_bits(&view, &crate_cfg, &mut cfg_bits);
-            emit_active_shard_entries(
-                &view,
-                meta.crate_idx,
-                &cfg_active,
-                None,
-                Some(&mut global_impls),
-                &mut sym_name_arena,
-                &mut sym_entries,
-            );
-            byte_len
-        } else {
-            // Ensure at least bit 0 = 1 if shard read ever failed.
-            cfg_bits.push(1u8);
-            1u32
-        };
+        let mut f = File::open(&meta.shard_path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to open crate shard `{}` ({}): {e}",
+                    meta.crate_name,
+                    meta.shard_path.display()
+                ),
+            )
+        })?;
+        f.read_to_end(&mut shard_read_buf).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to read crate shard `{}` ({}): {e}",
+                    meta.crate_name,
+                    meta.shard_path.display()
+                ),
+            )
+        })?;
+        let view = ShardSliceView::parse(&shard_read_buf).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt crate shard `{}` ({}): {e}",
+                    meta.crate_name,
+                    meta.shard_path.display()
+                ),
+            )
+        })?;
+        if view.header().crate_blake3 != meta.crate_blake3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "crate shard `{}` ({}) content hash mismatch",
+                    meta.crate_name,
+                    meta.shard_path.display()
+                ),
+            ));
+        }
+        let (cfg_bits_len, cfg_active) = eval_shard_cfg_bits(&view, &crate_cfg, &mut cfg_bits);
+        emit_active_shard_entries(
+            &view,
+            meta.crate_idx,
+            &cfg_active,
+            None,
+            Some(&mut global_impls),
+            &mut sym_name_arena,
+            &mut sym_entries,
+        );
 
         let name_off = ws_str_pool.intern(&meta.crate_name);
         let root_path_off = ws_str_pool.intern(&meta.root_dir_str);
@@ -228,7 +298,7 @@ pub(crate) fn build_world_index_with_cfg(
         let Some(ws) = meta.ws_index.take() else {
             continue;
         };
-        let file_base = ws_files.len() as u16;
+        let file_base = checked_ws_file_index(ws_files.len(), ws.file_paths.len())?;
         let crate_id = meta.crate_idx;
 
         for (local_f, path) in ws.file_paths.into_iter().enumerate() {
@@ -251,7 +321,7 @@ pub(crate) fn build_world_index_with_cfg(
         ws_fn_spans.extend(ws.fn_spans);
 
         for (ih, local_f, fn_idx, ctx_mask) in ws.ident_postings {
-            let gfile = (file_base + local_f) as u32;
+            let gfile = checked_ws_global_file_id(file_base, local_f, ws_files.len())?;
             let key = (gfile << 16) | (fn_idx as u32);
             raw_idents.push((ih, key, ctx_mask));
         }
@@ -440,7 +510,9 @@ pub fn build_world_index_incremental(
             let dirty_fid_mask_ref = dirty_fid_mask_opt.as_deref();
 
             // Overlap old-shard active-symbol scan with new-shard mmap/cfg/impl/symbol scan.
-            let (old_ok, cfg_bits_len, new_cfg_active_opt) = std::thread::scope(|s| {
+            let meta_crate_name = &meta.crate_name;
+            let meta_blake3 = meta.crate_blake3;
+            let (old_ok, new_shard_res) = std::thread::scope(|s| {
                 let old_handle = s.spawn(|| {
                     if !old_syms_complete {
                         return false;
@@ -468,28 +540,45 @@ pub fn build_world_index_incremental(
                     true
                 });
 
-                let (cbl, cfg_active_out) = if let Ok(new_shard) = MmapShard::open(new_shard_path) {
-                    let view = new_shard.view();
-                    let (byte_len, cfg_active) =
-                        eval_shard_cfg_bits(&view, &crate_cfg, &mut cfg_bits);
-                    emit_active_shard_entries(
-                        &view,
-                        meta_crate_idx,
-                        &cfg_active,
-                        dirty_fid_mask_ref,
-                        Some(&mut dirty_new_impls),
-                        &mut dirty_new_arena,
-                        &mut dirty_new_syms,
-                    );
-                    (byte_len, use_dirty_file_sym_diff.then_some(cfg_active))
-                } else {
-                    cfg_bits.push(1u8);
-                    (1u32, None)
-                };
+                let res = MmapShard::open(new_shard_path)
+                    .map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!(
+                                "failed to open updated crate shard `{meta_crate_name}` ({}): {e}",
+                                new_shard_path.display()
+                            ),
+                        )
+                    })
+                    .and_then(|new_shard| {
+                        let view = new_shard.view();
+                        if view.header().crate_blake3 != meta_blake3 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "updated crate shard `{meta_crate_name}` ({}) content hash mismatch",
+                                    new_shard_path.display()
+                                ),
+                            ));
+                        }
+                        let (byte_len, cfg_active) =
+                            eval_shard_cfg_bits(&view, &crate_cfg, &mut cfg_bits);
+                        emit_active_shard_entries(
+                            &view,
+                            meta_crate_idx,
+                            &cfg_active,
+                            dirty_fid_mask_ref,
+                            Some(&mut dirty_new_impls),
+                            &mut dirty_new_arena,
+                            &mut dirty_new_syms,
+                        );
+                        Ok((byte_len, use_dirty_file_sym_diff.then_some(cfg_active)))
+                    });
 
                 let ok = old_handle.join().unwrap_or(false);
-                (ok, cbl, cfg_active_out)
+                (ok, res)
             });
+            let (cfg_bits_len, new_cfg_active_opt) = new_shard_res?;
             if use_dirty_file_sym_diff && let Some(ca) = new_cfg_active_opt {
                 fallback_dirty_crates.push((cid, meta.shard_path.clone(), ca));
             }
@@ -607,18 +696,25 @@ pub fn build_world_index_incremental(
                 dirty_new_arena.clear();
                 dirty_new_syms.clear();
                 for (cid, shard_path, cfg_active) in fallback_dirty_crates {
-                    if let Ok(new_shard) = MmapShard::open(&shard_path) {
-                        let view = new_shard.view();
-                        emit_active_shard_entries(
-                            &view,
-                            cid,
-                            &cfg_active,
-                            None,
-                            None,
-                            &mut dirty_new_arena,
-                            &mut dirty_new_syms,
-                        );
-                    }
+                    let new_shard = MmapShard::open(&shard_path).map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!(
+                                "failed to reopen crate shard {} during FST compaction: {e}",
+                                shard_path.display()
+                            ),
+                        )
+                    })?;
+                    let view = new_shard.view();
+                    emit_active_shard_entries(
+                        &view,
+                        cid,
+                        &cfg_active,
+                        None,
+                        None,
+                        &mut dirty_new_arena,
+                        &mut dirty_new_syms,
+                    );
                 }
                 let da_new = dirty_new_arena.as_slice();
                 sort_sym_arena_entries(da_new, &mut dirty_new_syms);
@@ -974,6 +1070,7 @@ pub fn build_world_index_incremental(
                     if let Some(old_indices) = old_files_by_crate.get(&cid)
                         && old_indices.len() == patch.num_crate_files as usize
                     {
+                        let _ = checked_ws_file_index(ws_files.len(), old_indices.len())?;
                         let mut dirty_by_local: Vec<Option<crate::shard::DirtyWsFile>> =
                             (0..patch.num_crate_files as usize).map(|_| None).collect();
                         for df in patch.dirty_files {
@@ -983,7 +1080,7 @@ pub fn build_world_index_incremental(
                             }
                         }
                         for (local_f, &old_fi) in old_indices.iter().enumerate() {
-                            let new_fi = ws_files.len() as u16;
+                            let new_fi = checked_ws_file_index(ws_files.len(), 1)?;
                             if let Some(df) = dirty_by_local[local_f].take() {
                                 // Dirty file: omit from `old_to_new_file` so old postings are dropped,
                                 // emit new fn_spans and queue new ident_postings.
@@ -997,7 +1094,7 @@ pub fn build_world_index_incremental(
                                     fn_count: df.fn_count,
                                     byte_len: df.byte_len,
                                 });
-                                let gfile = new_fi as u32;
+                                let gfile = u32::from(new_fi);
                                 for (ih, fn_idx, ctx_mask) in df.ident_postings {
                                     let key = (gfile << 16) | (fn_idx as u32);
                                     dirty_idents.push((ih, key, ctx_mask));
@@ -1022,7 +1119,7 @@ pub fn build_world_index_incremental(
                         }
                     }
                 } else if let Some(ws) = meta.ws_index.take() {
-                    let file_base = ws_files.len() as u16;
+                    let file_base = checked_ws_file_index(ws_files.len(), ws.file_paths.len())?;
                     for (local_f, path) in ws.file_paths.into_iter().enumerate() {
                         let path_off = ws_str_pool.intern(&path);
                         let fn_count = ws.file_fn_counts[local_f];
@@ -1042,15 +1139,16 @@ pub fn build_world_index_incremental(
                     }
                     ws_fn_spans.extend(ws.fn_spans);
                     for (ih, local_f, fn_idx, ctx_mask) in ws.ident_postings {
-                        let gfile = (file_base + local_f) as u32;
+                        let gfile = checked_ws_global_file_id(file_base, local_f, ws_files.len())?;
                         let key = (gfile << 16) | (fn_idx as u32);
                         dirty_idents.push((ih, key, ctx_mask));
                     }
                 }
             } else if let Some(old_indices) = old_files_by_crate.get(&cid) {
+                let _ = checked_ws_file_index(ws_files.len(), old_indices.len())?;
                 for &old_fi in old_indices {
                     let owf = &old_ws_files[old_fi];
-                    let new_fi = ws_files.len() as u16;
+                    let new_fi = checked_ws_file_index(ws_files.len(), 1)?;
                     old_to_new_file[old_fi] = Some(new_fi);
                     let path_off = ws_str_pool.intern(old_world.str_at(owf.path_off));
                     let fn_base = ws_fn_spans.len() as u32;
@@ -2907,5 +3005,93 @@ mod tests {
         );
         assert_eq!(get("dirty_sole"), None);
         assert_eq!(get("brand_new"), Some(vec![dirty_brand_new]));
+    }
+
+    #[test]
+    fn workspace_file_id_capacity_bounds_reject_u16_overflow() {
+        assert_eq!(checked_ws_file_index(0, 100).unwrap(), 0);
+        assert_eq!(
+            checked_ws_file_index(u16::MAX as usize - 1, 1).unwrap(),
+            u16::MAX - 1
+        );
+        let err = checked_ws_file_index(u16::MAX as usize, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err2 = checked_ws_file_index(40_000, 30_000).unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            checked_ws_global_file_id(40_000, 25_534, u16::MAX as usize).unwrap(),
+            65_534
+        );
+        // `u16::MAX` (65_535) is reserved as sentinel file ID and must be rejected.
+        assert_eq!(
+            checked_ws_global_file_id(40_000, 25_535, u16::MAX as usize)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            checked_ws_global_file_id(40_000, 25_536, u16::MAX as usize)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            checked_ws_global_file_id(10, 5, 15).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn build_world_rejects_corrupt_or_missing_shard_instead_of_substituting_cfg_bits() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsym-world-corrupt-shard-{}-{}",
+            std::process::id(),
+            WORLD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let corrupt_shard = dir.join("corrupt.ridx");
+        fs::write(&corrupt_shard, b"NOT_A_VALID_SHARD").unwrap();
+        let world_path = dir.join("world.ridx");
+
+        let meta = BuiltShardMeta {
+            crate_idx: 0,
+            crate_name: "broken".to_owned(),
+            shard_kind: rsym_store::SHARD_KIND_WORKSPACE,
+            is_workspace: true,
+            edition: 2024,
+            root_dir_str: dir.to_string_lossy().into_owned(),
+            crate_blake3: [0xAB; 32],
+            shard_path: corrupt_shard,
+            shard_bytes: 17,
+            cas_hit: false,
+            num_files: 1,
+            num_lines: 1,
+            num_defs: 0,
+            num_impls: 0,
+            num_imports: 0,
+            features: Vec::new(),
+            deps: Vec::new(),
+            rev_deps: Vec::new(),
+            ws_index: None,
+            ws_index_patch: None,
+            file_hashes: Vec::new(),
+            extracted_file_sigs: Vec::new(),
+            exported_macro_files: Vec::new(),
+            has_unlinked_existing_outline_mod: false,
+        };
+        let err = build_world_index_with_cfg(
+            vec![meta],
+            &CfgOptions::host_fallback(),
+            &dir,
+            &dir,
+            &world_path,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            !world_path.exists(),
+            "world.ridx must not be published when a shard is corrupt"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

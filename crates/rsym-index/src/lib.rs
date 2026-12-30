@@ -28,10 +28,14 @@ pub use crate::discovery::{
     WsCrateManifestSnapshot, classify_index_error, load_workspace_rsym_toml,
     resolve_cargo_config_with_file, sanitize_error_summary, stale_full_manifest_still_valid,
 };
+pub use crate::plan::IncrementalFallbackReason;
 use crate::plan::IndexPlan;
 
+#[cfg(test)]
+pub(crate) use crate::incremental::try_incremental_refresh_locked_impl;
 pub(crate) use crate::incremental::{
-    index_workspace_locked, refresh_workspace_incremental_impl, try_incremental_refresh_locked_impl,
+    index_workspace_locked, refresh_workspace_incremental_impl,
+    try_incremental_refresh_locked_with_reason,
 };
 pub use crate::stamp::{
     WorldStampAudit, audit_world_stamp, current_toolchain_fingerprint, is_world_fresh,
@@ -339,18 +343,15 @@ pub fn index_workspace(opts: &IndexOptions) -> io::Result<IndexReport> {
     index_workspace_locked(opts, false)
 }
 
-/// Attempt ONLY the zero-Cargo, zero-Rayon `.rs`-only incremental refresh (or fast fresh hit).
-///
-/// Returns `Ok(Some(report))` when the existing `world.ridx` was already fresh or refreshed
-/// purely by patching modified `.rs` files in place; returns `Ok(None)` whenever a structural,
-/// manifest, new/deleted file, `#[macro_export]`, or cold rebuild is required so `rsym-lsp`
-/// can hand off the heavy Cargo/Rayon build to an isolated child process.
-pub fn try_refresh_workspace_incremental_fast_only(
+/// Attempt ONLY the zero-Cargo, zero-Rayon `.rs`-only incremental refresh (or fast fresh hit),
+/// returning either the published `IndexReport` or a structured [`IncrementalFallbackReason`]
+/// explaining why a full rebuild is needed.
+pub fn try_refresh_workspace_incremental_fast_only_with_reason(
     opts: &IndexOptions,
-) -> io::Result<Option<IndexReport>> {
+) -> io::Result<Result<IndexReport, IncrementalFallbackReason>> {
     let t0 = Instant::now();
     if !opts.world_path.is_file() {
-        return Ok(None);
+        return Ok(Err(IncrementalFallbackReason::MissingPlan));
     }
     let world_dir = world_dir_for(&opts.world_path);
     fs::create_dir_all(&world_dir)?;
@@ -361,13 +362,29 @@ pub fn try_refresh_workspace_incremental_fast_only(
     // ~2 ms calling `is_world_fresh_for_config` (which re-reads `world.ridx.stamp` and stats
     // all workspace files only to fail on the edited file). When 0 files are dirty,
     // `try_incremental_refresh_locked_impl` returns immediately with full verified metadata.
-    if let Some(mut report) = try_incremental_refresh_locked_impl(opts, t0, true)? {
-        report.completeness = IndexCompleteness::Full;
-        report.effective_world_path = opts.world_path.clone();
-        return Ok(Some(report));
+    match try_incremental_refresh_locked_with_reason(opts, t0, true)? {
+        Ok(mut report) => {
+            report.completeness = IndexCompleteness::Full;
+            report.effective_world_path = opts.world_path.clone();
+            Ok(Ok(report))
+        }
+        Err(reason) => Ok(Err(reason)),
     }
+}
 
-    Ok(None)
+/// Attempt ONLY the zero-Cargo, zero-Rayon `.rs`-only incremental refresh (or fast fresh hit).
+///
+/// Returns `Ok(Some(report))` when the existing `world.ridx` was already fresh or refreshed
+/// purely by patching modified `.rs` files in place; returns `Ok(None)` whenever a structural,
+/// manifest, new/deleted file, `#[macro_export]`, or cold rebuild is required so `rsym-lsp`
+/// can hand off the heavy Cargo/Rayon build to an isolated child process.
+pub fn try_refresh_workspace_incremental_fast_only(
+    opts: &IndexOptions,
+) -> io::Result<Option<IndexReport>> {
+    match try_refresh_workspace_incremental_fast_only_with_reason(opts)? {
+        Ok(report) => Ok(Some(report)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Fast incremental publish for `didSave` and AI agent `--fresh=auto`:

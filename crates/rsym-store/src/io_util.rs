@@ -126,8 +126,9 @@ pub fn canonicalize_clean(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| strip_windows_verbatim(path.to_path_buf()))
 }
 
-/// Replace `dest` with `tmp_path` atomically (direct `fs::rename` on Unix; bounded retry on
-/// Windows for transient sharing violations on small non-`mmap` metadata files).
+/// Replace `dest` with `tmp_path` atomically (direct `fs::rename` on Unix; Win32
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` with bounded retry and safe rename-aside + rollback
+/// fallback on Windows so the live destination file is never removed before replacement succeeds).
 pub fn atomic_replace_file(tmp_path: &Path, dest: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     {
@@ -137,17 +138,28 @@ pub fn atomic_replace_file(tmp_path: &Path, dest: &Path) -> io::Result<()> {
     {
         let mut last_err = None;
         for attempt in 0..8u32 {
-            match fs::rename(tmp_path, dest) {
+            match windows_move_file_replace(tmp_path, dest) {
                 Ok(()) => return Ok(()),
                 Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
-                    ) || matches!(e.raw_os_error(), Some(5 | 32 | 183)) =>
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        || e.raw_os_error() == Some(183) =>
                 {
-                    if e.kind() == io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(183) {
-                        let _ = fs::remove_file(dest);
+                    // Rare non-NTFS volume fallback: preserve the live `dest` via rename-aside
+                    // and restore it if placing `tmp_path` fails (never delete `dest` beforehand).
+                    match replace_via_rename_aside_with_rollback(tmp_path, dest) {
+                        Ok(()) => return Ok(()),
+                        Err(fallback_err) => {
+                            last_err = Some(fallback_err);
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                2u64 << attempt.min(5),
+                            ));
+                        }
                     }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
+                {
                     last_err = Some(e);
                     std::thread::sleep(std::time::Duration::from_millis(2u64 << attempt.min(5)));
                 }
@@ -155,6 +167,84 @@ pub fn atomic_replace_file(tmp_path: &Path, dest: &Path) -> io::Result<()> {
             }
         }
         Err(last_err.unwrap_or_else(|| io::Error::other("atomic replace failed")))
+    }
+}
+
+#[cfg(windows)]
+fn windows_move_file_replace(tmp_path: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let mut src: Vec<u16> = tmp_path.as_os_str().encode_wide().collect();
+    if src.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source path contains interior NUL byte",
+        ));
+    }
+    src.push(0);
+    let mut dst: Vec<u16> = dest.as_os_str().encode_wide().collect();
+    if dst.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path contains interior NUL byte",
+        ));
+    }
+    dst.push(0);
+    // SAFETY: both pointers reference NUL-terminated UTF-16 buffers alive for the duration of the call.
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Safe rename-aside replacement that preserves `dest` if moving `tmp_path` into place fails.
+#[cfg(any(windows, test))]
+fn replace_via_rename_aside_with_rollback(tmp_path: &Path, dest: &Path) -> io::Result<()> {
+    if !tmp_path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("replacement source does not exist: {}", tmp_path.display()),
+        ));
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("target");
+    let seq = PTR_SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup = parent.join(format!("{fname}.{}.{seq}.replace.bak", std::process::id()));
+
+    let moved_dest = match fs::rename(dest, &backup) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    match fs::rename(tmp_path, dest) {
+        Ok(()) => {
+            if moved_dest {
+                let _ = fs::remove_file(&backup);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if moved_dest {
+                let _ = fs::rename(&backup, dest);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -188,12 +278,9 @@ pub fn publish_cas_shard(tmp_path: &Path, final_path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if final_path.is_file() {
-            if is_valid_existing_cas_shard(final_path) {
-                let _ = fs::remove_file(tmp_path);
-                return Ok(());
-            }
-            let _ = fs::remove_file(final_path);
+        if final_path.is_file() && is_valid_existing_cas_shard(final_path) {
+            let _ = fs::remove_file(tmp_path);
+            return Ok(());
         }
         match atomic_replace_file(tmp_path, final_path) {
             Ok(()) => Ok(()),
@@ -294,11 +381,13 @@ pub fn publish_world_via_pointer(tmp_path: &Path, world_path: &Path) -> io::Resu
     fs::write(&ptr_tmp, ptr_body.as_bytes())?;
     if let Err(e) = atomic_replace_file(&ptr_tmp, world_path) {
         let _ = fs::remove_file(&ptr_tmp);
+        let _ = fs::remove_file(&snap_path);
         return Err(e);
     }
 
-    // Best-effort cleanup of older snapshots no longer mapped by active readers.
-    let prefix = format!("{stem}.");
+    // Best-effort cleanup of older snapshots owned by this exact `stem` (strictly matching
+    // `<stem>.<pid>.<seq>.<nanos>.snap.ridx` regular files so sibling worlds sharing a prefix
+    // or unrelated `.snap.ridx` files are never touched).
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -306,14 +395,38 @@ pub fn publish_world_via_pointer(tmp_path: &Path, world_path: &Path) -> io::Resu
                 continue;
             };
             if name_str != snap_name
-                && name_str.starts_with(&prefix)
-                && name_str.ends_with(".snap.ridx")
+                && is_owned_pointer_snapshot_name(name_str, stem)
+                && entry.file_type().is_ok_and(|ft| ft.is_file())
             {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
     Ok(())
+}
+
+/// Strictly match pointer snapshot filenames of the form `<stem>.<pid>.<seq>.<nanos>.snap.ridx`
+/// with numeric `<pid>`, `<seq>`, `<nanos>` components.
+fn is_owned_pointer_snapshot_name(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem).and_then(|s| s.strip_prefix('.')) else {
+        return false;
+    };
+    let Some(middle) = rest.strip_suffix(".snap.ridx") else {
+        return false;
+    };
+    let mut parts = middle.split('.');
+    let (Some(pid_s), Some(seq_s), Some(nanos_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    is_digits(pid_s)
+        && is_digits(seq_s)
+        && is_digits(nanos_s)
+        && pid_s.parse::<u32>().is_ok()
+        && seq_s.parse::<u64>().is_ok()
+        && nanos_s.parse::<u32>().is_ok_and(|n| n < 1_000_000_000)
 }
 
 /// Metadata signature `(byte_len, mtime_secs, mtime_nanos)` of the active `world.ridx` data file
@@ -690,6 +803,67 @@ mod tests {
         // Reject path-traversal attempts inside pointer files.
         assert!(parse_world_pointer_target(&world_path, b"RSYM_PTR\n../escape.ridx\n").is_none());
         assert!(parse_world_pointer_target(&world_path, b"RSYM_PTR\nsub/file.ridx\n").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pointer_world_cleanup_ignores_unrelated_prefix_files_and_rollback_preserves_dest() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsym-ptr-hardening-{}-{}",
+            std::process::id(),
+            PTR_SNAP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let world_path = dir.join("world.ridx");
+
+        // Unrelated files sharing the `world.` prefix and `.snap.ridx` suffix must survive cleanup.
+        let sibling_world_snap = dir.join("world.custom.1234.0.999.snap.ridx");
+        let backup_snap = dir.join("world.backup.snap.ridx");
+        let short_snap = dir.join("world.1234.0.snap.ridx");
+        let owned_stale = dir.join("world.99999.1.222.snap.ridx");
+        for p in [&sibling_world_snap, &backup_snap, &short_snap, &owned_stale] {
+            fs::write(p, b"keep-or-prune").unwrap();
+        }
+
+        let tmp = dir.join("new.ridx");
+        fs::write(&tmp, vec![0xCCu8; 512]).unwrap();
+        publish_world_via_pointer(&tmp, &world_path).unwrap();
+
+        assert!(
+            sibling_world_snap.is_file(),
+            "snapshot belonging to sibling `world.custom` must not be deleted"
+        );
+        assert!(
+            backup_snap.is_file(),
+            "unrelated `world.backup.snap.ridx` must not be deleted"
+        );
+        assert!(
+            short_snap.is_file(),
+            "malformed 2-field snapshot filename must not be deleted"
+        );
+        assert!(
+            !owned_stale.exists(),
+            "exact owned stale snapshot must still be pruned"
+        );
+
+        // Verify rename-aside rollback restores `dest` intact when `tmp_path` is missing.
+        let dest = dir.join("live.dat");
+        fs::write(&dest, b"original-live-data").unwrap();
+        let missing_tmp = dir.join("missing.tmp");
+        assert!(replace_via_rename_aside_with_rollback(&missing_tmp, &dest).is_err());
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"original-live-data",
+            "live destination must be restored intact if replacement fails"
+        );
+
+        // Verify rename-aside succeeds cleanly when `tmp_path` is valid.
+        let good_tmp = dir.join("good.tmp");
+        fs::write(&good_tmp, b"replaced-live-data").unwrap();
+        replace_via_rename_aside_with_rollback(&good_tmp, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"replaced-live-data");
+        assert!(!good_tmp.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

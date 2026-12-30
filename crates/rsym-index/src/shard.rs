@@ -44,6 +44,10 @@ pub struct MacroExpandContext {
     pub ws_macro_fingerprint: [u8; 32],
     /// `macro_name -> Vec<(dylib_crate_name, dylib_path, ProcMacroKind)>` discovered opportunistically from `target/`.
     pub pm_macros: FxHashMap<String, Vec<(String, PathBuf, ProcMacroKind)>>,
+    /// Exact verified file signatures captured when workspace sources were pre-scanned for
+    /// `#[macro_export]` definitions, so concurrent edits to exported-macro sources between
+    /// macro scan and shard extraction can never be falsely stamped as fresh.
+    pub(crate) ws_macro_scan_sigs: FxHashMap<PathBuf, (u64, u64, u32)>,
     pm_client: Mutex<Option<ProcMacroClient>>,
 }
 
@@ -60,6 +64,7 @@ impl MacroExpandContext {
             pm_dylib_sigs: Vec::new(),
             ws_macro_fingerprint: [0u8; 32],
             pm_macros: FxHashMap::default(),
+            ws_macro_scan_sigs: FxHashMap::default(),
             pm_client: Mutex::new(None),
         }
     }
@@ -113,6 +118,7 @@ impl MacroExpandContext {
             pm_dylib_sigs,
             ws_macro_fingerprint,
             pm_macros,
+            ws_macro_scan_sigs: FxHashMap::default(),
             pm_client: Mutex::new(pm_client),
         }
     }
@@ -143,9 +149,11 @@ impl MacroExpandContext {
         // 1. Fast pre-scan of workspace crates for `#[macro_export]` declarative macros.
         let mut exported_macros = MacroRegistry::new();
         let mut exported_macro_sources = Vec::new();
+        let mut ws_macro_scan_sigs: FxHashMap<PathBuf, (u64, u64, u32)> = FxHashMap::default();
         let mut fp = blake3::Hasher::new();
         fp.update(b"rsym-ws-macro-fp-v1:");
         let mut direct_ext_dep_ids: FxHashSet<u16> = FxHashSet::default();
+        let mut scan_buf: Vec<u8> = Vec::new();
         for c in ws_crates {
             if !c.is_workspace {
                 continue;
@@ -154,7 +162,11 @@ impl MacroExpandContext {
                 direct_ext_dep_ids.insert(dep_id);
             }
             for fpath in &c.files {
-                let Ok(src) = fs::read_to_string(fpath) else {
+                let Ok(sig) = read_file_with_verified_sig(fpath, &mut scan_buf) else {
+                    continue;
+                };
+                ws_macro_scan_sigs.insert(fpath.clone(), sig);
+                let Ok(src) = std::str::from_utf8(&scan_buf) else {
                     continue;
                 };
                 if !src.contains("macro_export") || !src.contains("macro_rules") {
@@ -167,7 +179,7 @@ impl MacroExpandContext {
                     c.shard_kind,
                     edition_from_u16(c.edition),
                 );
-                tmp.extract_file(fpath, &src);
+                tmp.extract_file(fpath, src);
                 for cm in tmp.captured_macro_defs {
                     if cm.is_exported {
                         fp.update(c.name.as_bytes());
@@ -308,6 +320,7 @@ impl MacroExpandContext {
             pm_dylib_sigs,
             ws_macro_fingerprint,
             pm_macros,
+            ws_macro_scan_sigs,
             pm_client: Mutex::new(client_opt),
         }
     }
@@ -513,12 +526,93 @@ pub struct BuiltShardMeta {
     pub(crate) ws_index_patch: Option<WorkspaceCratePatch>,
     /// Per-file BLAKE3 hashes matching `spec.files` 1-to-1 (workspace crates only).
     pub(crate) file_hashes: Vec<[u8; 32]>,
+    /// Exact `(path, (len, mtime_sec, mtime_nsec))` signatures verified around reading source
+    /// contents during extraction/hashing so stamp & plan publication never record a newer mtime
+    /// than what was actually extracted.
+    pub(crate) extracted_file_sigs: Vec<(PathBuf, (u64, u64, u32))>,
     /// Post-link / post-include state for workspace files in this crate with real
     /// `#[macro_export] macro_rules!` tokens: `(fid, path, is_included, is_unattached, eff_cfg)`.
     pub(crate) exported_macro_files: Vec<(u16, PathBuf, bool, bool, String)>,
     /// True iff an unlinked outline `mod` declaration in this crate resolves to an existing
     /// `.rs` file on disk outside `spec.files` (requires full workspace rediscovery).
     pub(crate) has_unlinked_existing_outline_mod: bool,
+}
+
+fn metadata_to_file_sig(path: &Path, md: &fs::Metadata) -> io::Result<(u64, u64, u32)> {
+    let dur = md
+        .modified()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to read mtime for {}: {e}", path.display()),
+            )
+        })?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok((md.len(), dur.as_secs(), dur.subsec_nanos()))
+}
+
+#[cfg(unix)]
+fn metadata_same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn metadata_same_inode(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    true
+}
+
+/// Read `path` into `buf` while capturing and verifying a consistent `(len, mtime_sec, mtime_nsec)`
+/// signature across the read (retrying up to 6 times with small backoff if the file changes
+/// concurrently on disk; zero sleep on the normal `attempt == 0` path).
+pub(crate) fn read_file_with_verified_sig(
+    path: &Path,
+    buf: &mut Vec<u8>,
+) -> io::Result<(u64, u64, u32)> {
+    for attempt in 0..6u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis((attempt as u64).min(4) * 2));
+        }
+        buf.clear();
+        let mut f = File::open(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to open source file {}: {e}", path.display()),
+            )
+        })?;
+        let md_before = f.metadata().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to stat source file {}: {e}", path.display()),
+            )
+        })?;
+        let sig_before = metadata_to_file_sig(path, &md_before)?;
+        f.read_to_end(buf).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to read source file {}: {e}", path.display()),
+            )
+        })?;
+        drop(f);
+        let md_after = fs::metadata(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to re-stat source file {}: {e}", path.display()),
+            )
+        })?;
+        let sig_after = metadata_to_file_sig(path, &md_after)?;
+        if sig_before == sig_after
+            && buf.len() as u64 == sig_after.0
+            && metadata_same_inode(&md_before, &md_after)
+        {
+            return Ok(sig_after);
+        }
+    }
+    Err(io::Error::other(format!(
+        "source file changed concurrently during extraction: {}",
+        path.display()
+    )))
 }
 
 /// Build or reuse the content-addressed `.ridx` shard for `spec`.
@@ -545,103 +639,121 @@ pub fn build_or_reuse_shard(
     let root_dir_str = spec.root_dir.to_string_lossy().into_owned();
 
     if !spec.is_workspace {
-        // 1. Streaming BLAKE3 content hash using one reusable read buffer.
-        let crate_blake3 = compute_crate_blake3(spec, toolchain_fp);
-        let hex = blake3::Hash::from(crate_blake3).to_hex();
-        let final_path = target_dir.join(format!("{hex}.ridx"));
+        for attempt in 0..2u32 {
+            // 1. Streaming BLAKE3 content hash using one reusable read buffer (propagating I/O errors
+            //    and capturing verified source signatures).
+            let (crate_blake3, hashed_file_sigs) = compute_crate_blake3(spec, toolchain_fp)?;
+            let hex = blake3::Hash::from(crate_blake3).to_hex();
+            let final_path = target_dir.join(format!("{hex}.ridx"));
 
-        // 2. Lock-free fast-path CAS hit check!
-        if let Some(hit) = try_open_cas_hit(&final_path, &crate_blake3) {
-            return Ok(make_hit_meta(
-                spec,
-                root_dir_str,
-                crate_blake3,
-                final_path,
-                hit,
-            ));
-        }
-
-        // 3. Acquire advisory flock and double-check cache to prevent thundering-herd builds.
-        let _lock = CasFileLock::acquire(&locks_dir, hex.as_str())?;
-        if let Some(hit) = try_open_cas_hit(&final_path, &crate_blake3) {
-            return Ok(make_hit_meta(
-                spec,
-                root_dir_str,
-                crate_blake3,
-                final_path,
-                hit,
-            ));
-        }
-
-        // 4. Cache miss: extract one file at a time, link modules, stream-write, atomic rename.
-        let mut builder = CrateShardBuilder::new(
-            spec.crate_id,
-            spec.name.clone(),
-            false,
-            spec.shard_kind,
-            edition_from_u16(spec.edition),
-        );
-        let mut read_buf = Vec::new();
-        for file_path in &spec.files {
-            read_buf.clear();
-            let Ok(mut f) = File::open(file_path) else {
-                continue;
-            };
-            if f.read_to_end(&mut read_buf).is_err() {
-                continue;
+            // 2. Lock-free fast-path CAS hit check!
+            if let Some(hit) = try_open_cas_hit(&final_path, &crate_blake3) {
+                return Ok(make_hit_meta(
+                    spec,
+                    root_dir_str,
+                    crate_blake3,
+                    final_path,
+                    hit,
+                    hashed_file_sigs,
+                ));
             }
-            let src = String::from_utf8_lossy(&read_buf);
-            builder.extract_file(file_path, &src);
+
+            // 3. Acquire advisory flock and double-check cache to prevent thundering-herd builds.
+            let _lock = CasFileLock::acquire(&locks_dir, hex.as_str())?;
+            if let Some(hit) = try_open_cas_hit(&final_path, &crate_blake3) {
+                return Ok(make_hit_meta(
+                    spec,
+                    root_dir_str,
+                    crate_blake3,
+                    final_path,
+                    hit,
+                    hashed_file_sigs,
+                ));
+            }
+
+            // 4. Cache miss: extract one file at a time, verifying each file signature still
+            //    matches what was hashed so CAS entries never disagree with their content hash.
+            let mut builder = CrateShardBuilder::new(
+                spec.crate_id,
+                spec.name.clone(),
+                false,
+                spec.shard_kind,
+                edition_from_u16(spec.edition),
+            );
+            let mut read_buf = Vec::new();
+            let mut drifted = false;
+            for (file_path, (_, expected_sig)) in spec.files.iter().zip(hashed_file_sigs.iter()) {
+                let sig = read_file_with_verified_sig(file_path, &mut read_buf)?;
+                if sig != *expected_sig {
+                    drifted = true;
+                    break;
+                }
+                let src = String::from_utf8_lossy(&read_buf);
+                builder.try_extract_file(file_path, &src)?;
+            }
+            drop(read_buf);
+            if drifted {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(io::Error::other(format!(
+                    "external crate `{}` sources changed concurrently during extraction",
+                    spec.name
+                )));
+            }
+
+            builder.link_module_files();
+            expand_crate_macros(&mut builder, spec, macro_ctx);
+            builder.check_file_id_capacity()?;
+            builder.link_module_files();
+            crate::world::sort_impl_records(&mut builder.impls);
+            builder.impls.dedup();
+            let crate_name_off = builder.str_pool.intern(&builder.crate_name);
+            builder.drop_dedup_maps();
+
+            let num_files = builder.files.len() as u32;
+            let num_lines = builder.stats.lines;
+            let num_defs = builder.defs.len() as u32;
+            let num_impls = builder.impls.len() as u32;
+            let num_imports = builder.imports.len() as u32;
+
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = target_dir.join(format!("{hex}.{}.{seq}.tmp", std::process::id()));
+            let mut tmp_guard = TmpFileGuard::new(&tmp_path);
+            let shard_bytes =
+                stream_write_shard(&tmp_path, &builder, crate_blake3, crate_name_off)?;
+            drop(builder);
+            publish_cas_shard(&tmp_path, &final_path)?;
+            tmp_guard.disarm();
+
+            return Ok(BuiltShardMeta {
+                crate_idx: spec.crate_id,
+                crate_name: spec.name.clone(),
+                shard_kind: spec.shard_kind,
+                is_workspace: false,
+                edition: spec.edition,
+                root_dir_str,
+                crate_blake3,
+                shard_path: final_path,
+                shard_bytes,
+                cas_hit: false,
+                num_files,
+                num_lines,
+                num_defs,
+                num_impls,
+                num_imports,
+                features: spec.features.clone(),
+                deps: spec.deps.clone(),
+                rev_deps: spec.rev_deps.clone(),
+                ws_index: None,
+                ws_index_patch: None,
+                file_hashes: Vec::new(),
+                extracted_file_sigs: hashed_file_sigs,
+                exported_macro_files: Vec::new(),
+                has_unlinked_existing_outline_mod: false,
+            });
         }
-        drop(read_buf);
-
-        builder.link_module_files();
-        expand_crate_macros(&mut builder, spec, macro_ctx);
-        builder.link_module_files();
-        crate::world::sort_impl_records(&mut builder.impls);
-        builder.impls.dedup();
-        let crate_name_off = builder.str_pool.intern(&builder.crate_name);
-        builder.drop_dedup_maps();
-
-        let num_files = builder.files.len() as u32;
-        let num_lines = builder.stats.lines;
-        let num_defs = builder.defs.len() as u32;
-        let num_impls = builder.impls.len() as u32;
-        let num_imports = builder.imports.len() as u32;
-
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = target_dir.join(format!("{hex}.{}.{seq}.tmp", std::process::id()));
-        let mut tmp_guard = TmpFileGuard::new(&tmp_path);
-        let shard_bytes = stream_write_shard(&tmp_path, &builder, crate_blake3, crate_name_off)?;
-        drop(builder);
-        publish_cas_shard(&tmp_path, &final_path)?;
-        tmp_guard.disarm();
-
-        return Ok(BuiltShardMeta {
-            crate_idx: spec.crate_id,
-            crate_name: spec.name.clone(),
-            shard_kind: spec.shard_kind,
-            is_workspace: false,
-            edition: spec.edition,
-            root_dir_str,
-            crate_blake3,
-            shard_path: final_path,
-            shard_bytes,
-            cas_hit: false,
-            num_files,
-            num_lines,
-            num_defs,
-            num_impls,
-            num_imports,
-            features: spec.features.clone(),
-            deps: spec.deps.clone(),
-            rev_deps: spec.rev_deps.clone(),
-            ws_index: None,
-            ws_index_patch: None,
-            file_hashes: Vec::new(),
-            exported_macro_files: Vec::new(),
-            has_unlinked_existing_outline_mod: false,
-        });
+        unreachable!("external shard extraction loop always returns or errors")
     }
 
     // Workspace crate: single-pass extraction (hashes + extracts + function-level ws_index simultaneously).
@@ -656,20 +768,13 @@ pub fn build_or_reuse_shard(
     );
     let mut file_hashes: Vec<[u8; 32]> = Vec::with_capacity(spec.files.len());
     let mut file_lens: Vec<u64> = Vec::with_capacity(spec.files.len());
+    let mut extracted_file_sigs: Vec<(PathBuf, (u64, u64, u32))> =
+        Vec::with_capacity(spec.files.len());
     let mut read_buf = Vec::new();
     let single_file = spec.files.len() == 1;
     for file_path in &spec.files {
-        read_buf.clear();
-        let Ok(mut f) = File::open(file_path) else {
-            file_hashes.push([0u8; 32]);
-            file_lens.push(0);
-            continue;
-        };
-        if f.read_to_end(&mut read_buf).is_err() {
-            file_hashes.push([0u8; 32]);
-            file_lens.push(0);
-            continue;
-        }
+        let sig = read_file_with_verified_sig(file_path, &mut read_buf)?;
+        extracted_file_sigs.push((file_path.clone(), sig));
         file_lens.push(read_buf.len() as u64);
         let owned_lossy;
         let src: &str = match std::str::from_utf8(&read_buf) {
@@ -681,16 +786,19 @@ pub fn build_or_reuse_shard(
         };
         if single_file && read_buf.len() >= 16 * 1024 {
             let bytes_slice = read_buf.as_slice();
-            let fh = std::thread::scope(|s| {
+            let (fh, extract_res) = std::thread::scope(|s| {
                 let hh = s.spawn(|| *blake3::hash(bytes_slice).as_bytes());
-                builder.extract_file(file_path, src);
-                hh.join()
-                    .unwrap_or_else(|_| *blake3::hash(bytes_slice).as_bytes())
+                let er = builder.try_extract_file(file_path, src);
+                let h = hh
+                    .join()
+                    .unwrap_or_else(|_| *blake3::hash(bytes_slice).as_bytes());
+                (h, er)
             });
+            extract_res?;
             file_hashes.push(fh);
         } else {
             file_hashes.push(*blake3::hash(&read_buf).as_bytes());
-            builder.extract_file(file_path, src);
+            builder.try_extract_file(file_path, src)?;
         }
     }
     drop(read_buf);
@@ -708,6 +816,7 @@ pub fn build_or_reuse_shard(
 
     builder.link_module_files();
     expand_crate_macros(&mut builder, spec, macro_ctx);
+    builder.check_file_id_capacity()?;
     builder.link_module_files();
     crate::world::sort_impl_records(&mut builder.impls);
     builder.impls.dedup();
@@ -754,6 +863,7 @@ pub fn build_or_reuse_shard(
         ws_index,
         ws_index_patch: None,
         file_hashes,
+        extracted_file_sigs,
         exported_macro_files,
         has_unlinked_existing_outline_mod,
     })
@@ -1195,7 +1305,7 @@ pub(crate) fn try_patch_workspace_shard(
     let macro_ctx = ctx.macro_ctx;
     let toolchain_fp = ctx.toolchain_fp;
     let n_files = spec.files.len();
-    if n_files <= 1 || cached_file_hashes.len() != n_files {
+    if n_files <= 1 || n_files > u16::MAX as usize || cached_file_hashes.len() != n_files {
         return Ok(PatchShardOutcome::FallbackRebuild);
     }
 
@@ -1344,6 +1454,7 @@ pub(crate) fn try_patch_workspace_shard(
     struct ExtractedDirtyFile {
         fid: usize,
         file_hash: [u8; 32],
+        file_sig: (u64, u64, u32),
         byte_len: u64,
         has_inner_cfg_or_path: bool,
         has_path_attr: bool,
@@ -1363,7 +1474,8 @@ pub(crate) fn try_patch_workspace_shard(
     let single_job = jobs.len() == 1;
     let extract_one = |fid: usize| -> Option<ExtractedDirtyFile> {
         let path = &spec.files[fid];
-        let owned_bytes = fs::read(path).ok()?;
+        let mut owned_bytes = Vec::new();
+        let file_sig = read_file_with_verified_sig(path, &mut owned_bytes).ok()?;
         let bytes = owned_bytes.as_slice();
         let byte_len = bytes.len() as u64;
         let owned_lossy;
@@ -1391,12 +1503,14 @@ pub(crate) fn try_patch_workspace_shard(
                         spec.shard_kind,
                         edition,
                     );
-                    b.extract_file(path, src);
+                    if b.try_extract_file(path, src).is_err() {
+                        return None;
+                    }
                     let fh = hh
                         .join()
                         .unwrap_or_else(|_| *blake3::hash(bytes).as_bytes());
-                    (fh, hic, hpa, b)
-                })
+                    Some((fh, hic, hpa, b))
+                })?
             } else {
                 let fh = *blake3::hash(bytes).as_bytes();
                 let hic = file_has_inner_cfg_attr(src, edition);
@@ -1412,12 +1526,13 @@ pub(crate) fn try_patch_workspace_shard(
                     spec.shard_kind,
                     edition,
                 );
-                b.extract_file(path, src);
+                b.try_extract_file(path, src).ok()?;
                 (fh, hic, hpa, b)
             };
         Some(ExtractedDirtyFile {
             fid,
             file_hash,
+            file_sig,
             byte_len,
             has_inner_cfg_or_path,
             has_path_attr,
@@ -2152,8 +2267,11 @@ pub(crate) fn try_patch_workspace_shard(
 
     // Collect per-file partial `WorkspaceCratePatch` from the dirty builders.
     let mut dirty_ws_files: Vec<DirtyWsFile> = Vec::with_capacity(dirty_fids.len());
+    let mut extracted_file_sigs: Vec<(PathBuf, (u64, u64, u32))> =
+        Vec::with_capacity(dirty_fids.len());
     for &fid in &dirty_fids {
         let mut ex = extracted_by_fid[fid].take().unwrap();
+        extracted_file_sigs.push((spec.files[fid].clone(), ex.file_sig));
         let Some(mut ws) = ex.builder.ws_index.take() else {
             return Ok(PatchShardOutcome::FallbackRebuild);
         };
@@ -2166,7 +2284,12 @@ pub(crate) fn try_patch_workspace_shard(
             .map(|(ih, _local_f, fn_idx, ctx)| (ih, fn_idx, ctx))
             .collect();
         dirty_ws_files.push(DirtyWsFile {
-            local_file_idx: fid as u16,
+            local_file_idx: u16::try_from(fid).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("crate `{}` local file ID overflow", spec.name),
+                )
+            })?,
             path,
             byte_len,
             fn_count,
@@ -2230,11 +2353,17 @@ pub(crate) fn try_patch_workspace_shard(
         rev_deps: spec.rev_deps.clone(),
         ws_index: None,
         ws_index_patch: Some(WorkspaceCratePatch {
-            num_crate_files: n_files as u16,
+            num_crate_files: u16::try_from(n_files).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("crate `{}` file count overflow", spec.name),
+                )
+            })?,
             dirty_files: dirty_ws_files,
             unchanged_defs_slot_identical,
         }),
         file_hashes: new_file_hashes,
+        extracted_file_sigs,
         exported_macro_files: Vec::new(),
         has_unlinked_existing_outline_mod: false,
     })))
@@ -2539,6 +2668,7 @@ fn expand_crate_macros(
                     .file_path(call.file_idx)
                     .or_else(|| spec.files.get(call.file_idx as usize).map(PathBuf::as_path))
                     .unwrap_or(spec.root_file.as_path());
+                let mut inc_buf = Vec::new();
                 if include_count < MAX_INCLUDE_EXPANSIONS_PER_CRATE
                     && let Some(inc_path) = resolve_include_path(
                         &call.args_src,
@@ -2548,7 +2678,8 @@ fn expand_crate_macros(
                     )
                     && !builder.include_chain_contains(call.file_idx, &inc_path)
                     && included_seen.insert((effective_mod_def, inc_path.clone()))
-                    && let Ok(inc_src) = fs::read_to_string(&inc_path)
+                    && read_file_with_verified_sig(&inc_path, &mut inc_buf).is_ok()
+                    && let Ok(inc_src) = std::str::from_utf8(&inc_buf)
                 {
                     include_count += 1;
                     rstats.add_expanded();
@@ -2556,7 +2687,7 @@ fn expand_crate_macros(
                     builder.extract_included_file_from(
                         call.file_idx,
                         &inc_path,
-                        &inc_src,
+                        inc_src,
                         effective_mod_def,
                         &call.cfg_expr,
                     );
@@ -2906,20 +3037,34 @@ fn update_file_hash(hasher: &mut blake3::Hasher, root_dir: &Path, file_path: &Pa
     hasher.update(bytes);
 }
 
-fn compute_crate_blake3(spec: &DiscoveredCrate, toolchain_fp: &str) -> [u8; 32] {
+fn canonical_crate_root_key(root_dir: &Path) -> String {
+    let canon = rsym_store::canonicalize_clean(root_dir);
+    normalize_path(&canon).to_string_lossy().replace('\\', "/")
+}
+
+pub(crate) fn compute_crate_blake3(
+    spec: &DiscoveredCrate,
+    toolchain_fp: &str,
+) -> io::Result<([u8; 32], Vec<crate::VerifiedFileSig>)> {
     let mut hasher = init_crate_hasher(spec, toolchain_fp);
+    // Include canonicalized/normalized crate root path identity in the external CAS key so:
+    // - Shared `~/.cargo/registry/...` and rustup `rustlib/...` paths stay 100% shared across
+    //   all worktrees, while
+    // - Identical copied path dependencies under different roots never collide and return
+    //   file paths pointing into the wrong checkout!
+    let root_key = canonical_crate_root_key(&spec.root_dir);
+    hasher.update(b"ext-root-v1:");
+    hasher.update(&(root_key.len() as u32).to_le_bytes());
+    hasher.update(root_key.as_bytes());
+
     let mut buf = Vec::with_capacity(64 * 1024);
+    let mut file_sigs = Vec::with_capacity(spec.files.len());
     for file_path in &spec.files {
-        buf.clear();
-        let Ok(mut f) = File::open(file_path) else {
-            continue;
-        };
-        if f.read_to_end(&mut buf).is_err() {
-            continue;
-        }
+        let sig = read_file_with_verified_sig(file_path, &mut buf)?;
+        file_sigs.push((file_path.clone(), sig));
         update_file_hash(&mut hasher, &spec.root_dir, file_path, &buf);
     }
-    *hasher.finalize().as_bytes()
+    Ok((*hasher.finalize().as_bytes(), file_sigs))
 }
 
 fn rel_path_key(root_dir: &Path, file_path: &Path) -> String {
@@ -2964,6 +3109,7 @@ fn make_hit_meta(
     crate_blake3: [u8; 32],
     shard_path: PathBuf,
     hit: CasHitSummary,
+    extracted_file_sigs: Vec<(PathBuf, (u64, u64, u32))>,
 ) -> BuiltShardMeta {
     BuiltShardMeta {
         crate_idx: spec.crate_id,
@@ -2987,6 +3133,7 @@ fn make_hit_meta(
         ws_index: None,
         ws_index_patch: None,
         file_hashes: Vec::new(),
+        extracted_file_sigs,
         exported_macro_files: Vec::new(),
         has_unlinked_existing_outline_mod: false,
     }

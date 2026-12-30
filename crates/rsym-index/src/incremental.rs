@@ -1,24 +1,29 @@
 //! Incremental `.rs`-only refresh, full locked indexing, and degraded-cache reuse.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rayon::prelude::*;
 use rsym_cfg::CfgOptions;
 use rsym_store::{
     CasFileLock, FORMAT_VERSION, MmapWorld, SEMANTIC_VERSION, SHARD_KIND_WORKSPACE, ShardHeader,
     atomic_replace_file, canonicalize_clean, mem, publish_world_atomic, resolve_world_data_path,
     world_file_sig,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::discovery::{
     CargoConfig, DiscoveredCrate, DiscoveredWorkspace, IndexCompleteness, IndexErrorCategory,
     WsCrateManifestSnapshot, discover_workspace_with_fallback, tag_error_with_category,
 };
-use crate::plan::{IndexPlan, PlanCrateStats};
+use crate::plan::{
+    DirtyDetectStatResult, FileSig, IncrementalFallbackReason, IndexPlan, PlanCrateStats,
+    capture_pre_extract_dir_state,
+};
 use crate::shard::{
     BuiltShardMeta, MacroExpandContext, WorkspaceShardPatchCtx, build_or_patch_workspace_shard,
     build_or_reuse_shard,
@@ -26,7 +31,8 @@ use crate::shard::{
 use crate::stamp::{
     collect_direct_path_dep_watch_files, current_toolchain_fingerprint, is_world_fresh_for_config,
     resolve_manifest_file, shard_file_valid, stat_dir_sig, stat_file_sig,
-    world_required_shards_valid, world_stamp_path, write_world_stamp, write_world_stamp_from_plan,
+    world_required_shards_valid, world_stamp_path, write_world_stamp_from_plan,
+    write_world_stamp_with_sigs,
 };
 use crate::world::{build_world_index_incremental, build_world_index_with_cfg};
 use crate::{
@@ -98,33 +104,10 @@ fn file_blake3_bounded(path: &Path, max_bytes: u64) -> Option<[u8; 32]> {
     Some(*blake3::hash(&bytes).as_bytes())
 }
 
-/// Deterministic digest of the sorted `.rs` file names and immediate subdirectories inside `dir`
-/// (catches same-mtime-tick file additions/deletions on coarse-granularity filesystems).
+/// Deterministic digest of the structurally relevant entries inside `dir` (reusing the
+/// fail-closed structural digest from `plan.rs`).
 fn dir_rs_entries_digest(dir: &Path) -> Option<[u8; 32]> {
-    let rd = fs::read_dir(dir).ok()?;
-    let mut names: Vec<(String, bool)> = Vec::new();
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name == "target" {
-            continue;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() {
-            names.push((name, true));
-        } else if name.ends_with(".rs") || name == "Cargo.toml" || name == "Cargo.lock" {
-            names.push((name, false));
-        }
-    }
-    rsym_store::sort_unstable_by_cmp(&mut names, |a, b| a.cmp(b));
-    let mut hasher = blake3::Hasher::new();
-    for (n, is_dir) in names {
-        hasher.update(&[u8::from(is_dir)]);
-        hasher.update(n.as_bytes());
-        hasher.update(&[0]);
-    }
-    Some(*hasher.finalize().as_bytes())
+    crate::plan::dir_structural_entries_digest(dir)
 }
 
 fn sig_is_recent(sig: Option<(u64, u64, u32)>, now_ms: u64) -> bool {
@@ -318,7 +301,7 @@ fn save_degraded_cache_locked(
             }
         }
     }
-    collect_direct_path_dep_watch_files(discovered, &mut manifest_set);
+    collect_direct_path_dep_watch_files(discovered, &mut manifest_set, &mut dir_set);
     let mut manifests: Vec<PathBuf> = manifest_set.into_iter().collect();
     rsym_store::sort_unstable_by_cmp(&mut manifests, |a, b| a.cmp(b));
     let manifest_sigs: Vec<ManifestSigEntry> = manifests
@@ -512,11 +495,37 @@ pub(crate) fn refresh_workspace_incremental_impl(
     index_workspace_locked_impl(opts, offline_only, degraded_world_path)
 }
 
+#[cold]
+fn maybe_log_incremental_fallback(reason: IncrementalFallbackReason) {
+    if let Ok(v) = std::env::var("RSYM_LOG_FALLBACK")
+        && matches!(v.trim(), "1" | "true" | "yes")
+    {
+        eprintln!(
+            "rsym-index: incremental fallback reason={}",
+            reason.as_str()
+        );
+    }
+}
+
 pub(crate) fn try_incremental_refresh_locked(
     opts: &IndexOptions,
     t0: Instant,
 ) -> io::Result<Option<IndexReport>> {
     try_incremental_refresh_locked_impl(opts, t0, false)
+}
+
+pub(crate) fn try_incremental_refresh_locked_impl(
+    opts: &IndexOptions,
+    t0: Instant,
+    fast_lsp_mode: bool,
+) -> io::Result<Option<IndexReport>> {
+    match try_incremental_refresh_locked_with_reason(opts, t0, fast_lsp_mode)? {
+        Ok(report) => Ok(Some(report)),
+        Err(reason) => {
+            maybe_log_incremental_fallback(reason);
+            Ok(None)
+        }
+    }
 }
 
 fn collect_plan_verified_file_sigs(plan: &IndexPlan) -> Vec<VerifiedFileSig> {
@@ -559,19 +568,19 @@ fn shard_file_stat_nonempty(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|md| md.is_file() && md.len() >= min_len)
 }
 
-pub(crate) fn try_incremental_refresh_locked_impl(
+pub(crate) fn try_incremental_refresh_locked_with_reason(
     opts: &IndexOptions,
     t0: Instant,
     fast_lsp_mode: bool,
-) -> io::Result<Option<IndexReport>> {
+) -> io::Result<Result<IndexReport, IncrementalFallbackReason>> {
     let Some(mut plan) = IndexPlan::load(&opts.world_path) else {
-        return Ok(None);
+        return Ok(Err(IncrementalFallbackReason::MissingPlan));
     };
     let Ok(old_world) = MmapWorld::open(&opts.world_path) else {
-        return Ok(None);
+        return Ok(Err(IncrementalFallbackReason::WorldOpenFailed));
     };
     if old_world.crates().len() != plan.crates.len() {
-        return Ok(None);
+        return Ok(Err(IncrementalFallbackReason::CrateCountMismatch));
     }
     let toolchain_fp = current_toolchain_fingerprint(&opts.manifest_path);
     let old_shards_dir = PathBuf::from(old_world.shards_dir());
@@ -580,8 +589,8 @@ pub(crate) fn try_incremental_refresh_locked_impl(
     let old_crates_slice = old_world.crates();
 
     // On `rsym-lsp`'s hot `.rs`-only `didSave` path, overlap BOTH external/sysroot shard `stat()`
-    // checks AND workspace shard header checks with `detect_dirty_crates`.
-    let (dirty_opt, fast_missing_ext, fast_missing_ws) = if fast_lsp_mode && same_shards_dir {
+    // checks AND workspace shard header checks with `detect_dirty_crates_stat_only_with_reason`.
+    let (dirty_res, fast_missing_ext, fast_missing_ws) = if fast_lsp_mode && same_shards_dir {
         let opts_shards_ref = &opts.shards_dir;
         let ws_shards_ref = &ws_shards_dir;
         let old_shards_ref = &old_shards_dir;
@@ -609,7 +618,7 @@ pub(crate) fn try_incremental_refresh_locked_impl(
             let (left, right) = old_crates_slice.split_at(mid);
             let h1 = s.spawn(move || check_chunk(0, left));
             let h2 = s.spawn(move || check_chunk(mid, right));
-            let d = plan.detect_dirty_crates_stat_only(
+            let d = plan.detect_dirty_crates_stat_only_with_reason(
                 &opts.world_path,
                 opts.include_std,
                 opts.allow_proc_macros,
@@ -628,7 +637,7 @@ pub(crate) fn try_incremental_refresh_locked_impl(
         })?
     } else {
         (
-            plan.detect_dirty_crates_stat_only(
+            plan.detect_dirty_crates_stat_only_with_reason(
                 &opts.world_path,
                 opts.include_std,
                 opts.allow_proc_macros,
@@ -639,8 +648,13 @@ pub(crate) fn try_incremental_refresh_locked_impl(
             Vec::new(),
         )
     };
-    let Some((dirty_cids, updated_sigs)) = dirty_opt else {
-        return Ok(None);
+    let DirtyDetectStatResult {
+        dirty_cids,
+        updated_sigs,
+        updated_dir_sigs,
+    } = match dirty_res {
+        Ok(r) => r,
+        Err(reason) => return Ok(Err(reason)),
     };
 
     // Verify both workspace and non-workspace CAS shards for all untouched crates before
@@ -777,8 +791,17 @@ pub(crate) fn try_incremental_refresh_locked_impl(
     }
 
     if dirty_cids.is_empty() && missing_in_old.is_empty() {
-        // Everything matches plan and all referenced shards exist; refresh stamp if missing.
-        if !fast_lsp_mode || !world_stamp_path(&opts.world_path).is_file() {
+        // Everything matches plan and all referenced shards exist; persist any verified
+        // directory mtime updates (e.g. non-structural temp-file churn) and refresh stamp.
+        if !updated_dir_sigs.is_empty() {
+            for (d, sig) in &mut plan.watched_dir_sigs {
+                if let Some(&new_sig) = updated_dir_sigs.get(d) {
+                    *sig = new_sig;
+                }
+            }
+            let _ = write_world_stamp_from_plan(&opts.world_path, &plan);
+            let _ = plan.save_incremental(&opts.world_path);
+        } else if !fast_lsp_mode || !world_stamp_path(&opts.world_path).is_file() {
             let _ = write_world_stamp_from_plan(&opts.world_path, &plan);
         }
         let mut files = 0u64;
@@ -792,7 +815,7 @@ pub(crate) fn try_incremental_refresh_locked_impl(
         let ws_crate_features = collect_plan_ws_crate_features(&plan);
         let verified_file_sigs = Some(collect_plan_verified_file_sigs(&plan));
         let snap = mem::snapshot();
-        return Ok(Some(IndexReport {
+        return Ok(Ok(IndexReport {
             crates_total: plan.crates.len(),
             ws_crates: plan.num_ws_crates,
             ext_crates: plan.num_ext_crates,
@@ -858,7 +881,7 @@ pub(crate) fn try_incremental_refresh_locked_impl(
     let mut dirty_specs: Vec<DirtyCrateSpec<'_>> = Vec::with_capacity(dirty_cids.len());
     for &cid in &dirty_cids {
         let Some(pc) = plan.crates.get(cid as usize) else {
-            return Ok(None);
+            return Ok(Err(IncrementalFallbackReason::CrateCountMismatch));
         };
         let spec = plan.to_discovered_crate(pc);
         let old_shard_path = old_world.shard_path_for(cid);
@@ -902,7 +925,7 @@ pub(crate) fn try_incremental_refresh_locked_impl(
             )?
             else {
                 macro_ctx.shutdown();
-                return Ok(None);
+                return Ok(Err(IncrementalFallbackReason::ShardPatchAborted));
             };
             dirty_built.push(meta);
         }
@@ -1020,7 +1043,7 @@ pub(crate) fn try_incremental_refresh_locked_impl(
         for res in built_results {
             let Some(meta) = res? else {
                 macro_ctx.shutdown();
-                return Ok(None);
+                return Ok(Err(IncrementalFallbackReason::ShardPatchAborted));
             };
             dirty_built.push(meta);
         }
@@ -1031,11 +1054,11 @@ pub(crate) fn try_incremental_refresh_locked_impl(
         for &cid in &repair_non_ws_cids {
             let Some(pc) = plan.crates.get(cid as usize) else {
                 macro_ctx.shutdown();
-                return Ok(None);
+                return Ok(Err(IncrementalFallbackReason::CrateCountMismatch));
             };
             if !pc.root_file.is_file() {
                 macro_ctx.shutdown();
-                return Ok(None);
+                return Ok(Err(IncrementalFallbackReason::IndexedSourceMissing));
             }
             let mut spec = plan.to_discovered_crate(pc);
             spec.files = crate::discovery::discover_crate_files(
@@ -1059,6 +1082,14 @@ pub(crate) fn try_incremental_refresh_locked_impl(
 
     let host_cfg = plan.host_cfg();
     let dirty_summary = PlanCrateStats::take_from(&mut dirty_built);
+    // Capture the exact signatures verified during extraction so we NEVER stamp a newer
+    // on-disk mtime than the bytes that were actually extracted into the new shards.
+    let mut extracted_sigs: FxHashMap<PathBuf, FileSig> = FxHashMap::default();
+    for meta in &mut dirty_built {
+        for (p, sig) in std::mem::take(&mut meta.extracted_file_sigs) {
+            extracted_sigs.insert(p, sig);
+        }
+    }
 
     let world_report = build_world_index_incremental(
         &old_world,
@@ -1070,15 +1101,26 @@ pub(crate) fn try_incremental_refresh_locked_impl(
     )?;
     drop(old_world);
 
-    // Update plan file signatures + per-crate metrics + per-file hashes and rewrite `.rsym/plan.json` + `.stamp`.
+    // Update plan file signatures + verified dir signatures + per-crate metrics + per-file hashes
+    // and rewrite `.rsym/plan.bin` + `.stamp`.
     if let Some(wsig) = world_file_sig(&opts.world_path) {
         plan.world_sig = wsig;
     }
     plan.apply_crate_stats(dirty_summary);
+    if !updated_dir_sigs.is_empty() {
+        for (d, sig) in &mut plan.watched_dir_sigs {
+            if let Some(&new_sig) = updated_dir_sigs.get(d) {
+                *sig = new_sig;
+            }
+        }
+    }
     for c in &mut plan.crates {
         if c.is_workspace {
             for (fpath, len, sec, nsec) in &mut c.files {
-                if let Some(&(nl, ns, nns)) = updated_sigs.get(fpath) {
+                if let Some(&(nl, ns, nns)) = extracted_sigs
+                    .get(fpath)
+                    .or_else(|| updated_sigs.get(fpath))
+                {
                     *len = nl;
                     *sec = ns;
                     *nsec = nns;
@@ -1107,7 +1149,7 @@ pub(crate) fn try_incremental_refresh_locked_impl(
     let world_sig = Some(plan.world_sig);
     let rebuilt_count = dirty_cids.len() + repair_non_ws_cids.len();
     let snap = mem::snapshot();
-    Ok(Some(IndexReport {
+    Ok(Ok(IndexReport {
         crates_total: plan.crates.len(),
         ws_crates: plan.num_ws_crates,
         ext_crates: plan.num_ext_crates,
@@ -1136,6 +1178,352 @@ pub(crate) fn try_incremental_refresh_locked_impl(
         world_sig,
         verified_file_sigs,
     }))
+}
+
+/// Reuse `rustc --print cfg` captured during discovery when `(ws_dir, rustc_cmd, target)` match,
+/// invoking `probe_fn` only on a genuine miss (eliminates duplicate `rustc` spawn on cold index).
+pub(crate) fn resolve_host_cfg_raw_with_probe<F>(
+    discovered: &DiscoveredWorkspace,
+    ws_dir: &Path,
+    rustc_cmd: &OsStr,
+    target: Option<&str>,
+    probe_fn: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String>,
+{
+    if let Some(cached) = discovered.reusable_target_cfg_raw(ws_dir, rustc_cmd, target) {
+        return Some(cached.to_owned());
+    }
+    probe_fn()
+}
+
+/// Estimated source byte weight for LPT crate scheduling (bounded `stat()` budget so warm
+/// cache hits and large workspaces pay < 0.5 ms total).
+const GIANT_CRATE_WEIGHT_BYTES: u64 = 1_500_000;
+const GIANT_CRATE_FILE_THRESHOLD: usize = 120;
+
+fn estimate_crate_weight_bytes(spec: &DiscoveredCrate) -> u64 {
+    let n = spec.files.len();
+    if n == 0 {
+        return 0;
+    }
+    if n <= 8 {
+        let sum: u64 = spec
+            .files
+            .iter()
+            .map(|p| fs::metadata(p).map_or(0, |m| m.len()))
+            .sum();
+        return sum.max((n as u64) * 512);
+    }
+    // Sample up to 8 evenly spaced files (always including `root_file`) and extrapolate.
+    let step = (n / 8).max(1);
+    let mut sampled_bytes = 0u64;
+    let mut sampled_cnt = 0u64;
+    let mut idx = 0usize;
+    while idx < n && sampled_cnt < 8 {
+        sampled_bytes =
+            sampled_bytes.saturating_add(fs::metadata(&spec.files[idx]).map_or(0, |m| m.len()));
+        sampled_cnt += 1;
+        idx += step;
+    }
+    let avg = sampled_bytes / sampled_cnt.max(1);
+    let est = avg.saturating_mul(n as u64);
+    est.max((n as u64) * 6_144)
+}
+
+/// Partition crate indices into `(giant_queue, normal_queue)`, each sorted descending by
+/// estimated weight (LPT: Longest Processing Time first) so tail crates start at T=0 while
+/// concurrent giant-crate scratch memory stays bounded.
+pub(crate) fn partition_crates_lpt(crates: &[DiscoveredCrate]) -> (Vec<usize>, Vec<usize>) {
+    let mut weighted: Vec<(usize, u64, usize)> = crates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i, estimate_crate_weight_bytes(c), c.files.len()))
+        .collect();
+    weighted.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut giant = Vec::new();
+    let mut normal = Vec::new();
+    for (idx, weight, file_cnt) in weighted {
+        if weight >= GIANT_CRATE_WEIGHT_BYTES || file_cnt >= GIANT_CRATE_FILE_THRESHOLD {
+            giant.push(idx);
+        } else {
+            normal.push(idx);
+        }
+    }
+    (giant, normal)
+}
+
+struct GiantGateState {
+    active: usize,
+    next_giant: usize,
+    cancelled: bool,
+}
+
+struct GiantCrateGate {
+    state: Mutex<GiantGateState>,
+    cvar: Condvar,
+    /// Lock-free mirror of `state.cancelled` for fast checks on the normal queue.
+    cancelled_fast: AtomicBool,
+    max_concurrent: usize,
+}
+
+impl GiantCrateGate {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            state: Mutex::new(GiantGateState {
+                active: 0,
+                next_giant: 0,
+                cancelled: false,
+            }),
+            cvar: Condvar::new(),
+            cancelled_fast: AtomicBool::new(false),
+            max_concurrent: max_concurrent.max(1),
+        }
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled_fast.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.cancelled_fast.store(true, Ordering::Release);
+        if let Ok(mut st) = self.state.lock() {
+            st.cancelled = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn try_claim(&self, giant_queue: &[usize]) -> Option<(GiantSlotGuard<'_>, usize)> {
+        if giant_queue.is_empty() || self.is_cancelled() {
+            return None;
+        }
+        let mut st = self.state.lock().ok()?;
+        if st.cancelled || st.next_giant >= giant_queue.len() || st.active >= self.max_concurrent {
+            return None;
+        }
+        let gi = st.next_giant;
+        st.next_giant += 1;
+        st.active += 1;
+        drop(st);
+        Some((GiantSlotGuard { gate: self }, giant_queue[gi]))
+    }
+
+    fn wait_claim(&self, giant_queue: &[usize]) -> Option<(GiantSlotGuard<'_>, usize)> {
+        if giant_queue.is_empty() {
+            return None;
+        }
+        let mut st = self.state.lock().ok()?;
+        loop {
+            if st.cancelled || st.next_giant >= giant_queue.len() {
+                return None;
+            }
+            if st.active < self.max_concurrent {
+                let gi = st.next_giant;
+                st.next_giant += 1;
+                st.active += 1;
+                drop(st);
+                return Some((GiantSlotGuard { gate: self }, giant_queue[gi]));
+            }
+            st = self.cvar.wait(st).ok()?;
+        }
+    }
+}
+
+struct GiantSlotGuard<'a> {
+    gate: &'a GiantCrateGate,
+}
+
+impl Drop for GiantSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.gate.state.lock() {
+            st.active = st.active.saturating_sub(1);
+            self.gate.cvar.notify_all();
+        }
+    }
+}
+
+pub(crate) fn run_lpt_scheduled_with_gate<T, F>(
+    total_len: usize,
+    giant_queue: &[usize],
+    normal_queue: &[usize],
+    num_threads: usize,
+    work: F,
+) -> io::Result<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize, bool) -> io::Result<T> + Sync,
+{
+    if total_len == 0 {
+        return Ok(Vec::new());
+    }
+    let effective_threads = num_threads.clamp(1, total_len);
+    let max_giant_concurrent = if effective_threads >= 3 {
+        (effective_threads / 2).clamp(1, 2)
+    } else {
+        1
+    };
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(effective_threads)
+        .build()
+        .map_err(|e| io::Error::other(format!("rayon pool init: {e}")))?;
+
+    let next_normal = AtomicUsize::new(0);
+    let gate = GiantCrateGate::new(max_giant_concurrent);
+    let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+    let results: Vec<Mutex<Option<T>>> = (0..total_len).map(|_| Mutex::new(None)).collect();
+
+    let run_one = |idx: usize, is_giant: bool| {
+        if gate.is_cancelled() {
+            return;
+        }
+        match work(idx, is_giant) {
+            Ok(val) => {
+                if let Ok(mut slot) = results[idx].lock() {
+                    *slot = Some(val);
+                }
+            }
+            Err(e) => {
+                if let Ok(mut ferr) = first_err.lock()
+                    && ferr.is_none()
+                {
+                    *ferr = Some(e);
+                }
+                gate.cancel();
+            }
+        }
+        if is_giant {
+            rsym_parser::release_thread_scratch();
+            purge_allocator();
+        }
+    };
+
+    pool.broadcast(|_| {
+        loop {
+            if gate.is_cancelled() {
+                break;
+            }
+            if let Some((slot_guard, idx)) = gate.try_claim(giant_queue) {
+                run_one(idx, true);
+                drop(slot_guard);
+                continue;
+            }
+            let ni = next_normal.fetch_add(1, Ordering::Relaxed);
+            if ni < normal_queue.len() {
+                run_one(normal_queue[ni], false);
+                continue;
+            }
+            if let Some((slot_guard, idx)) = gate.wait_claim(giant_queue) {
+                run_one(idx, true);
+                drop(slot_guard);
+                continue;
+            }
+            break;
+        }
+        rsym_parser::release_thread_scratch();
+        purge_allocator();
+    });
+    drop(pool);
+
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    let mut out = Vec::with_capacity(total_len);
+    for slot in results {
+        let val = slot
+            .into_inner()
+            .ok()
+            .flatten()
+            .ok_or_else(|| io::Error::other("missing scheduled crate result"))?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn build_shards_lpt_scheduled(
+    crates: &[DiscoveredCrate],
+    num_threads: usize,
+    shards_dir: &Path,
+    ws_shards_dir: &Path,
+    macro_ctx: &MacroExpandContext,
+    toolchain_fp: &str,
+) -> io::Result<Vec<BuiltShardMeta>> {
+    if crates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if num_threads <= 1 || crates.len() <= 1 {
+        let mut out = Vec::with_capacity(crates.len());
+        for spec in crates {
+            out.push(build_or_reuse_shard(
+                spec,
+                shards_dir,
+                ws_shards_dir,
+                macro_ctx,
+                toolchain_fp,
+            )?);
+        }
+        return Ok(out);
+    }
+
+    let (giant_queue, normal_queue) = partition_crates_lpt(crates);
+    run_lpt_scheduled_with_gate(
+        crates.len(),
+        &giant_queue,
+        &normal_queue,
+        num_threads,
+        |idx, _is_giant| {
+            build_or_reuse_shard(
+                &crates[idx],
+                shards_dir,
+                ws_shards_dir,
+                macro_ctx,
+                toolchain_fp,
+            )
+        },
+    )
+}
+
+/// Ensure any workspace source file that exports (or exported during `MacroExpandContext` scan)
+/// `#[macro_export]` definitions is NEVER stamped with a newer mtime than the exact signature
+/// observed by `MacroExpandContext::build_with_cache`. Returns `false` if a macro-export source
+/// lacked a pre-scan signature (so callers must withhold a fresh stamp/plan).
+pub(crate) fn reconcile_extracted_sigs_with_macro_ctx(
+    built: &[BuiltShardMeta],
+    macro_ctx: &MacroExpandContext,
+    extracted_file_sigs: &mut FxHashMap<PathBuf, FileSig>,
+) -> bool {
+    let mut watched_macro_paths: FxHashSet<&Path> = FxHashSet::default();
+    for (_, _, _, path) in &macro_ctx.exported_macro_sources {
+        if macro_ctx.ws_macro_scan_sigs.contains_key(path) {
+            watched_macro_paths.insert(path.as_path());
+        }
+    }
+    for m in built {
+        if m.is_workspace {
+            for (_, path, _, _, _) in &m.exported_macro_files {
+                watched_macro_paths.insert(path.as_path());
+            }
+        }
+    }
+    let mut can_stamp = true;
+    for p in watched_macro_paths {
+        if let Some(&scan_sig) = macro_ctx.ws_macro_scan_sigs.get(p) {
+            if extracted_file_sigs.get(p) != Some(&scan_sig) {
+                // Pin back to the exact signature `macro_ctx` saw so downstream expansions
+                // built from `macro_ctx` are never falsely advertised as fresh for a newer file!
+                extracted_file_sigs.insert(p.to_path_buf(), scan_sig);
+            }
+        } else {
+            can_stamp = false;
+        }
+    }
+    can_stamp
 }
 
 pub(crate) fn index_workspace_locked(
@@ -1187,10 +1575,18 @@ fn index_workspace_locked_impl(
     })?;
     let ws_dir = canonical_manifest_dir(&opts.manifest_path);
     let rustc_cmd = active_rustc_cmd();
-    let host_cfg_raw = CfgOptions::detect_target_raw_in(
-        Some(rustc_cmd.as_os_str()),
+    let host_cfg_raw = resolve_host_cfg_raw_with_probe(
+        &discovered,
+        &ws_dir,
+        rustc_cmd.as_os_str(),
         norm_cfg.target.as_deref(),
-        Some(&ws_dir),
+        || {
+            CfgOptions::detect_target_raw_in(
+                Some(rustc_cmd.as_os_str()),
+                norm_cfg.target.as_deref(),
+                Some(&ws_dir),
+            )
+        },
     );
     let host_cfg = host_cfg_raw
         .as_deref()
@@ -1211,13 +1607,13 @@ fn index_workspace_locked_impl(
             .unwrap_or(4)
     };
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build()
-        .map_err(|e| io::Error::other(format!("rayon pool init: {e}")))?;
-
     let shards_dir = &opts.shards_dir;
     let ws_shards_dir_ref = &ws_shards_dir;
+    let pre_dir_state = if discovered.completeness == IndexCompleteness::Full {
+        capture_pre_extract_dir_state(&discovered, &world_dir_for(&opts.world_path))
+    } else {
+        FxHashMap::default()
+    };
     let macro_ctx = MacroExpandContext::build_with_cache(
         discovered.workspace_root.clone(),
         discovered.target_directory.clone(),
@@ -1226,27 +1622,75 @@ fn index_workspace_locked_impl(
         opts.allow_proc_macros && discovered.completeness == IndexCompleteness::Full,
     );
     let tc_fp_ref = toolchain_fp.as_str();
-    let mut built: Vec<BuiltShardMeta> = pool
-        .install(|| {
-            discovered
-                .crates
-                .par_iter()
-                .map(|spec| {
-                    build_or_reuse_shard(spec, shards_dir, ws_shards_dir_ref, &macro_ctx, tc_fp_ref)
-                })
-                .collect::<io::Result<Vec<_>>>()
-        })
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                tag_error_with_category(
-                    IndexErrorCategory::IndexWriteError,
-                    &format!("index write error building shard: {e}"),
-                ),
+    let mut built: Vec<BuiltShardMeta> = build_shards_lpt_scheduled(
+        &discovered.crates,
+        num_threads,
+        shards_dir,
+        ws_shards_dir_ref,
+        &macro_ctx,
+        tc_fp_ref,
+    )
+    .map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            tag_error_with_category(
+                IndexErrorCategory::IndexWriteError,
+                &format!("index write error building shard: {e}"),
+            ),
+        )
+    })?;
+
+    // Pre-publication drift check: if any non-macro-export workspace source file changed
+    // concurrently during parallel crate extraction, re-extract that crate once before publishing
+    // `world.ridx`. Crates defining/adding `#[macro_export]` are NEVER single-crate advanced
+    // against a stale `macro_ctx` (instead their pre-drift sig is preserved so freshness detects
+    // the change and rebuilds both the exporter and downstream consumers cleanly).
+    let macro_export_paths: FxHashSet<&Path> = macro_ctx
+        .exported_macro_sources
+        .iter()
+        .map(|(_, _, _, p)| p.as_path())
+        .collect();
+    for (idx, meta) in built.iter_mut().enumerate() {
+        if !meta.is_workspace {
+            continue;
+        }
+        let touches_exported_macro = !meta.exported_macro_files.is_empty()
+            || meta
+                .extracted_file_sigs
+                .iter()
+                .any(|(p, _)| macro_export_paths.contains(p.as_path()));
+        if touches_exported_macro {
+            continue;
+        }
+        let drifted = meta
+            .extracted_file_sigs
+            .iter()
+            .any(|(p, sig)| stat_file_sig(p) != Some(*sig));
+        if drifted {
+            let rebuilt = build_or_reuse_shard(
+                &discovered.crates[idx],
+                shards_dir,
+                ws_shards_dir_ref,
+                &macro_ctx,
+                tc_fp_ref,
             )
-        })?;
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    tag_error_with_category(
+                        IndexErrorCategory::IndexWriteError,
+                        &format!("index write error re-extracting drifted crate: {e}"),
+                    ),
+                )
+            })?;
+            // Only adopt the re-extracted crate if it did not newly introduce `#[macro_export]`
+            // definitions that `macro_ctx` (and downstream crates) never observed.
+            if rebuilt.exported_macro_files.is_empty() {
+                *meta = rebuilt;
+            }
+        }
+    }
     macro_ctx.shutdown();
-    drop(pool);
     purge_allocator();
 
     let is_degraded = discovered.completeness == IndexCompleteness::WorkspaceOnly;
@@ -1303,7 +1747,10 @@ fn index_workspace_locked_impl(
         ..Default::default()
     };
 
-    for m in &built {
+    // Capture exact file signatures verified during extraction/hashing BEFORE `built` is consumed
+    // so `world.ridx.stamp` and `plan.json` never stamp a newer on-disk mtime than what was extracted!
+    let mut extracted_file_sigs: FxHashMap<PathBuf, FileSig> = FxHashMap::default();
+    for m in &mut built {
         if m.cas_hit {
             report.cas_hits += 1;
         } else {
@@ -1315,7 +1762,12 @@ fn index_workspace_locked_impl(
         report.impls += m.num_impls as u64;
         report.imports += m.num_imports as u64;
         report.shards_bytes += m.shard_bytes;
+        for (p, sig) in std::mem::take(&mut m.extracted_file_sigs) {
+            extracted_file_sigs.insert(p, sig);
+        }
     }
+    let macro_sigs_consistent =
+        reconcile_extracted_sigs_with_macro_ctx(&built, &macro_ctx, &mut extracted_file_sigs);
 
     // Move lightweight per-crate counts & workspace per-file hashes for `plan.json` before `built` is consumed.
     let plan_meta_snapshot = PlanCrateStats::take_from(&mut built);
@@ -1345,20 +1797,30 @@ fn index_workspace_locked_impl(
     // Degraded `--no-deps` builds NEVER overwrite full snapshots or get treated as fresh.
     if !is_degraded {
         clear_degraded_cache_locked(&opts.world_path);
-        let _ = write_world_stamp(
-            &opts.world_path,
-            &opts.manifest_path,
-            &discovered,
-            opts.include_std,
-            opts.allow_proc_macros,
-            &opts.cargo_cfg,
-            &toolchain_fp,
-        );
-        if let Some(mut plan) =
-            IndexPlan::from_full_build(opts, host_cfg_raw, &discovered, &macro_ctx, toolchain_fp)
-        {
-            plan.apply_crate_stats(plan_meta_snapshot);
-            let _ = plan.save(&opts.world_path);
+        if macro_sigs_consistent {
+            let _ = write_world_stamp_with_sigs(
+                &opts.world_path,
+                &opts.manifest_path,
+                &discovered,
+                opts.include_std,
+                opts.allow_proc_macros,
+                &opts.cargo_cfg,
+                &toolchain_fp,
+                &extracted_file_sigs,
+                &pre_dir_state,
+            );
+            if let Some(mut plan) = IndexPlan::from_full_build_with_sigs(
+                opts,
+                host_cfg_raw,
+                &discovered,
+                &macro_ctx,
+                toolchain_fp,
+                &extracted_file_sigs,
+                &pre_dir_state,
+            ) {
+                plan.apply_crate_stats(plan_meta_snapshot);
+                let _ = plan.save(&opts.world_path);
+            }
         }
     } else {
         save_degraded_cache_locked(opts, &discovered, &report, &toolchain_fp);

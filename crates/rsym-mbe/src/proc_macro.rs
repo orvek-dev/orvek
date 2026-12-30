@@ -7,7 +7,11 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(any(not(unix), test))]
+use std::io::BufRead;
+#[cfg(not(unix))]
+use std::io::BufReader;
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -29,7 +33,8 @@ use crate::tt::{
 const ENCODE_CLOSE_SPAN_VERSION: u32 = 2;
 const HAS_GLOBAL_SPANS: u32 = 3;
 const EXTENDED_LEAF_DATA: u32 = 5;
-const PM_ROUNDTRIP_TIMEOUT_MS: i32 = 10_000;
+const PM_ROUNDTRIP_TIMEOUT_MS: u64 = 10_000;
+const PM_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 static PM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -301,12 +306,168 @@ struct ProcMacroProcess {
     child: Child,
     stdin: ChildStdin,
     #[cfg(unix)]
-    stdout: BufReader<ChildStdout>,
+    stdout: ChildStdout,
     #[cfg(not(unix))]
-    stdout_rx: std::sync::mpsc::Receiver<io::Result<String>>,
+    stdout_rx: std::sync::mpsc::Receiver<io::Result<Option<String>>>,
     api_version: u32,
     #[cfg(unix)]
-    line_buf: String,
+    pending_stdout: Vec<u8>,
+}
+
+/// Read a single newline-delimited UTF-8 IPC response from a Unix fd/pipe while strictly
+/// enforcing BOTH a whole-response `deadline` (so a partial stalled response cannot hang past
+/// the timeout holding the client mutex) AND a `max_bytes` payload limit.
+#[cfg(unix)]
+fn read_line_bounded_unix<R: Read + AsRawFd>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+    deadline: Instant,
+    max_bytes: usize,
+) -> io::Result<String> {
+    const MAX_RETAINED_PENDING_CAP: usize = 64 * 1024;
+    let mut chunk = [0u8; 8192];
+    let mut scan_from = 0usize;
+    loop {
+        if let Some(rel_nl) = pending[scan_from..].iter().position(|&b| b == b'\n') {
+            let nl = scan_from + rel_nl;
+            if nl > max_bytes {
+                pending.clear();
+                pending.shrink_to_fit();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("proc-macro-srv response exceeded {max_bytes} byte limit"),
+                ));
+            }
+            let line_bytes = pending[..nl].to_vec();
+            pending.drain(..=nl);
+            if pending.is_empty() && pending.capacity() > MAX_RETAINED_PENDING_CAP {
+                pending.shrink_to_fit();
+            }
+            return String::from_utf8(line_bytes).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("proc-macro-srv response is not valid UTF-8: {e}"),
+                )
+            });
+        }
+        scan_from = pending.len();
+        if pending.len() > max_bytes {
+            pending.clear();
+            pending.shrink_to_fit();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("proc-macro-srv response exceeded {max_bytes} byte limit"),
+            ));
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "proc-macro-srv response timed out",
+            ));
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+
+        let mut pfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "proc-macro-srv response timed out",
+            ));
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "proc-macro-srv stdout descriptor invalid",
+            ));
+        }
+
+        // `poll` confirmed readability or EOF/HUP, so a single `read()` returns immediately
+        // with whatever bytes are available without blocking for a full newline.
+        let max_read = chunk
+            .len()
+            .min(max_bytes.saturating_sub(pending.len()).saturating_add(1));
+        match reader.read(&mut chunk[..max_read]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    if pending.is_empty() {
+                        "proc-macro-srv closed stdout"
+                    } else {
+                        "proc-macro-srv closed stdout mid-response"
+                    },
+                ));
+            }
+            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Read one newline-delimited UTF-8 line from a `BufRead` with a strict `max_bytes` cap
+/// (used by the non-Unix reader thread and unit-tested across all platforms).
+#[cfg(any(not(unix), test))]
+fn read_line_bounded_bufread<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut line_bytes = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if line_bytes.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "proc-macro-srv closed stdout mid-response",
+            ));
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            if line_bytes.len().saturating_add(nl) > max_bytes {
+                reader.consume(nl + 1);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("proc-macro-srv response exceeded {max_bytes} byte limit"),
+                ));
+            }
+            line_bytes.extend_from_slice(&buf[..nl]);
+            reader.consume(nl + 1);
+            return String::from_utf8(line_bytes).map(Some).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("proc-macro-srv response is not valid UTF-8: {e}"),
+                )
+            });
+        }
+        let avail = buf.len();
+        if line_bytes.len().saturating_add(avail) > max_bytes {
+            reader.consume(avail);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("proc-macro-srv response exceeded {max_bytes} byte limit"),
+            ));
+        }
+        line_bytes.extend_from_slice(buf);
+        reader.consume(avail);
+    }
 }
 
 impl ProcMacroProcess {
@@ -331,9 +492,9 @@ impl ProcMacroProcess {
         let mut proc = Self {
             child,
             stdin,
-            stdout: BufReader::new(raw_stdout),
+            stdout: raw_stdout,
             api_version: 0,
-            line_buf: String::new(),
+            pending_stdout: Vec::new(),
         };
         #[cfg(not(unix))]
         let mut proc = {
@@ -343,14 +504,13 @@ impl ProcMacroProcess {
                 .spawn(move || {
                     let mut reader = BufReader::new(raw_stdout);
                     loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line) {
-                            Ok(0) => {
-                                let _ = tx.send(Ok(String::new()));
+                        match read_line_bounded_bufread(&mut reader, PM_MAX_RESPONSE_BYTES) {
+                            Ok(None) => {
+                                let _ = tx.send(Ok(None));
                                 break;
                             }
-                            Ok(_) => {
-                                if tx.send(Ok(line)).is_err() {
+                            Ok(Some(line)) => {
+                                if tx.send(Ok(Some(line))).is_err() {
                                     break;
                                 }
                             }
@@ -382,47 +542,27 @@ impl ProcMacroProcess {
         self.stdin.write_all(json.as_bytes())?;
         self.stdin.flush()?;
 
+        let deadline = Instant::now() + Duration::from_millis(PM_ROUNDTRIP_TIMEOUT_MS);
+
         #[cfg(unix)]
-        let raw_line: &str = {
-            self.line_buf.clear();
-            if self.stdout.buffer().is_empty() {
-                let mut pfd = libc::pollfd {
-                    fd: self.stdout.get_ref().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let rc = unsafe { libc::poll(&mut pfd, 1, PM_ROUNDTRIP_TIMEOUT_MS) };
-                if rc == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "proc-macro-srv response timed out",
-                    ));
-                }
-                if rc < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            let n = self.stdout.read_line(&mut self.line_buf)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "proc-macro-srv closed stdout",
-                ));
-            }
-            self.line_buf.trim()
-        };
+        let owned_line: String = read_line_bounded_unix(
+            &mut self.stdout,
+            &mut self.pending_stdout,
+            deadline,
+            PM_MAX_RESPONSE_BYTES,
+        )?;
         #[cfg(not(unix))]
         let owned_line: String = match self
             .stdout_rx
-            .recv_timeout(Duration::from_millis(PM_ROUNDTRIP_TIMEOUT_MS as u64))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
-            Ok(Ok(line)) if line.is_empty() => {
+            Ok(Ok(None)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "proc-macro-srv closed stdout",
                 ));
             }
-            Ok(Ok(line)) => line,
+            Ok(Ok(Some(line))) => line,
             Ok(Err(e)) => return Err(e),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 return Err(io::Error::new(
@@ -437,7 +577,6 @@ impl ProcMacroProcess {
                 ));
             }
         };
-        #[cfg(not(unix))]
         let raw_line: &str = owned_line.trim();
 
         serde_json::from_str::<Response>(raw_line).map_err(|e| {
@@ -1143,4 +1282,128 @@ pub fn flat_tree_to_subtree(flat: FlatTree, version: u32) -> Subtree {
         delimiter: DelimiterKind::Invisible,
         tokens: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_bufread_enforces_max_response_bytes_and_handles_split_lines() {
+        let mut cursor = io::Cursor::new(b"{\"ApiVersionCheck\":5}\n{\"second\":true}\n".to_vec());
+        assert_eq!(
+            read_line_bounded_bufread(&mut cursor, 64).unwrap(),
+            Some("{\"ApiVersionCheck\":5}".to_owned())
+        );
+        assert_eq!(
+            read_line_bounded_bufread(&mut cursor, 64).unwrap(),
+            Some("{\"second\":true}".to_owned())
+        );
+        assert_eq!(read_line_bounded_bufread(&mut cursor, 64).unwrap(), None);
+
+        // Oversized line (with and without newline) must fail with InvalidData.
+        let mut big_with_nl = io::Cursor::new(format!("{}\n", "x".repeat(128)).into_bytes());
+        let err = read_line_bounded_bufread(&mut big_with_nl, 64).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut big_no_nl = io::Cursor::new(vec![b'a'; 128]);
+        let err2 = read_line_bounded_bufread(&mut big_no_nl, 64).unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ipc_reader_enforces_whole_response_deadline_and_size_limit() {
+        use std::os::unix::net::UnixStream;
+
+        // 1. Partial stalled response: writer sends opening bytes without `\n` and stalls.
+        //    Whole-response deadline must fire cleanly instead of blocking forever.
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"{\"ApiVersionCheck\":").unwrap();
+        writer.flush().unwrap();
+        let mut pending = Vec::new();
+        let start = Instant::now();
+        let err = read_line_bounded_unix(
+            &mut reader,
+            &mut pending,
+            start + Duration::from_millis(80),
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "partial response stall must terminate at deadline"
+        );
+        drop(writer);
+
+        // 2. Multi-chunk valid response + coalesced follow-up response.
+        let (mut reader2, mut writer2) = UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || {
+            writer2.write_all(b"{\"Api").unwrap();
+            writer2.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            writer2
+                .write_all(b"VersionCheck\":5}\n{\"ApiVersionCheck\":6}\n")
+                .unwrap();
+            writer2.flush().unwrap();
+        });
+        let mut pending2 = Vec::new();
+        let line1 = read_line_bounded_unix(
+            &mut reader2,
+            &mut pending2,
+            Instant::now() + Duration::from_secs(2),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(line1, "{\"ApiVersionCheck\":5}");
+        let line2 = read_line_bounded_unix(
+            &mut reader2,
+            &mut pending2,
+            Instant::now() + Duration::from_secs(2),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(line2, "{\"ApiVersionCheck\":6}");
+        handle.join().unwrap();
+
+        // 3. Oversized streaming response without newline must fail immediately with InvalidData.
+        let (mut reader3, mut writer3) = UnixStream::pair().unwrap();
+        writer3.write_all(&vec![b'z'; 256]).unwrap();
+        writer3.flush().unwrap();
+        let mut pending3 = Vec::new();
+        let err3 = read_line_bounded_unix(
+            &mut reader3,
+            &mut pending3,
+            Instant::now() + Duration::from_secs(2),
+            64,
+        )
+        .unwrap_err();
+        assert_eq!(err3.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(pending3.capacity(), 0);
+
+        // 4. Exact `max_bytes` payload + `\n` succeeds, and large drained pending buffers release capacity.
+        let (mut reader4, mut writer4) = UnixStream::pair().unwrap();
+        let big_payload_len = 128 * 1024;
+        let handle4 = std::thread::spawn(move || {
+            let mut payload = vec![b'a'; big_payload_len];
+            payload.push(b'\n');
+            writer4.write_all(&payload).unwrap();
+            writer4.flush().unwrap();
+        });
+        let mut pending4 = Vec::new();
+        let got_big = read_line_bounded_unix(
+            &mut reader4,
+            &mut pending4,
+            Instant::now() + Duration::from_secs(2),
+            big_payload_len,
+        )
+        .unwrap();
+        assert_eq!(got_big.len(), big_payload_len);
+        assert!(
+            pending4.is_empty() && pending4.capacity() <= 64 * 1024,
+            "large pending stdout buffer must shrink after draining"
+        );
+        handle4.join().unwrap();
+    }
 }

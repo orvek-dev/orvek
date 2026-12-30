@@ -1,5 +1,6 @@
 //! Cargo workspace, external dependency, and sysroot `std` discovery via `cargo_metadata`.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -956,6 +957,17 @@ fn parse_path_dep_lib_entry_from_toml(
     Some((canonicalize_clean(&full), normalize_crate_ident(eff_name)))
 }
 
+/// Raw `rustc --print cfg` output captured during workspace discovery so cold indexing
+/// reuses it without spawning a duplicate `rustc --print cfg` subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedTargetCfg {
+    pub cwd: PathBuf,
+    pub rustc_cmd: OsString,
+    pub target: Option<String>,
+    pub toolchain_probe_key: String,
+    pub raw: String,
+}
+
 /// Complete discovered workspace + dependency + sysroot crate graph.
 #[derive(Debug, Clone)]
 pub struct DiscoveredWorkspace {
@@ -969,6 +981,31 @@ pub struct DiscoveredWorkspace {
     pub degraded_reason: Option<String>,
     pub error_category: Option<IndexErrorCategory>,
     pub ws_manifest_snapshot: Vec<WsCrateManifestSnapshot>,
+    /// Raw `rustc --print cfg` captured during Cargo discovery (reused by `index_workspace`).
+    pub detected_cfg_raw: Option<DetectedTargetCfg>,
+}
+
+impl DiscoveredWorkspace {
+    /// Return the raw `rustc --print cfg` output captured during discovery when workspace
+    /// toolchain context, active `rustc` command, and target triple match.
+    pub fn reusable_target_cfg_raw(
+        &self,
+        ws_dir: &Path,
+        rustc_cmd: &OsStr,
+        target: Option<&str>,
+    ) -> Option<&str> {
+        let cached = self.detected_cfg_raw.as_ref()?;
+        if cached.rustc_cmd.as_os_str() != rustc_cmd || cached.target.as_deref() != target {
+            return None;
+        }
+        let req_cwd = canonicalize_clean(ws_dir);
+        let req_probe_key = crate::stamp::compute_toolchain_probe_key(&req_cwd, ws_dir, rustc_cmd);
+        if cached.toolchain_probe_key == req_probe_key {
+            Some(cached.raw.as_str())
+        } else {
+            None
+        }
+    }
 }
 
 /// Run `cargo metadata` (preferring `--offline`, falling back to normal resolution) and
@@ -1424,6 +1461,12 @@ pub fn discover_workspace_with_fallback(
     // 4. Wire directed extern-crate dependencies from `resolve.nodes` (full metadata) OR
     //    verified direct workspace-member path declarations (`--no-deps` degraded fallback)
     //    + own-lib + sysroot edges.
+    let norm_cfg = cargo_cfg.normalized();
+    let (snap_target_cfg, detected_cfg_raw) = detect_target_cfg_for_deps(
+        &workspace_root,
+        norm_cfg.target.as_deref(),
+        effective_triple.as_deref(),
+    );
     if metadata.resolve.is_some() {
         for cid in 0..crates.len() {
             let mut edges: Vec<(String, u16)> = Vec::new();
@@ -1456,12 +1499,7 @@ pub fn discover_workspace_with_fallback(
         // are positively verified by canonical manifest path, package name identity, library
         // target existence, dependency kind, optional-feature state, target cfg, and
         // `required_features`. Never guess by name alone and never scan disk for excluded crates.
-        let norm_cfg = cargo_cfg.normalized();
-        let target_cfg = detect_target_cfg_for_deps(
-            &workspace_root,
-            norm_cfg.target.as_deref(),
-            effective_triple.as_deref(),
-        );
+        let target_cfg = snap_target_cfg.as_ref();
         let mut member_dir_to_pkg: FxHashMap<PathBuf, &Package> = FxHashMap::default();
         for id in &metadata.workspace_members {
             if let Some(&pkg) = pkg_map.get(id)
@@ -1518,7 +1556,7 @@ pub fn discover_workspace_with_fallback(
                         && !platform_matches_active_target(
                             &plat.to_string(),
                             effective_triple.as_deref(),
-                            target_cfg.as_ref(),
+                            target_cfg,
                         )
                     {
                         continue;
@@ -1586,12 +1624,6 @@ pub fn discover_workspace_with_fallback(
             );
         }
     }
-    let norm_cfg = cargo_cfg.normalized();
-    let snap_target_cfg = detect_target_cfg_for_deps(
-        &workspace_root,
-        norm_cfg.target.as_deref(),
-        effective_triple.as_deref(),
-    );
     let mut ws_manifest_snapshot: Vec<WsCrateManifestSnapshot> = Vec::with_capacity(num_ws_crates);
     for cid in 0..num_ws_crates {
         let c = &crates[cid];
@@ -1693,6 +1725,7 @@ pub fn discover_workspace_with_fallback(
         degraded_reason,
         error_category,
         ws_manifest_snapshot,
+        detected_cfg_raw,
     })
 }
 
@@ -2341,16 +2374,30 @@ fn detect_target_cfg_for_deps(
     workspace_root: &Path,
     explicit_target: Option<&str>,
     effective_triple: Option<&str>,
-) -> Option<CfgOptions> {
+) -> (Option<CfgOptions>, Option<DetectedTargetCfg>) {
     let rustc_cmd = crate::active_rustc_cmd();
     if let Some(raw) = CfgOptions::detect_target_raw_in(
         Some(rustc_cmd.as_os_str()),
         explicit_target,
         Some(workspace_root),
     ) {
-        return Some(CfgOptions::from_rustc_print_cfg(&raw));
+        let cfg = CfgOptions::from_rustc_print_cfg(&raw);
+        let canon_cwd = canonicalize_clean(workspace_root);
+        let toolchain_probe_key = crate::stamp::compute_toolchain_probe_key(
+            &canon_cwd,
+            workspace_root,
+            rustc_cmd.as_os_str(),
+        );
+        let cached = DetectedTargetCfg {
+            cwd: canon_cwd,
+            rustc_cmd,
+            target: explicit_target.map(str::to_owned),
+            toolchain_probe_key,
+            raw,
+        };
+        return (Some(cfg), Some(cached));
     }
-    effective_triple.map(CfgOptions::target_fallback)
+    (effective_triple.map(CfgOptions::target_fallback), None)
 }
 
 fn platform_matches_active_target(
@@ -3323,6 +3370,7 @@ fn discover_rust_project_workspace(
         degraded_reason: None,
         error_category: None,
         ws_manifest_snapshot,
+        detected_cfg_raw: None,
     })
 }
 

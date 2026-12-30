@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use fst::Map;
@@ -721,6 +721,8 @@ pub struct ShardCache {
     world: Arc<MmapWorld>,
     shards: RwLock<FxHashMap<u16, CachedShard>>,
     access_clock: AtomicU64,
+    /// Exact count of currently cached evictable external shards (updated strictly under `shards` write lock).
+    external_count: AtomicUsize,
     max_external_shards: usize,
 }
 
@@ -735,6 +737,7 @@ impl ShardCache {
             world,
             shards: RwLock::new(FxHashMap::default()),
             access_clock: AtomicU64::new(1),
+            external_count: AtomicUsize::new(0),
             max_external_shards,
         }
     }
@@ -768,13 +771,38 @@ impl ShardCache {
         }
         let path = self.world.shard_path_for(crate_id)?;
         let shard = Arc::new(MmapShard::open(&path).ok()?);
-        let mut evicted: Vec<Arc<MmapShard>> = Vec::new();
+        let mut evicted: Option<Arc<MmapShard>> = None;
         let ret = if let Ok(mut guard) = self.shards.write() {
             let tick = self.access_clock.fetch_add(1, Ordering::Relaxed);
-            let res = if let Some(existing) = guard.get(&crate_id) {
+            if let Some(existing) = guard.get(&crate_id) {
                 existing.last_used.store(tick, Ordering::Relaxed);
                 Arc::clone(&existing.shard)
             } else {
+                let is_ext = self.is_evictable_external(crate_id);
+                if is_ext {
+                    let mut cur_ext = self.external_count.load(Ordering::Relaxed);
+                    if self.max_external_shards > 0 && cur_ext >= self.max_external_shards {
+                        // Single zero-allocation O(N) pass to evict the LRU external victim before
+                        // inserting the new shard (avoids extra map growth at the cap).
+                        let mut victim: Option<(u16, u64)> = None;
+                        for (&cid, entry) in guard.iter() {
+                            if !self.is_evictable_external(cid) {
+                                continue;
+                            }
+                            let ts = entry.last_used.load(Ordering::Relaxed);
+                            if victim.is_none_or(|(_, best_ts)| ts < best_ts) {
+                                victim = Some((cid, ts));
+                            }
+                        }
+                        if let Some((ev_cid, _)) = victim
+                            && let Some(removed) = guard.remove(&ev_cid)
+                        {
+                            cur_ext = cur_ext.saturating_sub(1);
+                            evicted = Some(removed.shard);
+                        }
+                    }
+                    self.external_count.store(cur_ext + 1, Ordering::Relaxed);
+                }
                 guard.insert(
                     crate_id,
                     CachedShard {
@@ -783,34 +811,12 @@ impl ShardCache {
                     },
                 );
                 Arc::clone(&shard)
-            };
-
-            if self.max_external_shards > 0 && self.is_evictable_external(crate_id) {
-                let mut ext_entries: Vec<(u16, u64)> = guard
-                    .iter()
-                    .filter(|&(&cid, _)| cid != crate_id && self.is_evictable_external(cid))
-                    .map(|(&cid, e)| (cid, e.last_used.load(Ordering::Relaxed)))
-                    .collect();
-                // Account for the newly inserted `crate_id` itself.
-                let total_ext = ext_entries.len() + 1;
-                if total_ext > self.max_external_shards {
-                    let over = total_ext - self.max_external_shards;
-                    let batch = (self.max_external_shards / 4).max(1);
-                    let to_evict = over.max(batch).min(ext_entries.len());
-                    crate::sort_unstable_by_cmp(&mut ext_entries, |a, b| a.1.cmp(&b.1));
-                    for &(ev_cid, _) in &ext_entries[..to_evict] {
-                        if let Some(removed) = guard.remove(&ev_cid) {
-                            evicted.push(removed.shard);
-                        }
-                    }
-                }
             }
-            res
         } else {
             shard
         };
-        // Advise evicted mappings cold outside the write lock so readers never block on `madvise`.
-        for ev in evicted {
+        // Advise evicted mapping cold outside the write lock so readers never block on `madvise`.
+        if let Some(ev) = evicted {
             ev.advise_cold();
         }
         Some(ret)
@@ -827,6 +833,7 @@ impl ShardCache {
             let drained: Vec<Arc<MmapShard>> =
                 guard.drain().map(|(_, entry)| entry.shard).collect();
             guard.shrink_to_fit();
+            self.external_count.store(0, Ordering::Relaxed);
             drained
         } else {
             Vec::new()
@@ -843,6 +850,7 @@ impl ShardCache {
         if let Ok(mut guard) = self.shards.write() {
             guard.clear();
             guard.shrink_to_fit();
+            self.external_count.store(0, Ordering::Relaxed);
         }
         self.world.advise_cold();
     }
@@ -1159,9 +1167,30 @@ mod tests {
         // Evicted cold external shards re-load seamlessly on demand.
         assert_eq!(cache.get_shard(2).unwrap().view().crate_name(), "ext_a");
         assert!(cache.loaded_shard_count() <= 5);
+        assert_eq!(cache.external_count.load(Ordering::Relaxed), 3);
+
+        // Verify exact LRU victim selection: after loading 2 (replacing 5 -> cached externals are {6, 7, 2}),
+        // touch 6 so 7 becomes the true LRU, then load 3 -> 7 must be evicted while 6 and 2 stay cached!
+        assert_eq!(cache.get_shard(6).unwrap().view().crate_name(), "ext_e");
+        assert_eq!(cache.get_shard(3).unwrap().view().crate_name(), "ext_b");
+        {
+            let guard = cache.shards.read().unwrap();
+            assert!(guard.contains_key(&0), "workspace shard must stay pinned");
+            assert!(guard.contains_key(&1), "sysroot shard must stay pinned");
+            assert!(guard.contains_key(&2), "recently loaded ext_a must stay");
+            assert!(guard.contains_key(&6), "recently touched ext_e must stay");
+            assert!(guard.contains_key(&3), "newly loaded ext_b must stay");
+            assert!(!guard.contains_key(&7), "true LRU ext_f must be evicted");
+        }
+        assert_eq!(cache.external_count.load(Ordering::Relaxed), 3);
 
         cache.advise_external_cold();
         assert_eq!(cache.loaded_shard_count(), 0);
+        assert_eq!(cache.external_count.load(Ordering::Relaxed), 0);
+
+        // Re-loading after idle purge accurately tracks `external_count` again.
+        assert!(cache.get_shard(2).is_some());
+        assert_eq!(cache.external_count.load(Ordering::Relaxed), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

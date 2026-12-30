@@ -23,7 +23,175 @@ use crate::extract::edition_from_u16;
 use crate::shard::{BuiltShardMeta, MacroExpandContext};
 use crate::{IndexOptions, stat_dir_sig, stat_file_sig};
 
-pub(crate) const PLAN_VERSION: u32 = 6;
+pub(crate) const PLAN_VERSION: u32 = 7;
+
+/// Structured reason why the `.rs`-only incremental fast path declined the saved plan and
+/// fell back to full workspace discovery/rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncrementalFallbackReason {
+    MissingPlan,
+    WorldOpenFailed,
+    CrateCountMismatch,
+    ConfigOrToolchainChanged,
+    WorldSigChanged,
+    ManifestChanged,
+    WatchedDirMissing,
+    WatchedDirStructureChanged,
+    ProcMacroDylibChanged,
+    IndexedSourceMissing,
+    ExportedMacroSourceChanged,
+    TooManyDirtyCrates,
+    ShardPatchAborted,
+}
+
+impl IncrementalFallbackReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingPlan => "missing_plan",
+            Self::WorldOpenFailed => "world_open_failed",
+            Self::CrateCountMismatch => "crate_count_mismatch",
+            Self::ConfigOrToolchainChanged => "config_or_toolchain_changed",
+            Self::WorldSigChanged => "world_sig_changed",
+            Self::ManifestChanged => "manifest_changed",
+            Self::WatchedDirMissing => "watched_dir_missing",
+            Self::WatchedDirStructureChanged => "watched_dir_structure_changed",
+            Self::ProcMacroDylibChanged => "proc_macro_dylib_changed",
+            Self::IndexedSourceMissing => "indexed_source_missing",
+            Self::ExportedMacroSourceChanged => "exported_macro_source_changed",
+            Self::TooManyDirtyCrates => "too_many_dirty_crates",
+            Self::ShardPatchAborted => "shard_patch_aborted",
+        }
+    }
+}
+
+pub(crate) struct DirtyDetectStatResult {
+    pub dirty_cids: Vec<u16>,
+    pub updated_sigs: FxHashMap<PathBuf, FileSig>,
+    pub updated_dir_sigs: FxHashMap<PathBuf, (u64, u32)>,
+}
+
+/// Deterministic BLAKE3 digest of the structurally relevant entries inside `dir`:
+/// immediate subdirectories, `.rs` files (including `build.rs`), and Cargo/project manifests
+/// (`Cargo.toml`, `Cargo.lock`, `rust-project.json`), skipping hidden dotfiles (such as editor
+/// atomic-save temp/lock/swap files `.foo.rs.tmp`, `.#foo.rs`, `.foo.rs.swp`) and `target`.
+///
+/// Fails closed (`None`) on any directory read or `file_type()` error.
+pub(crate) fn dir_structural_entries_digest(dir: &Path) -> Option<[u8; 32]> {
+    const KIND_DIR: u8 = 1;
+    const KIND_SYMLINK_DIR: u8 = 2;
+    const KIND_FILE: u8 = 3;
+    const KIND_SYMLINK_FILE: u8 = 4;
+
+    let rd = fs::read_dir(dir).ok()?;
+    let mut entries: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new();
+    let is_relevant_file = |name: &str| {
+        name.ends_with(".rs") || matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-project.json")
+    };
+    for entry_res in rd {
+        let entry = entry_res.ok()?;
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy();
+        if name.starts_with('.') || name == "target" {
+            continue;
+        }
+        let ft = entry.file_type().ok()?;
+        let raw_bytes = raw_name.as_encoded_bytes().to_vec();
+        if ft.is_dir() {
+            entries.push((KIND_DIR, raw_bytes, Vec::new()));
+        } else if ft.is_symlink() {
+            let path = entry.path();
+            let target_bytes = fs::read_link(&path)
+                .ok()?
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            if path.is_dir() {
+                entries.push((KIND_SYMLINK_DIR, raw_bytes, target_bytes));
+            } else if is_relevant_file(&name) {
+                entries.push((KIND_SYMLINK_FILE, raw_bytes, target_bytes));
+            }
+        } else if is_relevant_file(&name) {
+            entries.push((KIND_FILE, raw_bytes, Vec::new()));
+        }
+    }
+    rsym_store::sort_unstable_by_cmp(&mut entries, |a, b| a.cmp(b));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rsym-dir-struct-v2\0");
+    for (kind, name_bytes, target_bytes) in entries {
+        hasher.update(&[kind]);
+        hasher.update(&(name_bytes.len() as u32).to_le_bytes());
+        hasher.update(&name_bytes);
+        hasher.update(&(target_bytes.len() as u32).to_le_bytes());
+        hasher.update(&target_bytes);
+        hasher.update(&[0]);
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+
+pub(crate) fn capture_pre_extract_dir_state(
+    discovered: &DiscoveredWorkspace,
+    world_dir: &Path,
+) -> FxHashMap<PathBuf, ((u64, u32), [u8; 32])> {
+    let mut dir_set: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut dummy_files: FxHashSet<PathBuf> = FxHashSet::default();
+    dir_set.insert(discovered.workspace_root.clone());
+    for c in &discovered.crates {
+        if !c.is_workspace {
+            continue;
+        }
+        dir_set.insert(c.root_dir.clone());
+        for sub in ["src", "tests", "examples", "benches"] {
+            let sd = c.root_dir.join(sub);
+            if sd.is_dir() {
+                dir_set.insert(sd);
+            }
+        }
+        for f in &c.files {
+            if let Some(p) = f.parent() {
+                dir_set.insert(p.to_path_buf());
+            }
+        }
+    }
+    crate::collect_direct_path_dep_watch_files(discovered, &mut dummy_files, &mut dir_set);
+    let canon_world_dir = rsym_store::canonicalize_clean(world_dir);
+    let mut out = FxHashMap::with_capacity_and_hasher(dir_set.len(), Default::default());
+    for d in dir_set {
+        if rsym_store::canonicalize_clean(&d) == canon_world_dir {
+            continue;
+        }
+        if let Some(pair) = capture_dir_sig_and_digest(&d) {
+            out.insert(d, pair);
+        }
+    }
+    out
+}
+
+fn capture_dir_sig_and_digest(dir: &Path) -> Option<((u64, u32), [u8; 32])> {
+    for _attempt in 0..2u32 {
+        let sig_before = stat_dir_sig(dir)?;
+        let digest = dir_structural_entries_digest(dir)?;
+        let sig_after = stat_dir_sig(dir)?;
+        if sig_before == sig_after {
+            return Some((sig_after, digest));
+        }
+    }
+    None
+}
+
+fn verify_changed_dir_structure(dir: &Path, expected_digest: &[u8; 32]) -> Option<(u64, u32)> {
+    for _attempt in 0..2u32 {
+        let sig_before = stat_dir_sig(dir)?;
+        let live_digest = dir_structural_entries_digest(dir)?;
+        if &live_digest != expected_digest {
+            return None;
+        }
+        let sig_after = stat_dir_sig(dir)?;
+        if sig_before == sig_after {
+            return Some(sig_after);
+        }
+    }
+    None
+}
 
 mod hex32 {
     use serde::{Deserializer, Serializer, de};
@@ -127,6 +295,11 @@ pub(crate) struct IndexPlan {
     pub num_sysroot_crates: usize,
     pub manifest_sigs: Vec<(PathBuf, Option<FileSig>)>,
     pub watched_dir_sigs: Vec<(PathBuf, (u64, u32))>,
+    /// 1-to-1 structural membership BLAKE3 digests for `watched_dir_sigs` so atomic saves
+    /// (temp-file + rename changing dir mtime without changing `.rs`/manifest/subdir membership)
+    /// stay on the incremental fast path.
+    #[serde(default, with = "hex32_vec")]
+    pub watched_dir_digests: Vec<[u8; 32]>,
     #[serde(with = "hex32")]
     pub ws_macro_fingerprint: [u8; 32],
     pub exported_macro_sources: Vec<(String, String, String, PathBuf)>,
@@ -262,12 +435,14 @@ impl IndexPlan {
         }
     }
 
-    pub(crate) fn from_full_build(
+    pub(crate) fn from_full_build_with_sigs(
         opts: &IndexOptions,
         host_cfg_raw: Option<String>,
         discovered: &DiscoveredWorkspace,
         macro_ctx: &MacroExpandContext,
         toolchain_fp: String,
+        extracted_file_sigs: &FxHashMap<PathBuf, FileSig>,
+        pre_dir_state: &FxHashMap<PathBuf, ((u64, u32), [u8; 32])>,
     ) -> Option<Self> {
         let world_path = &opts.world_path;
         let manifest_path = &opts.manifest_path;
@@ -300,7 +475,12 @@ impl IndexPlan {
                     if let Some(p) = f.parent() {
                         dir_set.insert(p.to_path_buf());
                     }
-                    let (len, sec, nsec) = stat_file_sig(f)?;
+                    // Prefer the exact signature captured during extraction so concurrent edits
+                    // after extraction are never stamped as fresh.
+                    let (len, sec, nsec) = extracted_file_sigs
+                        .get(f)
+                        .copied()
+                        .or_else(|| stat_file_sig(f))?;
                     file_sigs.push((f.clone(), len, sec, nsec));
                 }
             }
@@ -323,14 +503,17 @@ impl IndexPlan {
             });
         }
 
-        crate::collect_direct_path_dep_watch_files(discovered, &mut manifest_set);
+        crate::collect_direct_path_dep_watch_files(discovered, &mut manifest_set, &mut dir_set);
 
         let mut manifest_sorted: Vec<PathBuf> = manifest_set.into_iter().collect();
         manifest_sorted.sort();
         let manifest_sigs = manifest_sorted
             .into_iter()
             .map(|p| {
-                let sig = stat_file_sig(&p);
+                let sig = extracted_file_sigs
+                    .get(&p)
+                    .copied()
+                    .or_else(|| stat_file_sig(&p));
                 (p, sig)
             })
             .collect();
@@ -338,10 +521,14 @@ impl IndexPlan {
         let mut dirs_sorted: Vec<PathBuf> = dir_set.into_iter().collect();
         dirs_sorted.sort();
         let mut watched_dir_sigs = Vec::with_capacity(dirs_sorted.len());
+        let mut watched_dir_digests = Vec::with_capacity(dirs_sorted.len());
         for d in dirs_sorted {
-            if let Some(sig) = stat_dir_sig(&d) {
-                watched_dir_sigs.push((d, sig));
-            }
+            let (sig, digest) = pre_dir_state
+                .get(&d)
+                .copied()
+                .or_else(|| capture_dir_sig_and_digest(&d))?;
+            watched_dir_sigs.push((d, sig));
+            watched_dir_digests.push(digest);
         }
 
         let pm_macros: Vec<_> = macro_ctx
@@ -367,6 +554,7 @@ impl IndexPlan {
             num_sysroot_crates: discovered.num_sysroot_crates,
             manifest_sigs,
             watched_dir_sigs,
+            watched_dir_digests,
             ws_macro_fingerprint: macro_ctx.ws_macro_fingerprint,
             exported_macro_sources: macro_ctx.exported_macro_sources.clone(),
             pm_dylib_sigs: macro_ctx.pm_dylib_sigs.clone(),
@@ -387,6 +575,7 @@ impl IndexPlan {
         if plan.plan_version != PLAN_VERSION
             || plan.format_version != FORMAT_VERSION
             || plan.semantic_version != SEMANTIC_VERSION
+            || plan.watched_dir_digests.len() != plan.watched_dir_sigs.len()
         {
             return None;
         }
@@ -483,37 +672,49 @@ impl IndexPlan {
         )
     }
 
-    /// Fast stat-only dirty crate detection (ZERO file reads, ZERO lexing): validates structural
-    /// invariants (`world_sig`, manifests, watched dirs, proc-macro dylibs, existing
-    /// `#[macro_export]` file list) and returns `(dirty_cids, updated_sigs)`. Newly added
-    /// `#[macro_export] macro_rules!` tokens in dirty files are detected identically during
-    /// parallel shard extraction by reusing the already-built `LexedStr`.
-    pub(crate) fn detect_dirty_crates_stat_only(
+    /// Fast stat-only dirty crate detection (ZERO file reads, ZERO lexing) returning a structured
+    /// [`IncrementalFallbackReason`] whenever a full rebuild is required.
+    ///
+    /// Keeps O(1) directory `stat()` as the common-case fast check; ONLY when a watched directory's
+    /// mtime changed (e.g. Zed / Neovim atomic save via temp-file + rename), enumerates that single
+    /// directory's `.rs`/manifest/subdir entries and compares against the saved structural digest.
+    /// Identical membership preserves the millisecond incremental fast path!
+    pub(crate) fn detect_dirty_crates_stat_only_with_reason(
         &self,
         world_path: &Path,
         include_std: bool,
         allow_proc_macros: bool,
         cargo_cfg: &CargoConfig,
         toolchain_fp: &str,
-    ) -> Option<(Vec<u16>, FxHashMap<PathBuf, FileSig>)> {
+    ) -> Result<DirtyDetectStatResult, IncrementalFallbackReason> {
         if self.include_std != include_std
             || self.allow_proc_macros != allow_proc_macros
             || self.cargo_cfg.normalized() != cargo_cfg.normalized()
             || self.toolchain_fp != toolchain_fp
         {
-            return None;
+            return Err(IncrementalFallbackReason::ConfigOrToolchainChanged);
         }
-        if world_file_sig(world_path)? != self.world_sig {
-            return None;
+        if world_file_sig(world_path) != Some(self.world_sig) {
+            return Err(IncrementalFallbackReason::WorldSigChanged);
         }
         for (path, expected_sig) in &self.manifest_sigs {
             if stat_file_sig(path) != *expected_sig {
-                return None;
+                return Err(IncrementalFallbackReason::ManifestChanged);
             }
         }
-        for (dir, expected_sig) in &self.watched_dir_sigs {
-            if stat_dir_sig(dir) != Some(*expected_sig) {
-                return None;
+        let mut updated_dir_sigs: FxHashMap<PathBuf, (u64, u32)> = FxHashMap::default();
+        for (idx, (dir, expected_sig)) in self.watched_dir_sigs.iter().enumerate() {
+            let Some(live_sig) = stat_dir_sig(dir) else {
+                return Err(IncrementalFallbackReason::WatchedDirMissing);
+            };
+            if live_sig != *expected_sig {
+                let Some(expected_digest) = self.watched_dir_digests.get(idx) else {
+                    return Err(IncrementalFallbackReason::WatchedDirStructureChanged);
+                };
+                let Some(verified_sig) = verify_changed_dir_structure(dir, expected_digest) else {
+                    return Err(IncrementalFallbackReason::WatchedDirStructureChanged);
+                };
+                updated_dir_sigs.insert(dir.clone(), verified_sig);
             }
         }
 
@@ -525,16 +726,16 @@ impl IndexPlan {
                     .collect();
             rsym_store::sort_unstable_by_cmp(&mut live_dylibs, |a, b| a.0.cmp(&b.0));
             if live_dylibs.len() != self.pm_dylib_sigs.len() {
-                return None;
+                return Err(IncrementalFallbackReason::ProcMacroDylibChanged);
             }
             for ((cname, dpath), (pcname, pdpath, plen, psec, pnsec)) in
                 live_dylibs.iter().zip(self.pm_dylib_sigs.iter())
             {
                 if cname != pcname || dpath != pdpath {
-                    return None;
+                    return Err(IncrementalFallbackReason::ProcMacroDylibChanged);
                 }
                 if stat_file_sig(dpath) != Some((*plen, *psec, *pnsec)) {
-                    return None;
+                    return Err(IncrementalFallbackReason::ProcMacroDylibChanged);
                 }
             }
         }
@@ -554,12 +755,14 @@ impl IndexPlan {
             }
             let mut crate_dirty = false;
             for (fpath, len, sec, nsec) in &c.files {
-                let cur_sig = stat_file_sig(fpath)?;
+                let Some(cur_sig) = stat_file_sig(fpath) else {
+                    return Err(IncrementalFallbackReason::IndexedSourceMissing);
+                };
                 if cur_sig != (*len, *sec, *nsec) {
                     // Editing a file that defines/adds `#[macro_export]` can affect downstream crates;
                     // fall back to full rebuild so cross-crate macro expansions stay exact.
                     if macro_export_files.contains(fpath.as_path()) {
-                        return None;
+                        return Err(IncrementalFallbackReason::ExportedMacroSourceChanged);
                     }
                     crate_dirty = true;
                     updated_sigs.insert(fpath.clone(), cur_sig);
@@ -573,10 +776,35 @@ impl IndexPlan {
         // If > 8 workspace crates changed simultaneously (e.g., `git checkout`), full parallel
         // rebuild is cleaner and avoids sequential overhead.
         if dirty_cids.len() > 8 {
-            return None;
+            return Err(IncrementalFallbackReason::TooManyDirtyCrates);
         }
 
-        Some((dirty_cids, updated_sigs))
+        Ok(DirtyDetectStatResult {
+            dirty_cids,
+            updated_sigs,
+            updated_dir_sigs,
+        })
+    }
+
+    /// Backwards-compatible wrapper over [`Self::detect_dirty_crates_stat_only_with_reason`].
+    #[cfg(test)]
+    pub(crate) fn detect_dirty_crates_stat_only(
+        &self,
+        world_path: &Path,
+        include_std: bool,
+        allow_proc_macros: bool,
+        cargo_cfg: &CargoConfig,
+        toolchain_fp: &str,
+    ) -> Option<(Vec<u16>, FxHashMap<PathBuf, FileSig>)> {
+        self.detect_dirty_crates_stat_only_with_reason(
+            world_path,
+            include_std,
+            allow_proc_macros,
+            cargo_cfg,
+            toolchain_fp,
+        )
+        .ok()
+        .map(|r| (r.dirty_cids, r.updated_sigs))
     }
 
     /// Validate structural invariants (world sig, manifests, lockfile, watched directories,
@@ -830,6 +1058,7 @@ mod tests {
         let rs_sig = stat_file_sig(&rs_path).unwrap();
         let exp_sig = stat_file_sig(&exported_rs_path).unwrap();
         let dir_sig = stat_dir_sig(&src_dir).unwrap();
+        let dir_digest = dir_structural_entries_digest(&src_dir).unwrap();
 
         let make_plan = |exported_sources: Vec<(String, String, String, PathBuf)>| IndexPlan {
             plan_version: PLAN_VERSION,
@@ -848,6 +1077,7 @@ mod tests {
             num_sysroot_crates: 0,
             manifest_sigs: Vec::new(),
             watched_dir_sigs: vec![(src_dir.clone(), dir_sig)],
+            watched_dir_digests: vec![dir_digest],
             ws_macro_fingerprint: [0u8; 32],
             exported_macro_sources: exported_sources,
             pm_dylib_sigs: Vec::new(),
@@ -946,6 +1176,7 @@ mod tests {
             num_sysroot_crates: 0,
             manifest_sigs: Vec::new(),
             watched_dir_sigs: Vec::new(),
+            watched_dir_digests: Vec::new(),
             ws_macro_fingerprint: [0u8; 32],
             exported_macro_sources: Vec::new(),
             pm_dylib_sigs: vec![(
@@ -980,5 +1211,159 @@ mod tests {
                 .is_none(),
             "disabled policy must never resolve proc macros"
         );
+    }
+
+    #[test]
+    fn atomic_save_preserves_incremental_fast_path_while_structural_changes_fall_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsym-plan-atomic-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let world_path = dir.join("world.ridx");
+        let rs_path = src_dir.join("lib.rs");
+
+        fs::write(&world_path, b"dummy-world").unwrap();
+        fs::write(&rs_path, "pub fn v1() {}\n").unwrap();
+
+        let world_sig = world_file_sig(&world_path).unwrap();
+        let rs_sig = stat_file_sig(&rs_path).unwrap();
+        // Force a different stored dir mtime so even on coarse filesystems the directory-changed
+        // membership verification path is exercised deterministically.
+        let orig_dir_sig = stat_dir_sig(&src_dir).unwrap();
+        let stale_dir_sig = (orig_dir_sig.0.saturating_sub(5), orig_dir_sig.1);
+        let dir_digest = dir_structural_entries_digest(&src_dir).unwrap();
+
+        let plan = IndexPlan {
+            plan_version: PLAN_VERSION,
+            format_version: FORMAT_VERSION,
+            semantic_version: SEMANTIC_VERSION,
+            toolchain_fp: "fp".to_owned(),
+            include_std: false,
+            allow_proc_macros: false,
+            cargo_cfg: CargoConfig::default(),
+            world_sig,
+            workspace_root: dir.clone(),
+            target_directory: dir.join("target"),
+            host_cfg_raw: None,
+            num_ws_crates: 1,
+            num_ext_crates: 0,
+            num_sysroot_crates: 0,
+            manifest_sigs: Vec::new(),
+            watched_dir_sigs: vec![(src_dir.clone(), stale_dir_sig)],
+            watched_dir_digests: vec![dir_digest],
+            ws_macro_fingerprint: [0u8; 32],
+            exported_macro_sources: Vec::new(),
+            pm_dylib_sigs: Vec::new(),
+            pm_macros: Vec::new(),
+            ws_manifest_snapshot: Vec::new(),
+            crates: vec![PlanCrate {
+                crate_id: 0,
+                name: "demo".to_owned(),
+                shard_kind: 0,
+                is_workspace: true,
+                edition: 2024,
+                root_dir: dir.clone(),
+                root_file: rs_path.clone(),
+                files: vec![(rs_path.clone(), rs_sig.0, rs_sig.1, rs_sig.2)],
+                file_hashes: Vec::new(),
+                features: Vec::new(),
+                deps: Vec::new(),
+                rev_deps: Vec::new(),
+                shard_bytes: 0,
+                num_lines: 0,
+                num_imports: 0,
+            }],
+        };
+
+        // 1. Atomic save: write sibling temp file and rename over `lib.rs` (changing `src/` mtime).
+        let tmp_rs = src_dir.join(".lib.rs.atomic.tmp");
+        fs::write(&tmp_rs, "pub fn v2_atomic_saved() -> u32 { 42 }\n").unwrap();
+        fs::rename(&tmp_rs, &rs_path).unwrap();
+        let res = plan
+            .detect_dirty_crates_stat_only_with_reason(
+                &world_path,
+                false,
+                false,
+                &CargoConfig::default(),
+                "fp",
+            )
+            .expect("atomic save with identical dir membership must stay on fast path");
+        assert_eq!(res.dirty_cids, vec![0]);
+        assert!(res.updated_sigs.contains_key(&rs_path));
+        assert!(res.updated_dir_sigs.contains_key(&src_dir));
+
+        // 2. Adding a new `.rs` file must trigger `WatchedDirStructureChanged` fallback.
+        let added_rs = src_dir.join("added.rs");
+        fs::write(&added_rs, "pub fn added() {}\n").unwrap();
+        assert_eq!(
+            plan.detect_dirty_crates_stat_only_with_reason(
+                &world_path,
+                false,
+                false,
+                &CargoConfig::default(),
+                "fp",
+            )
+            .err(),
+            Some(IncrementalFallbackReason::WatchedDirStructureChanged)
+        );
+        fs::remove_file(&added_rs).unwrap();
+
+        // 3. Adding a new subdirectory must trigger `WatchedDirStructureChanged` fallback.
+        let new_sub = src_dir.join("submod");
+        fs::create_dir_all(&new_sub).unwrap();
+        assert_eq!(
+            plan.detect_dirty_crates_stat_only_with_reason(
+                &world_path,
+                false,
+                false,
+                &CargoConfig::default(),
+                "fp",
+            )
+            .err(),
+            Some(IncrementalFallbackReason::WatchedDirStructureChanged)
+        );
+        fs::remove_dir(&new_sub).unwrap();
+
+        // 4. Retargeting a symlinked subdirectory or `.rs` file must invalidate the structural digest.
+        #[cfg(unix)]
+        {
+            let target_a = dir.join("sym_target_a");
+            let target_b = dir.join("sym_target_b");
+            fs::create_dir_all(&target_a).unwrap();
+            fs::create_dir_all(&target_b).unwrap();
+            let link = src_dir.join("linked_mod");
+            std::os::unix::fs::symlink(&target_a, &link).unwrap();
+            let dig_a = dir_structural_entries_digest(&src_dir).unwrap();
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&target_b, &link).unwrap();
+            let dig_b = dir_structural_entries_digest(&src_dir).unwrap();
+            assert_ne!(
+                dig_a, dig_b,
+                "retargeting a symlinked subdirectory must change dir_structural_entries_digest"
+            );
+            fs::remove_file(&link).unwrap();
+        }
+
+        // 5. Deleting an existing `.rs` file must trigger `WatchedDirStructureChanged` fallback.
+        fs::remove_file(&rs_path).unwrap();
+        assert_eq!(
+            plan.detect_dirty_crates_stat_only_with_reason(
+                &world_path,
+                false,
+                false,
+                &CargoConfig::default(),
+                "fp",
+            )
+            .err(),
+            Some(IncrementalFallbackReason::WatchedDirStructureChanged)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

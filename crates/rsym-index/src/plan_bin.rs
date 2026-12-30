@@ -17,7 +17,7 @@ use crate::plan::{
 };
 
 const PLAN_BIN_MAGIC: &[u8; 4] = b"RSYB";
-const PLAN_BIN_VERSION: u32 = 1;
+const PLAN_BIN_VERSION: u32 = 2;
 
 pub(crate) fn plan_bin_path_for(world_path: &Path) -> PathBuf {
     world_path
@@ -325,6 +325,11 @@ pub(crate) fn encode_plan(plan: &IndexPlan, base_plan_json_sig: FileSig) -> Opti
         w.u32(*nsec);
     }
 
+    w.u32(plan.watched_dir_digests.len() as u32);
+    for d in &plan.watched_dir_digests {
+        w.buf.extend_from_slice(d);
+    }
+
     w.buf.extend_from_slice(&plan.ws_macro_fingerprint);
 
     w.u32(plan.exported_macro_sources.len() as u32);
@@ -502,6 +507,17 @@ pub(crate) fn load_plan(world_path: &Path, expected_json_sig: FileSig) -> Option
         watched_dir_sigs.push((p, (sec, nsec)));
     }
 
+    let n_dir_dig = r.u32()? as usize;
+    if n_dir_dig != n_dir {
+        return None;
+    }
+    let mut watched_dir_digests = Vec::with_capacity(n_dir_dig.min(4096));
+    for _ in 0..n_dir_dig {
+        let mut d = [0u8; 32];
+        d.copy_from_slice(r.take(32)?);
+        watched_dir_digests.push(d);
+    }
+
     let mut ws_macro_fingerprint = [0u8; 32];
     ws_macro_fingerprint.copy_from_slice(r.take(32)?);
 
@@ -618,6 +634,7 @@ pub(crate) fn load_plan(world_path: &Path, expected_json_sig: FileSig) -> Option
         num_sysroot_crates,
         manifest_sigs,
         watched_dir_sigs,
+        watched_dir_digests,
         ws_macro_fingerprint,
         exported_macro_sources,
         pm_dylib_sigs,

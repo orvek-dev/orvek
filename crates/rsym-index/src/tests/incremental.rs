@@ -2580,3 +2580,884 @@ fn exported_macro_spaced_syntax_path_swap_cfg_toggle_and_include_promotion_stay_
         "promoting an unattached #[macro_export] file via include!() must abort to full rebuild"
     );
 }
+
+#[test]
+fn atomic_save_rename_stays_incremental_and_add_delete_falls_back() {
+    let tmp = TempDirGuard::new("atomic_save_fast_path");
+    let ws = tmp.path().join("ws");
+    let src_dir = ws.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"atomic_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib_rs = src_dir.join("lib.rs");
+    let helper_rs = src_dir.join("helper.rs");
+    write_test_file(
+        &lib_rs,
+        "pub mod helper;\npub fn entry() -> u32 { helper::v1_fn() }\n",
+    );
+    write_test_file(&helper_rs, "pub fn v1_fn() -> u32 { 1 }\n");
+
+    let world_path = ws.join(".rsym/world.ridx");
+    let opts = IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: tmp.path().join("shards"),
+        include_std: false,
+        threads: 2,
+        ..Default::default()
+    };
+
+    // 1. Initial cold build.
+    let cold = index_workspace(&opts).unwrap();
+    assert!(!cold.incremental);
+    assert!(is_world_fresh_for_config(
+        &world_path,
+        &opts.manifest_path,
+        false,
+        false,
+        &opts.cargo_cfg,
+    ));
+    let dir_sig_before = stat_dir_sig(&src_dir).unwrap();
+
+    // 2. Zed/Neovim-style atomic save: write sibling hidden temp file + rename over `helper.rs`.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let tmp_hidden = src_dir.join(".helper.rs.atomic.tmp");
+    fs::write(&tmp_hidden, "pub fn v2_atomic_fn() -> u32 { 2 }\n").unwrap();
+    fs::rename(&tmp_hidden, &helper_rs).unwrap();
+    let dir_sig_after = stat_dir_sig(&src_dir).unwrap();
+    assert_ne!(
+        dir_sig_before, dir_sig_after,
+        "atomic temp-file + rename must advance watched directory mtime"
+    );
+
+    let fast = try_refresh_workspace_incremental_fast_only_with_reason(&opts)
+        .unwrap()
+        .expect("atomic save with identical dir membership must stay on incremental fast path");
+    assert!(fast.incremental);
+    assert!(
+        is_world_fresh_for_config(
+            &world_path,
+            &opts.manifest_path,
+            false,
+            false,
+            &opts.cargo_cfg,
+        ),
+        "stamp and plan must persist updated directory mtime after atomic save"
+    );
+    {
+        let w = MmapWorld::open(&world_path).unwrap();
+        assert!(!w.lookup_exact_symbol("v2_atomic_fn").is_empty());
+        assert!(w.lookup_exact_symbol("v1_fn").is_empty());
+    }
+
+    // 3. Second consecutive atomic save (via non-hidden temp file + rename, proving `plan.bin`
+    //    retained `watched_dir_digests` across incremental refreshes).
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let tmp_plain = src_dir.join("helper.rs.4913.tmp");
+    fs::write(&tmp_plain, "pub fn v3_atomic_fn() -> u32 { 3 }\n").unwrap();
+    fs::rename(&tmp_plain, &helper_rs).unwrap();
+    let fast2 = try_refresh_workspace_incremental_fast_only_with_reason(&opts)
+        .unwrap()
+        .expect("second atomic save must still stay on incremental fast path");
+    assert!(fast2.incremental);
+    {
+        let w = MmapWorld::open(&world_path).unwrap();
+        assert!(!w.lookup_exact_symbol("v3_atomic_fn").is_empty());
+    }
+
+    // 4. Adding a brand-new `.rs` file MUST fall back with `WatchedDirStructureChanged`.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let added_rs = src_dir.join("extra.rs");
+    write_test_file(&added_rs, "pub fn added_mod_fn() -> u32 { 99 }\n");
+    write_test_file(
+        &lib_rs,
+        "pub mod extra;\npub mod helper;\npub fn entry() -> u32 { helper::v3_atomic_fn() + extra::added_mod_fn() }\n",
+    );
+    assert_eq!(
+        try_refresh_workspace_incremental_fast_only_with_reason(&opts)
+            .unwrap()
+            .err(),
+        Some(IncrementalFallbackReason::WatchedDirStructureChanged)
+    );
+    let after_add = refresh_workspace_incremental(&opts).unwrap();
+    assert!(!after_add.incremental);
+    {
+        let w = MmapWorld::open(&world_path).unwrap();
+        assert!(!w.lookup_exact_symbol("added_mod_fn").is_empty());
+    }
+
+    // 5. Deleting a `.rs` file MUST fall back with `WatchedDirStructureChanged`.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    fs::remove_file(&added_rs).unwrap();
+    write_test_file(
+        &lib_rs,
+        "pub mod helper;\npub fn entry() -> u32 { helper::v3_atomic_fn() }\n",
+    );
+    assert_eq!(
+        try_refresh_workspace_incremental_fast_only_with_reason(&opts)
+            .unwrap()
+            .err(),
+        Some(IncrementalFallbackReason::WatchedDirStructureChanged)
+    );
+    let after_del = refresh_workspace_incremental(&opts).unwrap();
+    assert!(!after_del.incremental);
+    {
+        let w = MmapWorld::open(&world_path).unwrap();
+        assert!(w.lookup_exact_symbol("added_mod_fn").is_empty());
+    }
+}
+
+#[test]
+fn nested_path_dependency_rs_edit_and_new_file_invalidate_stamp() {
+    let tmp = TempDirGuard::new("nested_path_dep_watch");
+    let dep = tmp.path().join("local-dep");
+    let ws = tmp.path().join("app");
+    fs::create_dir_all(dep.join("src/nested")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname = \"local-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(dep.join("src/lib.rs"), "pub mod nested;\n").unwrap();
+    fs::write(dep.join("src/nested/mod.rs"), "pub mod leaf;\n").unwrap();
+    let nested_leaf = dep.join("src/nested/leaf.rs");
+    write_test_file(&nested_leaf, "pub fn nested_v1() -> u32 { 1 }\n");
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlocal-dep = { path = \"../local-dep\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn use_dep() -> u32 { local_dep::nested::leaf::nested_v1() }\n",
+    )
+    .unwrap();
+
+    let world_path = ws.join(".rsym/world.ridx");
+    let opts = IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: tmp.path().join("shards"),
+        include_std: false,
+        threads: 2,
+        ..Default::default()
+    };
+
+    index_workspace(&opts).unwrap();
+    assert!(is_world_fresh_for_config(
+        &world_path,
+        &opts.manifest_path,
+        false,
+        false,
+        &opts.cargo_cfg,
+    ));
+    {
+        let w = MmapWorld::open(&world_path).unwrap();
+        assert!(!w.lookup_exact_symbol("nested_v1").is_empty());
+    }
+
+    // 1. Edit ONLY the nested module `.rs` file inside the non-member local path dependency
+    //    (leaving `local-dep/Cargo.toml` and `local-dep/src/lib.rs` untouched).
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    write_test_file(&nested_leaf, "pub fn nested_v2() -> u32 { 2 }\n");
+    assert!(
+        !is_world_fresh_for_config(
+            &world_path,
+            &opts.manifest_path,
+            false,
+            false,
+            &opts.cargo_cfg,
+        ),
+        "editing a nested .rs file inside a local path dependency must invalidate world stamp"
+    );
+    assert_eq!(
+        try_refresh_workspace_incremental_fast_only_with_reason(&opts)
+            .unwrap()
+            .err(),
+        Some(IncrementalFallbackReason::ManifestChanged)
+    );
+
+    let rebuilt = refresh_workspace_incremental(&opts).unwrap();
+    assert!(!rebuilt.incremental);
+    {
+        let w = MmapWorld::open(&world_path).unwrap();
+        assert!(!w.lookup_exact_symbol("nested_v2").is_empty());
+        assert!(w.lookup_exact_symbol("nested_v1").is_empty());
+    }
+
+    // 2. Adding a new `.rs` file in the nested path-dep subdirectory must also invalidate freshness.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    write_test_file(&dep.join("src/nested/extra.rs"), "pub fn extra_dep() {}\n");
+    assert!(
+        !is_world_fresh_for_config(
+            &world_path,
+            &opts.manifest_path,
+            false,
+            false,
+            &opts.cargo_cfg,
+        ),
+        "adding a new .rs file inside a nested path-dep dir must invalidate world stamp"
+    );
+}
+
+#[test]
+fn external_cas_separates_roots_keeps_shared_registry_hits_and_propagates_read_errors() {
+    let tmp = TempDirGuard::new("ext_cas_root_safety");
+    let shards_dir = tmp.path().join("shards");
+    let ws_shards_dir = tmp.path().join("ws_shards");
+    fs::create_dir_all(&shards_dir).unwrap();
+    fs::create_dir_all(&ws_shards_dir).unwrap();
+
+    let copy_a = tmp.path().join("worktree_a/vendor/dep");
+    let copy_b = tmp.path().join("worktree_b/vendor/dep");
+    let reg = tmp.path().join("cargo_registry/dep-1.0.0");
+    for d in [&copy_a, &copy_b, &reg] {
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(
+            d.join("src/lib.rs"),
+            "pub fn identical_api() -> u32 { 7 }\n",
+        )
+        .unwrap();
+    }
+
+    let make_ext_spec = |root: PathBuf, lib: PathBuf| DiscoveredCrate {
+        crate_id: 1,
+        name: "dep".to_owned(),
+        shard_kind: rsym_store::SHARD_KIND_EXTERNAL,
+        is_workspace: false,
+        edition: 2021,
+        root_dir: root,
+        root_file: lib.clone(),
+        files: vec![lib],
+        features: Vec::new(),
+        deps: Vec::new(),
+        rev_deps: Vec::new(),
+    };
+
+    let macro_ctx = crate::shard::MacroExpandContext::empty(tmp.path().to_path_buf());
+    let spec_a = make_ext_spec(copy_a.clone(), copy_a.join("src/lib.rs"));
+    let spec_b = make_ext_spec(copy_b.clone(), copy_b.join("src/lib.rs"));
+
+    // 1. Two identical copies under different roots MUST produce distinct CAS keys and shards
+    //    referencing their own root paths (never colliding!).
+    let meta_a = crate::shard::build_or_reuse_shard(
+        &spec_a,
+        &shards_dir,
+        &ws_shards_dir,
+        &macro_ctx,
+        "tc-fp-test",
+    )
+    .unwrap();
+    let meta_b = crate::shard::build_or_reuse_shard(
+        &spec_b,
+        &shards_dir,
+        &ws_shards_dir,
+        &macro_ctx,
+        "tc-fp-test",
+    )
+    .unwrap();
+    assert!(!meta_a.cas_hit);
+    assert!(
+        !meta_b.cas_hit,
+        "distinct crate root must not collide in CAS"
+    );
+    assert_ne!(meta_a.crate_blake3, meta_b.crate_blake3);
+    let shard_a = rsym_store::MmapShard::open(&meta_a.shard_path).unwrap();
+    let shard_b = rsym_store::MmapShard::open(&meta_b.shard_path).unwrap();
+    assert_eq!(
+        Path::new(shard_a.view().str_at(shard_a.view().files()[0].path_off)),
+        copy_a.join("src/lib.rs").as_path()
+    );
+    assert_eq!(
+        Path::new(shard_b.view().str_at(shard_b.view().files()[0].path_off)),
+        copy_b.join("src/lib.rs").as_path()
+    );
+
+    // 2. Shared registry/sysroot location across different worktrees (even via unnormalized `./`)
+    //    MUST still produce an identical CAS key and 100% cache hit!
+    let spec_reg1 = make_ext_spec(reg.clone(), reg.join("src/lib.rs"));
+    let spec_reg2 = make_ext_spec(
+        tmp.path().join("cargo_registry/./dep-1.0.0"),
+        reg.join("src/lib.rs"),
+    );
+    let meta_r1 = crate::shard::build_or_reuse_shard(
+        &spec_reg1,
+        &shards_dir,
+        &ws_shards_dir,
+        &macro_ctx,
+        "tc-fp-test",
+    )
+    .unwrap();
+    let meta_r2 = crate::shard::build_or_reuse_shard(
+        &spec_reg2,
+        &shards_dir,
+        &ws_shards_dir,
+        &macro_ctx,
+        "tc-fp-test",
+    )
+    .unwrap();
+    assert!(!meta_r1.cas_hit);
+    assert!(
+        meta_r2.cas_hit,
+        "shared registry crate must hit CAS across worktrees"
+    );
+    assert_eq!(meta_r1.crate_blake3, meta_r2.crate_blake3);
+
+    // 3. Missing required source files MUST return an error instead of being silently skipped.
+    let missing_ext = make_ext_spec(copy_a.clone(), copy_a.join("src/does_not_exist.rs"));
+    assert_eq!(
+        crate::shard::build_or_reuse_shard(
+            &missing_ext,
+            &shards_dir,
+            &ws_shards_dir,
+            &macro_ctx,
+            "tc-fp-test",
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::NotFound
+    );
+    let mut missing_ws = missing_ext;
+    missing_ws.is_workspace = true;
+    missing_ws.shard_kind = SHARD_KIND_WORKSPACE;
+    assert_eq!(
+        crate::shard::build_or_reuse_shard(
+            &missing_ws,
+            &shards_dir,
+            &ws_shards_dir,
+            &macro_ctx,
+            "tc-fp-test",
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn extracted_file_sig_prevents_false_fresh_stamp_after_concurrent_edit() {
+    let tmp = TempDirGuard::new("concurrent_extract_sig");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"sig_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    write_test_file(&lib_rs, "pub fn extracted_v1() -> u32 { 1 }\n");
+
+    let world_path = ws.join(".rsym/world.ridx");
+    let opts = IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: tmp.path().join("shards"),
+        include_std: false,
+        threads: 2,
+        ..Default::default()
+    };
+    index_workspace(&opts).unwrap();
+
+    // Capture the exact extracted sig of v1, then simulate a concurrent edit to v2 BEFORE stamping.
+    let discovered = crate::discovery::discover_workspace_with_config(
+        &opts.manifest_path,
+        false,
+        false,
+        &opts.cargo_cfg,
+    )
+    .unwrap();
+    let mut extracted_sigs = rustc_hash::FxHashMap::default();
+    let mut read_buf = Vec::new();
+    let v1_sig = crate::shard::read_file_with_verified_sig(&lib_rs, &mut read_buf).unwrap();
+    for f in &discovered.crates[0].files {
+        extracted_sigs.insert(f.clone(), v1_sig);
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    write_test_file(&lib_rs, "pub fn concurrent_v2_edit() -> u32 { 2 }\n");
+
+    let tc = current_toolchain_fingerprint(&opts.manifest_path);
+    crate::stamp::write_world_stamp_with_sigs(
+        &world_path,
+        &opts.manifest_path,
+        &discovered,
+        false,
+        false,
+        &opts.cargo_cfg,
+        &tc,
+        &extracted_sigs,
+        &rustc_hash::FxHashMap::default(),
+    )
+    .unwrap();
+
+    assert!(
+        !is_world_fresh_for_config(
+            &world_path,
+            &opts.manifest_path,
+            false,
+            false,
+            &opts.cargo_cfg,
+        ),
+        "stamp must record the extracted v1 signature so a concurrent v2 edit is never falsely fresh"
+    );
+}
+
+#[test]
+fn single_rustc_print_cfg_reuse_and_lpt_crate_scheduling() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDirGuard::new("cfg_reuse_and_lpt");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"cfg_reuse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let discovered = crate::discovery::discover_workspace_with_config(
+        &ws.join("Cargo.toml"),
+        false,
+        false,
+        &CargoConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        discovered.detected_cfg_raw.is_some(),
+        "Cargo workspace discovery must capture raw `rustc --print cfg` for reuse"
+    );
+
+    let rustc_cmd = crate::active_rustc_cmd();
+    let probe_calls = AtomicUsize::new(0);
+    let reused = crate::incremental::resolve_host_cfg_raw_with_probe(
+        &discovered,
+        &ws,
+        rustc_cmd.as_os_str(),
+        None,
+        || {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            Some("fallback".to_owned())
+        },
+    )
+    .expect("reused raw cfg");
+    assert_eq!(
+        probe_calls.load(Ordering::Relaxed),
+        0,
+        "matching workspace/toolchain/target must reuse discovery cfg with zero extra rustc spawns"
+    );
+    assert!(
+        reused.contains("target_arch"),
+        "reused cfg must contain real rustc --print cfg output"
+    );
+
+    // Mismatched target must invoke fallback probe.
+    let miss_target = crate::incremental::resolve_host_cfg_raw_with_probe(
+        &discovered,
+        &ws,
+        rustc_cmd.as_os_str(),
+        Some("wasm32-unknown-unknown"),
+        || {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            Some("wasm-cfg".to_owned())
+        },
+    );
+    assert_eq!(miss_target.as_deref(), Some("wasm-cfg"));
+    assert_eq!(probe_calls.load(Ordering::Relaxed), 1);
+
+    // Mismatched rustc binary must invoke fallback probe.
+    let _ = crate::incremental::resolve_host_cfg_raw_with_probe(
+        &discovered,
+        &ws,
+        std::ffi::OsStr::new("/custom/other-rustc"),
+        None,
+        || {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            None
+        },
+    );
+    assert_eq!(probe_calls.load(Ordering::Relaxed), 2);
+
+    // Subdirectory with a distinct `rust-toolchain.toml` must invoke fallback probe.
+    let sub_tc = ws.join("override_sub");
+    fs::create_dir_all(&sub_tc).unwrap();
+    fs::write(
+        sub_tc.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"stable\"\n",
+    )
+    .unwrap();
+    let _ = crate::incremental::resolve_host_cfg_raw_with_probe(
+        &discovered,
+        &sub_tc,
+        rustc_cmd.as_os_str(),
+        None,
+        || {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            None
+        },
+    );
+    assert_eq!(probe_calls.load(Ordering::Relaxed), 3);
+
+    // Verify LPT scheduling places giant crates in `giant_queue` and orders both queues largest-first.
+    let small_f = tmp.path().join("small.rs");
+    let medium_f = tmp.path().join("medium.rs");
+    let giant_f = tmp.path().join("giant.rs");
+    fs::write(&small_f, "fn a() {}\n").unwrap();
+    fs::write(&medium_f, "a".repeat(200_000)).unwrap();
+    fs::write(&giant_f, "b".repeat(1_800_000)).unwrap();
+
+    let dummy_crate = |id: u16, name: &str, files: Vec<PathBuf>| DiscoveredCrate {
+        crate_id: id,
+        name: name.to_owned(),
+        shard_kind: SHARD_KIND_WORKSPACE,
+        is_workspace: true,
+        edition: 2024,
+        root_dir: tmp.path().to_path_buf(),
+        root_file: files[0].clone(),
+        files,
+        features: Vec::new(),
+        deps: Vec::new(),
+        rev_deps: Vec::new(),
+    };
+    let crates = vec![
+        dummy_crate(0, "small", vec![small_f.clone()]),
+        dummy_crate(1, "medium", vec![medium_f.clone()]),
+        dummy_crate(2, "giant_bytes", vec![giant_f.clone()]),
+        dummy_crate(3, "giant_many_files", vec![small_f.clone(); 130]),
+    ];
+    let (giants, normals) = crate::incremental::partition_crates_lpt(&crates);
+    assert_eq!(
+        giants,
+        vec![2, 3],
+        "giant crates must be scheduled largest-first"
+    );
+    assert_eq!(
+        normals,
+        vec![1, 0],
+        "normal crates must be scheduled largest-first"
+    );
+}
+
+#[test]
+fn giant_crate_gate_stress_bounds_concurrency_and_cancels_without_deadlock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. 8 giant crates + 12 normal crates on 4 threads -> max concurrent giants must be <= 2
+    //    and every crate must execute exactly once in deterministic output order.
+    let giants: Vec<usize> = (0..8).collect();
+    let normals: Vec<usize> = (8..20).collect();
+    let active_giants = AtomicUsize::new(0);
+    let peak_giants = AtomicUsize::new(0);
+    let executed: Vec<AtomicUsize> = (0..20).map(|_| AtomicUsize::new(0)).collect();
+
+    let out = crate::incremental::run_lpt_scheduled_with_gate(
+        20,
+        &giants,
+        &normals,
+        4,
+        |idx, is_giant| {
+            executed[idx].fetch_add(1, Ordering::Relaxed);
+            if is_giant {
+                let cur = active_giants.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_giants.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                active_giants.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(idx * 10)
+        },
+    )
+    .expect("scheduled LPT execution must succeed");
+
+    assert_eq!(out, (0..20).map(|i| i * 10).collect::<Vec<_>>());
+    assert!(
+        peak_giants.load(Ordering::SeqCst) <= 2,
+        "peak concurrent giant crates exceeded gate cap: {}",
+        peak_giants.load(Ordering::SeqCst)
+    );
+    assert_eq!(active_giants.load(Ordering::SeqCst), 0);
+    for (i, c) in executed.iter().enumerate() {
+        assert_eq!(c.load(Ordering::Relaxed), 1, "crate {i} must execute once");
+    }
+
+    // 2. Error cancellation while worker threads are waiting in `GiantCrateGate::wait_claim`
+    //    must wake all waiters immediately with zero deadlock.
+    let err_giants: Vec<usize> = (0..6).collect();
+    let err_normals: Vec<usize> = Vec::new();
+    let start = std::time::Instant::now();
+    let err = crate::incremental::run_lpt_scheduled_with_gate(
+        6,
+        &err_giants,
+        &err_normals,
+        4,
+        |idx, _is_giant| {
+            if idx == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic giant crate failure",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            Ok(idx)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "cancellation under GiantCrateGate contention must terminate promptly without deadlock"
+    );
+}
+
+#[test]
+fn macro_export_concurrent_edit_after_macro_scan_never_stamps_false_fresh() {
+    let tmp = TempDirGuard::new("macro_export_concurrent_drift");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("mac/src")).unwrap();
+    fs::create_dir_all(ws.join("app/src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"mac\", \"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("mac/Cargo.toml"),
+        "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmac = { path = \"../mac\" }\n",
+    )
+    .unwrap();
+    let mac_lib = ws.join("mac/src/lib.rs");
+    write_test_file(
+        &mac_lib,
+        "#[macro_export]\nmacro_rules! gen { () => { pub fn old_macro_fn() -> u32 { 1 } }; }\n",
+    );
+    write_test_file(&ws.join("app/src/lib.rs"), "mac::gen!();\n");
+
+    let world_path = ws.join(".rsym/world.ridx");
+    let shards_dir = tmp.path().join("shards");
+    let ws_shards_dir = ws.join(".rsym/ws_shards");
+    fs::create_dir_all(&shards_dir).unwrap();
+    fs::create_dir_all(&ws_shards_dir).unwrap();
+    let opts = IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards_dir.clone(),
+        include_std: false,
+        threads: 2,
+        ..Default::default()
+    };
+
+    // Baseline cold build so `world.ridx` exists.
+    index_workspace(&opts).unwrap();
+
+    // Simulate the exact race window: `MacroExpandContext::build_with_cache` scans `mac/src/lib.rs`
+    // at v1 (`old_macro_fn`), then a concurrent writer edits `mac/src/lib.rs` to v2 (`new_macro_fn`)
+    // BEFORE `build_or_reuse_shard` extracts `mac` and `app`.
+    let discovered = crate::discovery::discover_workspace_with_config(
+        &opts.manifest_path,
+        false,
+        false,
+        &opts.cargo_cfg,
+    )
+    .unwrap();
+    let macro_ctx = crate::shard::MacroExpandContext::build_with_cache(
+        discovered.workspace_root.clone(),
+        discovered.target_directory.clone(),
+        Some(&shards_dir),
+        &discovered.crates,
+        false,
+    );
+    let v1_scan_sig = *macro_ctx
+        .ws_macro_scan_sigs
+        .get(
+            &discovered
+                .crates
+                .iter()
+                .find(|c| c.name == "mac")
+                .unwrap()
+                .files[0],
+        )
+        .expect("macro scan must record verified sig for mac/src/lib.rs");
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    write_test_file(
+        &mac_lib,
+        "#[macro_export]\nmacro_rules! gen { () => { pub fn new_macro_fn() -> u32 { 2 } }; }\n",
+    );
+
+    let tc = current_toolchain_fingerprint(&opts.manifest_path);
+    let mut built = Vec::new();
+    let mut extracted_sigs = rustc_hash::FxHashMap::default();
+    for spec in &discovered.crates {
+        let mut meta =
+            crate::shard::build_or_reuse_shard(spec, &shards_dir, &ws_shards_dir, &macro_ctx, &tc)
+                .unwrap();
+        for (p, sig) in std::mem::take(&mut meta.extracted_file_sigs) {
+            extracted_sigs.insert(p, sig);
+        }
+        built.push(meta);
+    }
+
+    let mac_file = discovered
+        .crates
+        .iter()
+        .find(|c| c.name == "mac")
+        .unwrap()
+        .files[0]
+        .clone();
+    assert_ne!(
+        extracted_sigs.get(&mac_file),
+        Some(&v1_scan_sig),
+        "shard extraction observed newer v2 mtime after macro scan"
+    );
+
+    let can_stamp = crate::incremental::reconcile_extracted_sigs_with_macro_ctx(
+        &built,
+        &macro_ctx,
+        &mut extracted_sigs,
+    );
+    assert!(can_stamp);
+    assert_eq!(
+        extracted_sigs.get(&mac_file),
+        Some(&v1_scan_sig),
+        "reconcile must pin exported-macro source back to v1 macro_scan_sig"
+    );
+
+    crate::stamp::write_world_stamp_with_sigs(
+        &world_path,
+        &opts.manifest_path,
+        &discovered,
+        false,
+        false,
+        &opts.cargo_cfg,
+        &tc,
+        &extracted_sigs,
+        &rustc_hash::FxHashMap::default(),
+    )
+    .unwrap();
+    assert!(
+        !is_world_fresh_for_config(
+            &world_path,
+            &opts.manifest_path,
+            false,
+            false,
+            &opts.cargo_cfg,
+        ),
+        "stamp must NOT claim freshness when an exported-macro file drifted after macro scan"
+    );
+}
+
+#[test]
+fn concurrent_background_writer_during_index_and_incremental_refresh_never_stamps_stale_as_fresh() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let tmp = TempDirGuard::new("concurrent_bg_writer");
+    let ws = tmp.path().join("ws");
+    let src_dir = ws.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"race_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib_rs = src_dir.join("lib.rs");
+    let helper_rs = src_dir.join("helper.rs");
+    write_test_file(&lib_rs, "pub mod helper;\npub fn entry() {}\n");
+    write_test_file(&helper_rs, "pub fn rev_0() -> u32 { 0 }\n");
+
+    let world_path = ws.join(".rsym/world.ridx");
+    let opts = IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: tmp.path().join("shards"),
+        include_std: false,
+        threads: 2,
+        ..Default::default()
+    };
+    index_workspace(&opts).unwrap();
+
+    // Background thread performs rapid atomic saves on `helper.rs` while the main thread
+    // runs repeated incremental refreshes and full rebuilds.
+    let stop = Arc::new(AtomicBool::new(false));
+    let rev = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let rev_bg = Arc::clone(&rev);
+    let helper_bg = helper_rs.clone();
+    let src_bg = src_dir.clone();
+
+    let writer = std::thread::spawn(move || {
+        let mut n = 1usize;
+        while !stop_bg.load(Ordering::Relaxed) && n <= 40 {
+            let tmp_f = src_bg.join(format!(".helper.rs.{n}.tmp"));
+            let body = format!("pub fn rev_{n}() -> u32 {{ {n} }}\n");
+            if fs::write(&tmp_f, body).is_ok() && fs::rename(&tmp_f, &helper_bg).is_ok() {
+                rev_bg.store(n, Ordering::Release);
+            }
+            n += 1;
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    });
+
+    for round in 0..8usize {
+        if round % 3 == 0 {
+            let _ = index_workspace(&opts);
+        } else {
+            let _ = try_refresh_workspace_incremental_fast_only(&opts);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(6));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    let final_rev = rev.load(Ordering::Acquire);
+    assert!(
+        final_rev >= 1,
+        "background writer must have published edits"
+    );
+    let final_sym = format!("rev_{final_rev}");
+
+    // Core soundness invariant: if `is_world_fresh_for_config` claims true, `world.ridx` MUST
+    // already contain `rev_{final_rev}`! Never false-fresh!
+    if is_world_fresh_for_config(
+        &world_path,
+        &opts.manifest_path,
+        false,
+        false,
+        &opts.cargo_cfg,
+    ) {
+        let w = MmapWorld::open(&world_path).unwrap();
+        assert!(
+            !w.lookup_exact_symbol(&final_sym).is_empty(),
+            "fresh world.ridx MUST contain final revision `{final_sym}` (never false-fresh!)"
+        );
+    } else {
+        // Otherwise a final incremental refresh must converge cleanly to fresh + final symbol.
+        let _ = refresh_workspace_incremental(&opts).unwrap();
+        assert!(is_world_fresh_for_config(
+            &world_path,
+            &opts.manifest_path,
+            false,
+            false,
+            &opts.cargo_cfg,
+        ));
+        let w = MmapWorld::open(&world_path).unwrap();
+        assert!(
+            !w.lookup_exact_symbol(&final_sym).is_empty(),
+            "converged world.ridx must contain `{final_sym}`"
+        );
+    }
+}

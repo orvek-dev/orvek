@@ -15,7 +15,7 @@ use rsym_store::{
     SHARD_KIND_WORKSPACE, SHARD_MAGIC, ShardFileEntry, ShardHeader, atomic_replace_file,
     canonicalize_clean, default_global_shards_dir, world_file_sig,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::discovery::{CargoConfig, DiscoveredWorkspace};
 use crate::plan::IndexPlan;
@@ -361,30 +361,129 @@ pub fn current_toolchain_fingerprint(manifest_path: &Path) -> String {
     tc_fp
 }
 
+fn collect_subdirs_bounded(
+    dir: &Path,
+    skip_names: &[&str],
+    depth: usize,
+    out: &mut FxHashSet<PathBuf>,
+    budget: &mut usize,
+) {
+    if depth == 0 || *budget == 0 || !dir.is_dir() {
+        return;
+    }
+    if out.insert(dir.to_path_buf()) {
+        *budget = budget.saturating_sub(1);
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || skip_names.contains(&name_str) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            collect_subdirs_bounded(&entry.path(), skip_names, depth - 1, out, budget);
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn collect_direct_path_dep_watch_files(
     discovered: &DiscoveredWorkspace,
     watched_files: &mut FxHashSet<PathBuf>,
+    watched_dirs: &mut FxHashSet<PathBuf>,
 ) {
+    const PATH_DEP_SKIP_DIRS: &[&str] =
+        &["target", "tests", "benches", "examples", "vendor", ".git"];
     let ws_dirs: FxHashSet<PathBuf> = discovered
         .crates
         .iter()
         .filter(|c| c.is_workspace)
         .map(|c| canonicalize_clean(&c.root_dir))
         .collect();
+    let mut seen_dep_dirs: FxHashSet<PathBuf> = FxHashSet::default();
+    let empty_files: FxHashSet<PathBuf> = FxHashSet::default();
+    let empty_dirs: FxHashSet<PathBuf> = FxHashSet::default();
+
     for snap in &discovered.ws_manifest_snapshot {
         for dep in &snap.direct_deps {
             if let Some(dep_dir_str) = dep.source_id.strip_prefix("path:") {
                 let dep_dir = PathBuf::from(dep_dir_str);
-                if ws_dirs.contains(&canonicalize_clean(&dep_dir)) {
+                let canon_dep = canonicalize_clean(&dep_dir);
+                if ws_dirs.contains(&canon_dep) {
                     // Workspace member manifests and `.rs` files are already tracked separately
                     // in `plan.crates`, preserving fast incremental refresh on member source edits.
                     continue;
                 }
+                if !seen_dep_dirs.insert(canon_dep.clone()) {
+                    continue;
+                }
                 watched_files.insert(dep_dir.join("Cargo.toml"));
-                if let Some(ref lr) = dep.lib_root {
+                if dep_dir.is_dir() {
+                    watched_dirs.insert(dep_dir.clone());
+                }
+                let build_rs = dep_dir.join("build.rs");
+                if build_rs.is_file() {
+                    watched_files.insert(build_rs);
+                }
+
+                // Prefer already-discovered `.rs` files from `discovered.crates` (full builds);
+                // fall back to walking from `dep.lib_root` when the path dep was excluded/degraded.
+                let mut matched_crate = false;
+                for c in &discovered.crates {
+                    if !c.is_workspace && canonicalize_clean(&c.root_dir) == canon_dep {
+                        matched_crate = true;
+                        for f in &c.files {
+                            watched_files.insert(f.clone());
+                            if let Some(parent) = f.parent() {
+                                watched_dirs.insert(parent.to_path_buf());
+                            }
+                        }
+                        if let Some(src_dir) = c.root_file.parent() {
+                            let mut budget = 256usize;
+                            collect_subdirs_bounded(
+                                src_dir,
+                                PATH_DEP_SKIP_DIRS,
+                                16,
+                                watched_dirs,
+                                &mut budget,
+                            );
+                        }
+                    }
+                }
+                if !matched_crate && let Some(ref lr) = dep.lib_root {
                     watched_files.insert(lr.clone());
+                    if lr.is_file() {
+                        for f in crate::discovery::discover_crate_files(
+                            lr,
+                            false,
+                            &empty_files,
+                            &empty_dirs,
+                        ) {
+                            watched_files.insert(f.clone());
+                            if let Some(parent) = f.parent() {
+                                watched_dirs.insert(parent.to_path_buf());
+                            }
+                        }
+                    }
+                    if let Some(src_dir) = lr.parent() {
+                        let mut budget = 256usize;
+                        collect_subdirs_bounded(
+                            src_dir,
+                            PATH_DEP_SKIP_DIRS,
+                            16,
+                            watched_dirs,
+                            &mut budget,
+                        );
+                    }
                 }
             }
         }
@@ -405,7 +504,8 @@ pub(crate) fn resolve_manifest_file(manifest_path: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn write_world_stamp(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_world_stamp_with_sigs(
     world_path: &Path,
     manifest_path: &Path,
     discovered: &DiscoveredWorkspace,
@@ -413,6 +513,8 @@ pub(crate) fn write_world_stamp(
     allow_proc_macros: bool,
     cargo_cfg: &CargoConfig,
     toolchain_fp: &str,
+    extracted_file_sigs: &FxHashMap<PathBuf, (u64, u64, u32)>,
+    pre_dir_state: &FxHashMap<PathBuf, ((u64, u32), [u8; 32])>,
 ) -> io::Result<()> {
     let Some((wlen, wsec, wnsec)) = world_file_sig(world_path) else {
         return Ok(());
@@ -446,7 +548,7 @@ pub(crate) fn write_world_stamp(
             }
         }
     }
-    collect_direct_path_dep_watch_files(discovered, &mut watched_files);
+    collect_direct_path_dep_watch_files(discovered, &mut watched_files, &mut watched_dirs);
 
     let mut files_sorted: Vec<PathBuf> = watched_files.into_iter().collect();
     rsym_store::sort_unstable_by_cmp(&mut files_sorted, |a, b| a.cmp(b));
@@ -466,7 +568,13 @@ pub(crate) fn write_world_stamp(
         if s.contains('\n') || s.contains('\r') {
             return Ok(());
         }
-        if let Some((len, sec, nsec)) = stat_file_sig(f) {
+        // Prefer the exact signature verified during extraction so concurrent edits after
+        // extraction are NEVER stamped as fresh!
+        let sig = extracted_file_sigs
+            .get(f)
+            .copied()
+            .or_else(|| stat_file_sig(f));
+        if let Some((len, sec, nsec)) = sig {
             buf.push_str(&format!("F {len} {sec} {nsec} {s}\n"));
         } else {
             buf.push_str(&format!("M {s}\n"));
@@ -478,7 +586,11 @@ pub(crate) fn write_world_stamp(
         if s.contains('\n') || s.contains('\r') {
             return Ok(());
         }
-        if let Some((sec, nsec)) = stat_dir_sig(d) {
+        let dir_sig = pre_dir_state
+            .get(d)
+            .map(|&(sig, _)| sig)
+            .or_else(|| stat_dir_sig(d));
+        if let Some((sec, nsec)) = dir_sig {
             buf.push_str(&format!("D {sec} {nsec} {s}\n"));
             entry_count += 1;
         }
