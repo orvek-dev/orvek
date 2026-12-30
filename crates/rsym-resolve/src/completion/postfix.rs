@@ -668,22 +668,17 @@ impl NavEngine {
                 if !existing.insert(lbl.to_owned()) {
                     return;
                 }
-                res.items.push(CompletionCandidate {
-                    label: lbl.to_owned(),
-                    kind: "snippet".to_owned(),
-                    detail: Some(desc.to_owned()),
-                    label_detail: Some(desc.to_owned()),
-                    insert_snippet: None,
-                    sort_tier: 5,
-                    def_id: None,
-                    needs_import: false,
-                    text_edit: Some(CompletionTextEdit {
-                        byte_start: bs,
-                        byte_end: edit_end,
-                        new_text,
-                        is_snippet,
-                    }),
-                });
+                res.items.push(make_edit_candidate(
+                    lbl.to_owned(),
+                    "snippet",
+                    Some(desc.to_owned()),
+                    Some(desc.to_owned()),
+                    5,
+                    bs,
+                    edit_end,
+                    new_text,
+                    is_snippet,
+                ));
             };
 
         // Always-available expression postfix snippets.
@@ -1071,22 +1066,17 @@ impl NavEngine {
             } else {
                 format!("{op}{ref_inner}")
             };
-            items.push(CompletionCandidate {
-                label: lbl.to_owned(),
-                kind: "snippet".to_owned(),
-                detail: Some(desc.to_owned()),
-                label_detail: Some(desc.to_owned()),
-                insert_snippet: None,
-                sort_tier: 5,
-                def_id: None,
-                needs_import: false,
-                text_edit: Some(CompletionTextEdit {
-                    byte_start: ref_bs,
-                    byte_end: replace_end,
-                    new_text,
-                    is_snippet: false,
-                }),
-            });
+            items.push(make_edit_candidate(
+                lbl.to_owned(),
+                "snippet",
+                Some(desc.to_owned()),
+                Some(desc.to_owned()),
+                5,
+                ref_bs,
+                replace_end,
+                new_text,
+                false,
+            ));
         };
         push_ref_snip(&mut res.items, &mut existing, "deref", "*expr", "*");
         push_ref_snip(&mut res.items, &mut existing, "ref", "&expr", "&");

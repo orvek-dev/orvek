@@ -883,3 +883,306 @@ fn record_pattern_classifier_and_call_arg_paren_scanner_handle_adversarial_conte
         site3.expected_ty
     );
 }
+
+#[test]
+fn score_candidate_attribution_and_ablation() {
+    use super::rank::{
+        ArityAndArgMatch, CandidateFeatures, CandidateOriginTier, CompletionDomain,
+        ExpectedTypeMatch, NameAffinity, RankingWeights, SyntacticAffinity, score_candidate,
+    };
+
+    let base = CandidateFeatures {
+        domain: CompletionDomain::Dot,
+        origin_tier: CandidateOriginTier::InherentOrVariant,
+        kind_position_score: 155,
+        expected_ty_match: ExpectedTypeMatch::Exact,
+        syntactic_affinity: SyntacticAffinity::StrongMatch,
+        arity_arg_match: ArityAndArgMatch::ExactArityAndArgType,
+        name_affinity: NameAffinity::ExactBindingOrField,
+        is_same_crate: true,
+        fn_recent_count: 2,
+        fn_min_dist_bytes: 120,
+        file_container_count: 3,
+        file_general_count: 3, // equal to container -> 0 extra general hits (no double-count!)
+        ws_other_fns: 31,
+        ws_same_file_other_fns: 2,
+        path_coherence: 1,
+        next_unmatched_decl_order: true,
+        is_idiomatic_prior: 1,
+        ..CandidateFeatures::default()
+    };
+    let w = RankingWeights::DEFAULT;
+    let b = score_candidate(&base, &w);
+    let sum = b.kind_position
+        + b.origin_tier
+        + b.expected_type
+        + b.syntactic_affinity
+        + b.arity_and_args
+        + b.name_affinity
+        + b.locality_and_recency
+        + b.workspace_popularity
+        + b.path_coherence
+        + b.match_exhaustiveness
+        + b.quality_and_safety;
+    assert_eq!(
+        b.total(),
+        sum,
+        "ScoreBreakdown::total() must equal exact component sum"
+    );
+    assert_eq!(b.expected_type, w.ty_exact);
+    assert_eq!(b.syntactic_affinity, w.syn_strong_match);
+    assert_eq!(b.arity_and_args, w.arity_exact_and_arg);
+    assert_eq!(b.name_affinity, w.name_exact_binding);
+    assert_eq!(b.path_coherence, w.path_coherence_ty);
+    assert_eq!(b.match_exhaustiveness, w.next_decl_order_bonus);
+    assert_eq!(
+        b.locality_and_recency,
+        w.same_crate + w.fn_recency_close + 2 * w.fn_recency_per_cnt + 3 * w.file_container_per_hit,
+        "container hits must not be double-counted inside file_general_count"
+    );
+
+    // Offline ablation: zeroing one weight must alter ONLY its attributed component.
+    let mut ablated_w = w;
+    ablated_w.ty_exact = 0;
+    let b_no_ty = score_candidate(&base, &ablated_w);
+    assert_eq!(b_no_ty.expected_type, 0);
+    assert_eq!(b.total() - b_no_ty.total(), w.ty_exact);
+    assert_eq!(b_no_ty.locality_and_recency, b.locality_and_recency);
+    assert_eq!(b_no_ty.workspace_popularity, b.workspace_popularity);
+}
+
+#[test]
+fn score_candidate_and_sort_tier_monotonicity() {
+    use super::rank::{
+        CandidateFeatures, CandidateOriginTier, ExpectedTypeMatch, RankingWeights,
+        compute_candidate_sort_tier, score_candidate,
+    };
+
+    let w = &RankingWeights::DEFAULT;
+    let score = |f: CandidateFeatures| score_candidate(&f, w).total();
+
+    // 1. ExpectedTypeMatch monotonicity.
+    let ty_order = [
+        ExpectedTypeMatch::Exact,
+        ExpectedTypeMatch::GenericMatch,
+        ExpectedTypeMatch::DerefCoerce,
+        ExpectedTypeMatch::SameHeadDiffRef,
+        ExpectedTypeMatch::None,
+        ExpectedTypeMatch::ConcreteMismatch,
+        ExpectedTypeMatch::GenericConflict,
+        ExpectedTypeMatch::UnitMismatch,
+    ];
+    for pair in ty_order.windows(2) {
+        let hi = score(CandidateFeatures {
+            expected_ty_match: pair[0],
+            ..Default::default()
+        });
+        let lo = score(CandidateFeatures {
+            expected_ty_match: pair[1],
+            ..Default::default()
+        });
+        assert!(
+            hi >= lo,
+            "expected {:?} ({hi}) >= {:?} ({lo})",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // 2. Origin tier monotonicity & soft-blanket popularity capping.
+    let origin_order = [
+        CandidateOriginTier::InherentOrVariant,
+        CandidateOriginTier::InScopeTraitOrAssoc,
+        CandidateOriginTier::SoftUniversalBlanket,
+        CandidateOriginTier::HardUniversalBlanket,
+    ];
+    for pair in origin_order.windows(2) {
+        let hi = score(CandidateFeatures {
+            origin_tier: pair[0],
+            ..Default::default()
+        });
+        let lo = score(CandidateFeatures {
+            origin_tier: pair[1],
+            ..Default::default()
+        });
+        assert!(
+            hi > lo,
+            "expected {:?} ({hi}) > {:?} ({lo})",
+            pair[0],
+            pair[1]
+        );
+    }
+    let soft_small = score_candidate(
+        &CandidateFeatures {
+            origin_tier: CandidateOriginTier::SoftUniversalBlanket,
+            ws_other_fns: 7,
+            ws_same_file_other_fns: 0,
+            ..Default::default()
+        },
+        w,
+    );
+    let soft_huge = score_candidate(
+        &CandidateFeatures {
+            origin_tier: CandidateOriginTier::SoftUniversalBlanket,
+            ws_other_fns: 10_000,
+            ws_same_file_other_fns: 4,
+            ..Default::default()
+        },
+        w,
+    );
+    assert_eq!(
+        soft_small.workspace_popularity, soft_huge.workspace_popularity,
+        "soft universal blankets must cap global popularity and ignore same-file other-fn counts"
+    );
+
+    // 3. Locality, recency, match-arm exhaustiveness, and unsafe-block monotonicity.
+    let close_rec = score(CandidateFeatures {
+        fn_recent_count: 1,
+        fn_min_dist_bytes: 50,
+        ..Default::default()
+    });
+    let far_rec = score(CandidateFeatures {
+        fn_recent_count: 1,
+        fn_min_dist_bytes: 2000,
+        ..Default::default()
+    });
+    assert!(close_rec > far_rec);
+
+    let prior_arm = score(CandidateFeatures {
+        already_matched_in_prior_arm: true,
+        fn_recent_count: 3,
+        fn_min_dist_bytes: 40,
+        file_container_count: 4,
+        ..Default::default()
+    });
+    let next_unmatched = score(CandidateFeatures {
+        next_unmatched_decl_order: true,
+        ..Default::default()
+    });
+    assert!(next_unmatched > 0 && prior_arm < 0);
+
+    let unsafe_out = score(CandidateFeatures {
+        is_unsafe_fn: true,
+        in_unsafe_block: false,
+        ..Default::default()
+    });
+    let unsafe_in = score(CandidateFeatures {
+        is_unsafe_fn: true,
+        in_unsafe_block: true,
+        in_unsafe_expr_block: true,
+        ..Default::default()
+    });
+    assert!(unsafe_out < 0 && unsafe_in > 0);
+
+    // 4. `compute_candidate_sort_tier` prefix precedence & tier ordering.
+    let prefix_hit = CandidateFeatures {
+        prefix_match_rank: 1,
+        prefix_is_empty: false,
+        origin_tier: CandidateOriginTier::InherentOrVariant,
+        ..Default::default()
+    };
+    let fuzzy_hit = CandidateFeatures {
+        prefix_match_rank: 4,
+        prefix_is_empty: false,
+        ..prefix_hit
+    };
+    let non_match = CandidateFeatures {
+        prefix_match_rank: 6,
+        prefix_is_empty: false,
+        ..prefix_hit
+    };
+    let auto_imp = CandidateFeatures {
+        origin_tier: CandidateOriginTier::AutoImport,
+        ..prefix_hit
+    };
+    let hard_blanket = CandidateFeatures {
+        origin_tier: CandidateOriginTier::HardUniversalBlanket,
+        ..prefix_hit
+    };
+    assert_eq!(compute_candidate_sort_tier(&prefix_hit, 100), 0);
+    assert_eq!(compute_candidate_sort_tier(&prefix_hit, -50), 1);
+    assert_eq!(compute_candidate_sort_tier(&hard_blanket, 100), 2);
+    assert_eq!(compute_candidate_sort_tier(&auto_imp, 100), 3);
+    assert_eq!(compute_candidate_sort_tier(&fuzzy_hit, 500), 4);
+    assert_eq!(compute_candidate_sort_tier(&non_match, 500), 5);
+}
+
+#[test]
+fn site_context_extracts_match_arms_first_arg_and_record_field_without_leakage() {
+    use super::context::{FirstArgKind, TypePosRole, classify_first_call_arg};
+
+    // 1. Prior unguarded match arms & OR-pattern sibling variants (strictly before cursor; guarded skipped!).
+    let msrc = "fn f(k: Kind) {\n    match k {\n        Kind::Alpha => 1,\n        Kind::Beta if cond => 2,\n        Kind::Gamma | Kind::\n    }\n}";
+    let moff = msrc.find("Kind::\n").unwrap() as u32 + 6;
+    let mtree = crate::syntax_tree::SyntaxTree::build_for_offset(msrc, moff);
+    let mctx = super::analyze_site_context(&mtree, msrc, moff, moff, false, false);
+    assert!(mctx.prior_match_arm_variants.iter().any(|v| v == "Alpha"));
+    assert!(
+        !mctx.prior_match_arm_variants.iter().any(|v| v == "Beta"),
+        "guarded match arm must not exhaust variant"
+    );
+    assert!(
+        mctx.prior_match_arm_variants.iter().any(|v| v == "Gamma"),
+        "prior OR-pattern sibling in same arm must be demoted"
+    );
+
+    // 2. Implicit tail return must NOT leak into `match` scrutinee or `if` condition!
+    let scrut_src = "fn f(x: S) -> String { match &x.val { _ => String::new() } }";
+    let soff = scrut_src.find("val").unwrap() as u32;
+    let stree = crate::syntax_tree::SyntaxTree::build_for_offset(scrut_src, soff);
+    let sctx = super::analyze_site_context(&stree, scrut_src, soff, soff + 3, false, true);
+    assert!(sctx.is_match_scrutinee);
+    assert!(sctx.expected_ty.is_none());
+    assert!(!sctx.followed_by_open_brace);
+
+    // 3. `if a || fs:: {` must NOT treat block `{` as a struct literal brace!
+    let if_src = "fn f(a: bool) { if a || fs:: { } }";
+    let ioff = if_src.find("fs::").unwrap() as u32 + 4;
+    let itree = crate::syntax_tree::SyntaxTree::build_for_offset(if_src, ioff);
+    let ictx = super::analyze_site_context(&itree, if_src, ioff, ioff, false, false);
+    assert!(!ictx.followed_by_open_brace);
+
+    // 4. `FirstArgKind` classification.
+    assert_eq!(classify_first_call_arg("(|x| x)", 0), FirstArgKind::Closure);
+    assert_eq!(
+        classify_first_call_arg("(Option::transpose)", 0),
+        FirstArgKind::FnPath
+    );
+    assert_eq!(
+        classify_first_call_arg("(async move { 1 })", 0),
+        FirstArgKind::AsyncBlock
+    );
+    assert_eq!(
+        classify_first_call_arg("(\"abc\")", 0),
+        FirstArgKind::StringLit
+    );
+    assert_eq!(classify_first_call_arg("('x')", 0), FirstArgKind::CharLit);
+    assert_eq!(classify_first_call_arg("(42)", 0), FirstArgKind::IntLit);
+    assert_eq!(classify_first_call_arg("(true)", 0), FirstArgKind::BoolLit);
+    assert_eq!(classify_first_call_arg("(..end)", 0), FirstArgKind::Range);
+    assert_eq!(classify_first_call_arg("(&mut x)", 0), FirstArgKind::RefMut);
+
+    // 5. `TypePosRole` for `Result<Ok, Err>` and top-level `fn -> Ret`.
+    let res_src = "fn f() -> Result<foo::Ok, foo::Err> {}";
+    let ok_off = res_src.find("Ok").unwrap() as u32;
+    let err_off = res_src.find("Err").unwrap() as u32;
+    let rtree = crate::syntax_tree::SyntaxTree::build_for_offset(res_src, ok_off);
+    assert_eq!(
+        super::analyze_site_context(&rtree, res_src, ok_off, ok_off + 2, false, false)
+            .type_pos_role,
+        TypePosRole::ResultOkArg
+    );
+    assert_eq!(
+        super::analyze_site_context(&rtree, res_src, err_off, err_off + 3, false, false)
+            .type_pos_role,
+        TypePosRole::ResultErrArg
+    );
+
+    // 6. `collect_file_local_counts` strictly excludes the cursor line (zero data leakage).
+    let fsrc = "fn f() {\n    a.alpha();\n    a.beta();\n    a.alpha();\n}";
+    let boff = fsrc.find("beta").unwrap() as u32;
+    let counts = super::rank::collect_file_local_counts(fsrc, boff, true, Some("a"));
+    assert_eq!(counts.container.get("alpha").copied(), Some(2));
+    assert_eq!(counts.container.get("beta").copied(), None);
+    assert_eq!(counts.general.get("beta").copied(), None);
+}

@@ -495,39 +495,29 @@ impl NavEngine {
         let target_gid = target_gid?;
         let mut items = Vec::new();
         if self.type_implements_default(target_gid, overlay) {
-            items.push(CompletionCandidate {
-                label: "..Default::default()".to_owned(),
-                kind: "field".to_owned(),
-                detail: Some("..Default::default()".to_owned()),
-                label_detail: None,
-                insert_snippet: None,
-                sort_tier: 0,
-                def_id: None,
-                needs_import: false,
-                text_edit: Some(CompletionTextEdit {
-                    byte_start: dot_byte,
-                    byte_end: byte_offset,
-                    new_text: "..Default::default()".to_owned(),
-                    is_snippet: false,
-                }),
-            });
+            items.push(make_edit_candidate(
+                "..Default::default()".to_owned(),
+                "field",
+                Some("..Default::default()".to_owned()),
+                None,
+                0,
+                dot_byte,
+                byte_offset,
+                "..Default::default()".to_owned(),
+                false,
+            ));
         }
-        items.push(CompletionCandidate {
-            label: "..".to_owned(),
-            kind: "snippet".to_owned(),
-            detail: Some("..".to_owned()),
-            label_detail: None,
-            insert_snippet: None,
-            sort_tier: 1,
-            def_id: None,
-            needs_import: false,
-            text_edit: Some(CompletionTextEdit {
-                byte_start: dot_byte,
-                byte_end: byte_offset,
-                new_text: "..".to_owned(),
-                is_snippet: false,
-            }),
-        });
+        items.push(make_edit_candidate(
+            "..".to_owned(),
+            "snippet",
+            Some("..".to_owned()),
+            None,
+            1,
+            dot_byte,
+            byte_offset,
+            "..".to_owned(),
+            false,
+        ));
         Some(CompletionResult {
             items,
             is_incomplete: false,
@@ -742,17 +732,14 @@ impl NavEngine {
             }
             let (label_detail, _) =
                 completion_detail_and_snippet("field", &fname, &fsig, false, false);
-            items.push(CompletionCandidate {
-                label: fname,
-                kind: "field".to_owned(),
-                detail: label_detail.clone(),
+            items.push(make_candidate(
+                fname,
+                "field",
                 label_detail,
-                insert_snippet: None,
-                sort_tier: 0,
-                def_id: Some(fgid),
-                needs_import: false,
-                text_edit: None,
-            });
+                None,
+                0,
+                Some(fgid),
+            ));
             if items.len() >= limit {
                 break;
             }

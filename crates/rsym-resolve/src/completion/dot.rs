@@ -2,268 +2,188 @@
 
 use super::*;
 
-pub(super) const PRIM_INT_DOT_METHODS: &[(&str, &str, &str)] = &[
-    (
-        "saturating_add",
-        "fn(self, rhs: Self) -> Self",
-        "saturating_add(${1:rhs})$0",
-    ),
-    (
-        "saturating_sub",
-        "fn(self, rhs: Self) -> Self",
-        "saturating_sub(${1:rhs})$0",
-    ),
-    (
-        "saturating_mul",
-        "fn(self, rhs: Self) -> Self",
-        "saturating_mul(${1:rhs})$0",
-    ),
-    (
-        "wrapping_add",
-        "fn(self, rhs: Self) -> Self",
-        "wrapping_add(${1:rhs})$0",
-    ),
-    (
-        "wrapping_sub",
-        "fn(self, rhs: Self) -> Self",
-        "wrapping_sub(${1:rhs})$0",
-    ),
-    (
-        "wrapping_mul",
-        "fn(self, rhs: Self) -> Self",
-        "wrapping_mul(${1:rhs})$0",
-    ),
-    (
-        "checked_add",
-        "fn(self, rhs: Self) -> Option<Self>",
-        "checked_add(${1:rhs})$0",
-    ),
-    (
-        "checked_sub",
-        "fn(self, rhs: Self) -> Option<Self>",
-        "checked_sub(${1:rhs})$0",
-    ),
-    (
-        "checked_mul",
-        "fn(self, rhs: Self) -> Option<Self>",
-        "checked_mul(${1:rhs})$0",
-    ),
-    (
-        "checked_div",
-        "fn(self, rhs: Self) -> Option<Self>",
-        "checked_div(${1:rhs})$0",
-    ),
-    (
-        "checked_rem",
-        "fn(self, rhs: Self) -> Option<Self>",
-        "checked_rem(${1:rhs})$0",
-    ),
-    (
-        "overflowing_add",
-        "fn(self, rhs: Self) -> (Self, bool)",
-        "overflowing_add(${1:rhs})$0",
-    ),
-    (
-        "overflowing_sub",
-        "fn(self, rhs: Self) -> (Self, bool)",
-        "overflowing_sub(${1:rhs})$0",
-    ),
-    (
-        "overflowing_mul",
-        "fn(self, rhs: Self) -> (Self, bool)",
-        "overflowing_mul(${1:rhs})$0",
-    ),
-    (
-        "div_ceil",
-        "fn(self, rhs: Self) -> Self",
-        "div_ceil(${1:rhs})$0",
-    ),
-    (
-        "abs_diff",
-        "fn(self, other: Self) -> Self",
-        "abs_diff(${1:other})$0",
-    ),
-    ("abs", "fn(self) -> Self", "abs()$0"),
-    ("unsigned_abs", "fn(self) -> Self", "unsigned_abs()$0"),
-    ("to_le_bytes", "fn(self) -> [u8; N]", "to_le_bytes()$0"),
-    ("to_be_bytes", "fn(self) -> [u8; N]", "to_be_bytes()$0"),
-    ("to_ne_bytes", "fn(self) -> [u8; N]", "to_ne_bytes()$0"),
-    ("to_le", "fn(self) -> Self", "to_le()$0"),
-    ("to_be", "fn(self) -> Self", "to_be()$0"),
-    ("leading_zeros", "fn(self) -> u32", "leading_zeros()$0"),
-    ("trailing_zeros", "fn(self) -> u32", "trailing_zeros()$0"),
-    ("count_ones", "fn(self) -> u32", "count_ones()$0"),
-    ("count_zeros", "fn(self) -> u32", "count_zeros()$0"),
-    (
-        "next_power_of_two",
-        "fn(self) -> Self",
-        "next_power_of_two()$0",
-    ),
-    ("is_power_of_two", "fn(self) -> bool", "is_power_of_two()$0"),
-    ("pow", "fn(self, exp: u32) -> Self", "pow(${1:exp})$0"),
-    ("ilog2", "fn(self) -> u32", "ilog2()$0"),
-    ("ilog10", "fn(self) -> u32", "ilog10()$0"),
-    (
-        "rem_euclid",
-        "fn(self, rhs: Self) -> Self",
-        "rem_euclid(${1:rhs})$0",
-    ),
-    (
-        "div_euclid",
-        "fn(self, rhs: Self) -> Self",
-        "div_euclid(${1:rhs})$0",
-    ),
-    (
-        "rotate_left",
-        "fn(self, n: u32) -> Self",
-        "rotate_left(${1:n})$0",
-    ),
-    (
-        "rotate_right",
-        "fn(self, n: u32) -> Self",
-        "rotate_right(${1:n})$0",
-    ),
-    ("swap_bytes", "fn(self) -> Self", "swap_bytes()$0"),
-    ("reverse_bits", "fn(self) -> Self", "reverse_bits()$0"),
-    (
-        "midpoint",
-        "fn(self, rhs: Self) -> Self",
-        "midpoint(${1:rhs})$0",
-    ),
-    (
-        "is_multiple_of",
-        "fn(self, rhs: Self) -> bool",
-        "is_multiple_of(${1:rhs})$0",
-    ),
-];
+/// Emit macro-generated primitive integer inherent methods (Rust 1.100+ `core` generates `impl u32`
+/// via `uint_impl!`/`int_impl!` macros). Guarded strictly on external sysroot presence.
+pub(super) fn emit_prim_int_dot_methods(
+    prefix: &str,
+    allow_snippet: bool,
+    sort_tier: u8,
+    seen: &mut FxHashSet<String>,
+    out: &mut Vec<CompletionCandidate>,
+) {
+    let groups: &[(&[&str], &str, &str)] = &[
+        (
+            &[
+                "saturating_add",
+                "saturating_sub",
+                "saturating_mul",
+                "wrapping_add",
+                "wrapping_sub",
+                "wrapping_mul",
+                "div_ceil",
+                "rem_euclid",
+                "div_euclid",
+                "midpoint",
+            ],
+            "fn(self, rhs: Self) -> Self",
+            "(${1:rhs})$0",
+        ),
+        (
+            &[
+                "checked_add",
+                "checked_sub",
+                "checked_mul",
+                "checked_div",
+                "checked_rem",
+            ],
+            "fn(self, rhs: Self) -> Option<Self>",
+            "(${1:rhs})$0",
+        ),
+        (
+            &["overflowing_add", "overflowing_sub", "overflowing_mul"],
+            "fn(self, rhs: Self) -> (Self, bool)",
+            "(${1:rhs})$0",
+        ),
+        (
+            &["abs_diff"],
+            "fn(self, other: Self) -> Self",
+            "(${1:other})$0",
+        ),
+        (
+            &["is_multiple_of"],
+            "fn(self, rhs: Self) -> bool",
+            "(${1:rhs})$0",
+        ),
+        (
+            &[
+                "abs",
+                "unsigned_abs",
+                "to_le",
+                "to_be",
+                "next_power_of_two",
+                "swap_bytes",
+                "reverse_bits",
+            ],
+            "fn(self) -> Self",
+            "()$0",
+        ),
+        (
+            &["to_le_bytes", "to_be_bytes", "to_ne_bytes"],
+            "fn(self) -> [u8; N]",
+            "()$0",
+        ),
+        (
+            &[
+                "leading_zeros",
+                "trailing_zeros",
+                "count_ones",
+                "count_zeros",
+                "ilog2",
+                "ilog10",
+            ],
+            "fn(self) -> u32",
+            "()$0",
+        ),
+        (&["is_power_of_two"], "fn(self) -> bool", "()$0"),
+        (&["pow"], "fn(self, exp: u32) -> Self", "(${1:exp})$0"),
+        (
+            &["rotate_left", "rotate_right"],
+            "fn(self, n: u32) -> Self",
+            "(${1:n})$0",
+        ),
+    ];
+    for &(names, det, tail) in groups {
+        for &name in names {
+            if prefix_matches(name, prefix) && seen.insert(name.to_owned()) {
+                out.push(make_candidate(
+                    name.to_owned(),
+                    "method",
+                    Some(det.to_owned()),
+                    allow_snippet.then(|| format!("{name}{tail}")),
+                    sort_tier,
+                    None,
+                ));
+            }
+        }
+    }
+}
 
-/// Standard macro-generated inherent methods on `core::sync::atomic::AtomicBool` (generated by
-/// `core`'s internal atomic macros). Guarded strictly on external sysroot presence.
-pub(super) const ATOMIC_BOOL_DOT_METHODS: &[(&str, &str, &str)] = &[
-    (
+/// Emit macro-generated inherent methods on `core::sync::atomic::Atomic{Bool,U*,I*}`.
+pub(super) fn emit_atomic_dot_methods_for_head(
+    head: &str,
+    prefix: &str,
+    allow_snippet: bool,
+    sort_tier: u8,
+    seen: &mut FxHashSet<String>,
+    out: &mut Vec<CompletionCandidate>,
+) {
+    let is_bool = match head {
+        "AtomicBool" => true,
+        "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicUsize" | "AtomicI8"
+        | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicIsize" => false,
+        _ => return,
+    };
+    let t = if is_bool { "bool" } else { "Self" };
+    let val_ops: &[&str] = if is_bool {
+        &["swap", "fetch_and", "fetch_nand", "fetch_or", "fetch_xor"]
+    } else {
+        &[
+            "swap",
+            "fetch_add",
+            "fetch_sub",
+            "fetch_and",
+            "fetch_or",
+            "fetch_xor",
+            "fetch_max",
+            "fetch_min",
+        ]
+    };
+    let mut push = |name: &str, det: String, tail: &str| {
+        if prefix_matches(name, prefix) && seen.insert(name.to_owned()) {
+            out.push(make_candidate(
+                name.to_owned(),
+                "method",
+                Some(det),
+                allow_snippet.then(|| format!("{name}{tail}")),
+                sort_tier,
+                None,
+            ));
+        }
+    };
+    push(
         "load",
-        "fn(&self, order: Ordering) -> bool",
-        "load(${1:order})$0",
-    ),
-    (
+        format!("fn(&self, order: Ordering) -> {t}"),
+        "(${1:order})$0",
+    );
+    push(
         "store",
-        "fn(&self, val: bool, order: Ordering)",
-        "store(${1:val}, ${2:order})$0",
-    ),
-    (
-        "swap",
-        "fn(&self, val: bool, order: Ordering) -> bool",
-        "swap(${1:val}, ${2:order})$0",
-    ),
-    (
-        "compare_exchange",
-        "fn(&self, current: bool, new: bool, success: Ordering, failure: Ordering) -> Result<bool, bool>",
-        "compare_exchange(${1:current}, ${2:new}, ${3:success}, ${4:failure})$0",
-    ),
-    (
-        "compare_exchange_weak",
-        "fn(&self, current: bool, new: bool, success: Ordering, failure: Ordering) -> Result<bool, bool>",
-        "compare_exchange_weak(${1:current}, ${2:new}, ${3:success}, ${4:failure})$0",
-    ),
-    (
-        "fetch_and",
-        "fn(&self, val: bool, order: Ordering) -> bool",
-        "fetch_and(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_nand",
-        "fn(&self, val: bool, order: Ordering) -> bool",
-        "fetch_nand(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_or",
-        "fn(&self, val: bool, order: Ordering) -> bool",
-        "fetch_or(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_xor",
-        "fn(&self, val: bool, order: Ordering) -> bool",
-        "fetch_xor(${1:val}, ${2:order})$0",
-    ),
-    (
+        format!("fn(&self, val: {t}, order: Ordering)"),
+        "(${1:val}, ${2:order})$0",
+    );
+    for &op in val_ops {
+        push(
+            op,
+            format!("fn(&self, val: {t}, order: Ordering) -> {t}"),
+            "(${1:val}, ${2:order})$0",
+        );
+    }
+    for op in ["compare_exchange", "compare_exchange_weak"] {
+        push(
+            op,
+            format!(
+                "fn(&self, current: {t}, new: {t}, success: Ordering, failure: Ordering) -> Result<{t}, {t}>"
+            ),
+            "(${1:current}, ${2:new}, ${3:success}, ${4:failure})$0",
+        );
+    }
+    push(
         "fetch_update",
-        "fn(&self, set_order: Ordering, fetch_order: Ordering, f: F) -> Result<bool, bool>",
-        "fetch_update(${1:set_order}, ${2:fetch_order}, ${3:f})$0",
-    ),
-    ("into_inner", "fn(self) -> bool", "into_inner()$0"),
-    ("get_mut", "fn(&mut self) -> &mut bool", "get_mut()$0"),
-];
-
-/// Standard macro-generated inherent methods on `core::sync::atomic::Atomic{U,I}{8,16,32,64,size}`.
-pub(super) const ATOMIC_INT_DOT_METHODS: &[(&str, &str, &str)] = &[
-    (
-        "load",
-        "fn(&self, order: Ordering) -> Self",
-        "load(${1:order})$0",
-    ),
-    (
-        "store",
-        "fn(&self, val: Self, order: Ordering)",
-        "store(${1:val}, ${2:order})$0",
-    ),
-    (
-        "swap",
-        "fn(&self, val: Self, order: Ordering) -> Self",
-        "swap(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_add",
-        "fn(&self, val: Self, order: Ordering) -> Self",
-        "fetch_add(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_sub",
-        "fn(&self, val: Self, order: Ordering) -> Self",
-        "fetch_sub(${1:val}, ${2:order})$0",
-    ),
-    (
-        "compare_exchange",
-        "fn(&self, current: Self, new: Self, success: Ordering, failure: Ordering) -> Result<Self, Self>",
-        "compare_exchange(${1:current}, ${2:new}, ${3:success}, ${4:failure})$0",
-    ),
-    (
-        "compare_exchange_weak",
-        "fn(&self, current: Self, new: Self, success: Ordering, failure: Ordering) -> Result<Self, Self>",
-        "compare_exchange_weak(${1:current}, ${2:new}, ${3:success}, ${4:failure})$0",
-    ),
-    (
-        "fetch_and",
-        "fn(&self, val: Self, order: Ordering) -> Self",
-        "fetch_and(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_or",
-        "fn(&self, val: Self, order: Ordering) -> Self",
-        "fetch_or(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_xor",
-        "fn(&self, val: Self, order: Ordering) -> Self",
-        "fetch_xor(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_max",
-        "fn(&self, val: Self, order: Ordering) -> Self",
-        "fetch_max(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_min",
-        "fn(&self, val: Self, order: Ordering) -> Self",
-        "fetch_min(${1:val}, ${2:order})$0",
-    ),
-    (
-        "fetch_update",
-        "fn(&self, set_order: Ordering, fetch_order: Ordering, f: F) -> Result<Self, Self>",
-        "fetch_update(${1:set_order}, ${2:fetch_order}, ${3:f})$0",
-    ),
-    ("into_inner", "fn(self) -> Self", "into_inner()$0"),
-    ("get_mut", "fn(&mut self) -> &mut Self", "get_mut()$0"),
-];
+        format!("fn(&self, set_order: Ordering, fetch_order: Ordering, f: F) -> Result<{t}, {t}>"),
+        "(${1:set_order}, ${2:fetch_order}, ${3:f})$0",
+    );
+    push("into_inner", format!("fn(self) -> {t}"), "()$0");
+    push("get_mut", format!("fn(&mut self) -> &mut {t}"), "()$0");
+}
 
 impl NavEngine {
     /// Lightweight semantic fallback dot-member completion when `tier2` returns empty:
@@ -357,72 +277,49 @@ impl NavEngine {
                 }
             };
 
-        // Helper: find a struct definition by name in `tree` (enclosing fn or file) and extract
-        // either its tuple field type at `fidx` or its named field type for `fname`.
+        // Helper: find a struct definition node by name in `tree` (enclosing fn or file).
+        let find_local_struct_node = |sname: &str| -> Option<u32> {
+            tree.nodes.iter().enumerate().find_map(|(nid, node)| {
+                (node.kind == SyntaxKind::STRUCT
+                    && tree
+                        .find_child(nid as u32, SyntaxKind::NAME)
+                        .and_then(|nn| tree.first_ident_tok(nn))
+                        .is_some_and(|tid| strip_raw_ident(tree.tok_text(src, tid)) == sname))
+                .then_some(nid as u32)
+            })
+        };
         let find_local_struct_tuple_field = |sname: &str, fidx: usize| -> Option<String> {
-            for (nid, node) in tree.nodes.iter().enumerate() {
-                if node.kind == SyntaxKind::STRUCT
-                    && let Some(nn) = tree.find_child(nid as u32, SyntaxKind::NAME)
-                    && let Some(tid) = tree.first_ident_tok(nn)
-                    && strip_raw_ident(tree.tok_text(src, tid)) == sname
-                    && let Some(tfl) = tree.find_child(nid as u32, SyntaxKind::TUPLE_FIELD_LIST)
-                {
-                    let raw = tree.node_text(src, tfl);
-                    let inner = raw.trim().trim_start_matches('(').trim_end_matches(')');
-                    let parts = split_top_level_commas(inner);
-                    if let Some(fp) = parts.get(fidx) {
-                        let fty = strip_leading_rust_attrs(fp)
-                            .trim()
-                            .trim_start_matches("pub(crate)")
-                            .trim_start_matches("pub(super)")
-                            .trim_start_matches("pub")
-                            .trim();
-                        if !fty.is_empty() {
-                            return Some(fty.to_owned());
-                        }
-                    }
-                }
-            }
-            None
+            let tfl =
+                tree.find_child(find_local_struct_node(sname)?, SyntaxKind::TUPLE_FIELD_LIST)?;
+            let raw = tree.node_text(src, tfl);
+            let inner = raw.trim().trim_start_matches('(').trim_end_matches(')');
+            let fp = split_top_level_commas(inner).get(fidx).copied()?;
+            let fty = strip_leading_rust_attrs(fp)
+                .trim()
+                .trim_start_matches("pub(crate)")
+                .trim_start_matches("pub(super)")
+                .trim_start_matches("pub")
+                .trim();
+            (!fty.is_empty()).then(|| fty.to_owned())
         };
         let find_local_struct_named_field = |sname: &str, fname: &str| -> Option<String> {
-            for (nid, node) in tree.nodes.iter().enumerate() {
-                if node.kind == SyntaxKind::STRUCT
-                    && let Some(nn) = tree.find_child(nid as u32, SyntaxKind::NAME)
-                    && let Some(tid) = tree.first_ident_tok(nn)
-                    && strip_raw_ident(tree.tok_text(src, tid)) == sname
-                    && let Some(rfl) = tree.find_child(nid as u32, SyntaxKind::RECORD_FIELD_LIST)
-                {
-                    let raw = tree.node_text(src, rfl);
-                    let inner = raw.trim().trim_start_matches('{').trim_end_matches('}');
-                    for entry in split_top_level_commas(inner) {
-                        let clean = strip_leading_rust_attrs(entry).trim();
-                        if let Some((lhs, fty)) = clean.split_once(':') {
-                            let n = strip_raw_ident(lhs.split_whitespace().last().unwrap_or(""));
-                            if n == fname {
-                                return Some(fty.trim().to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            None
+            let rfl = tree.find_child(
+                find_local_struct_node(sname)?,
+                SyntaxKind::RECORD_FIELD_LIST,
+            )?;
+            let raw = tree.node_text(src, rfl);
+            let inner = raw.trim().trim_start_matches('{').trim_end_matches('}');
+            split_top_level_commas(inner).into_iter().find_map(|entry| {
+                let (lhs, fty) = strip_leading_rust_attrs(entry).trim().split_once(':')?;
+                (strip_raw_ident(lhs.split_whitespace().last().unwrap_or("")) == fname)
+                    .then(|| fty.trim().to_owned())
+            })
         };
 
         let find_matching_delim_rev =
             |close_pos: usize, open_ch: u8, close_ch: u8, max_scan: usize| -> Option<usize> {
-                let mut d = 1i32;
-                let mut p = close_pos;
-                let floor = p.saturating_sub(max_scan);
-                while p > floor && d > 0 {
-                    p -= 1;
-                    if bytes[p] == close_ch {
-                        d += 1;
-                    } else if bytes[p] == open_ch {
-                        d -= 1;
-                    }
-                }
-                (d == 0).then_some(p)
+                let mut p = close_pos + 1;
+                skip_delim_back(bytes, &mut p, open_ch, close_ch, max_scan).then_some(p)
             };
         let emit_local_struct_fields_from_body =
             |fbody: &str, seen: &mut FxHashSet<String>, items: &mut Vec<CompletionCandidate>| {
@@ -512,9 +409,7 @@ impl NavEngine {
                     recv_is_unit = true;
                 }
                 let mut fn_end = p;
-                while fn_end > 0 && bytes[fn_end - 1].is_ascii_whitespace() {
-                    fn_end -= 1;
-                }
+                skip_ws_back(bytes, &mut fn_end);
                 // Macro call receiver `make_s!().` -> expand single-rule `macro_rules! make_s { () => { S }; }`!
                 if fn_end > 0 && bytes[fn_end - 1] == b'!' {
                     let me = fn_end - 1;
@@ -548,29 +443,12 @@ impl NavEngine {
                     }
                 }
                 // Skip optional turbofish `::<...>` before `(`.
-                if fn_end > 0 && bytes[fn_end - 1] == b'>' {
-                    let mut ad = 1i32;
-                    let mut q = fn_end - 1;
-                    let afloor = q.saturating_sub(256);
-                    while q > afloor && ad > 0 {
-                        q -= 1;
-                        match bytes[q] {
-                            b'>' => ad += 1,
-                            b'<' => ad -= 1,
-                            _ => {}
-                        }
-                    }
-                    if ad == 0 {
-                        let mut k = q;
-                        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
-                            k -= 1;
-                        }
-                        if k >= 2 && &bytes[k - 2..k] == b"::" {
-                            fn_end = k - 2;
-                            while fn_end > 0 && bytes[fn_end - 1].is_ascii_whitespace() {
-                                fn_end -= 1;
-                            }
-                        }
+                let mut q = fn_end;
+                if skip_delim_back(bytes, &mut q, b'<', b'>', 256) {
+                    skip_ws_back(bytes, &mut q);
+                    if q >= 2 && &bytes[q - 2..q] == b"::" {
+                        fn_end = q - 2;
+                        skip_ws_back(bytes, &mut fn_end);
                     }
                 }
                 let (call_segs, call_glob) = extract_path_before_colons(src, fn_end);
@@ -661,24 +539,17 @@ impl NavEngine {
                                 if prefix_matches("into_future", prefix)
                                     && seen.insert("into_future".to_owned())
                                 {
-                                    res.items.push(CompletionCandidate {
-                                        label: "into_future".to_owned(),
-                                        kind: "method".to_owned(),
-                                        detail: Some(
+                                    res.items.push(make_candidate(
+                                        "into_future".to_owned(),
+                                        "method",
+                                        Some(
                                             "fn(self) -> <Self as IntoFuture>::IntoFuture"
                                                 .to_owned(),
                                         ),
-                                        label_detail: Some(
-                                            "fn(self) -> <Self as IntoFuture>::IntoFuture"
-                                                .to_owned(),
-                                        ),
-                                        insert_snippet: allow_snippet
-                                            .then(|| "into_future()$0".to_owned()),
-                                        sort_tier: 2,
-                                        def_id: None,
-                                        needs_import: false,
-                                        text_edit: None,
-                                    });
+                                        allow_snippet.then(|| "into_future()$0".to_owned()),
+                                        2,
+                                        None,
+                                    ));
                                 }
                                 return;
                             }
@@ -687,34 +558,19 @@ impl NavEngine {
                 }
                 if call_segs.len() >= 2 {
                     let func_name = call_segs[call_segs.len() - 1].as_str();
-                    if func_name == "command" {
-                        for (cid, ldef, kind) in self.world.lookup_exact_symbol("Command") {
-                            if kind == DefKind::Struct && self.world.crate_reaches(cid, from_crate)
-                            {
-                                self.push_struct_fields_and_inherent_methods(
-                                    from_crate,
-                                    from_mod,
-                                    inline_path,
-                                    GlobalDefId {
-                                        crate_id: cid,
-                                        local_def: ldef,
-                                    },
-                                    prefix,
-                                    allow_snippet,
-                                    overlay,
-                                    &mut seen,
-                                    &mut res.items,
-                                );
-                                if !res.items.is_empty() {
-                                    return;
-                                }
-                            }
-                        }
-                    } else if matches!(func_name, "try_parse_from" | "deserialize") {
+                    if let Some((sym, want_kind, sysroot_only)) = match func_name {
+                        "command" => Some(("Command", DefKind::Struct, false)),
+                        "try_parse_from" | "deserialize" => Some(("Result", DefKind::Enum, true)),
+                        _ => None,
+                    } {
                         let sys_ids = self.resolver.sysroot_crate_ids();
-                        for (cid, ldef, kind) in self.world.lookup_exact_symbol("Result") {
-                            if kind == DefKind::Enum && sys_ids.iter().flatten().any(|&c| c == cid)
-                            {
+                        for (cid, ldef, kind) in self.world.lookup_exact_symbol(sym) {
+                            let crate_ok = if sysroot_only {
+                                sys_ids.iter().flatten().any(|&c| c == cid)
+                            } else {
+                                self.world.crate_reaches(cid, from_crate)
+                            };
+                            if kind == want_kind && crate_ok {
                                 self.push_struct_fields_and_inherent_methods(
                                     from_crate,
                                     from_mod,
@@ -776,86 +632,62 @@ impl NavEngine {
             }
             let field_idx_str = &src[ds..end];
             let mut before_num = ds;
-            while before_num > 0 && bytes[before_num - 1].is_ascii_whitespace() {
-                before_num -= 1;
-            }
+            skip_ws_back(bytes, &mut before_num);
             if before_num > 0 && bytes[before_num - 1] == b'.' {
                 let mut before_dot = before_num - 1;
-                while before_dot > 0 && bytes[before_dot - 1].is_ascii_whitespace() {
-                    before_dot -= 1;
-                }
+                skip_ws_back(bytes, &mut before_dot);
                 let rs = walk_back_rust_ident(src, before_dot);
                 if &src[rs..before_dot] == "self"
                     && let Ok(fidx) = field_idx_str.parse::<usize>()
+                    && let Some(ref sty) = enclosing_impl_self_ty(tree, src, dot_byte)
                 {
-                    for &anc in &ancs {
-                        if tree.nodes[anc as usize].kind == SyntaxKind::IMPL {
-                            let impl_txt = tree.node_text(src, anc);
-                            let hdr_end = impl_txt.find('{').unwrap_or(impl_txt.len());
-                            if let Some(ref sty) =
-                                crate::sig::parse_full_impl(&impl_txt[..hdr_end]).self_ty
+                    if let Some(sh) = sty.head_name()
+                        && let Some(fty) = find_local_struct_tuple_field(sh, fidx)
+                    {
+                        parse_ty_to_paths_or_prim(
+                            &fty,
+                            &mut recv_prim,
+                            &mut recv_is_slice,
+                            &mut recv_ty_paths,
+                        );
+                    }
+                    if recv_prim.is_none() && !recv_is_slice && recv_ty_paths.is_empty() {
+                        for sgid in self.resolver.resolve_type_expr_with_overlay(
+                            from_crate,
+                            from_mod,
+                            inline_path,
+                            enclosing_item,
+                            sty,
+                            0,
+                            overlay,
+                        ) {
+                            let ug = self
+                                .resolver
+                                .unwrap_type_alias_with_overlay(sgid, 0, overlay);
+                            if let Some(sinfo) = self.resolver.def_info(ug, overlay)
+                                && sinfo.kind == DefKind::Struct
+                                && let Some(lp) = sinfo.signature.find('(')
+                                && let Some(rp) = sinfo.signature.rfind(')')
+                                && rp > lp
+                                && let Some(fpart) =
+                                    split_top_level_commas(&sinfo.signature[lp + 1..rp]).get(fidx)
                             {
-                                // 1. Try current file `tree` first (handles overlay/local tuple structs
-                                //    whose `sinfo.signature` omits the `(...)` field list!).
-                                if let Some(sh) = sty.head_name()
-                                    && let Some(fty) = find_local_struct_tuple_field(sh, fidx)
-                                {
-                                    parse_ty_to_paths_or_prim(
-                                        &fty,
-                                        &mut recv_prim,
-                                        &mut recv_is_slice,
-                                        &mut recv_ty_paths,
-                                    );
-                                }
-                                // 2. Fall back to resolved `sinfo.signature` across files.
-                                if recv_prim.is_none() && !recv_is_slice && recv_ty_paths.is_empty()
-                                {
-                                    for sgid in self.resolver.resolve_type_expr_with_overlay(
-                                        from_crate,
-                                        from_mod,
-                                        inline_path,
-                                        enclosing_item,
-                                        sty,
-                                        0,
-                                        overlay,
-                                    ) {
-                                        let ug = self
-                                            .resolver
-                                            .unwrap_type_alias_with_overlay(sgid, 0, overlay);
-                                        if let Some(sinfo) = self.resolver.def_info(ug, overlay)
-                                            && sinfo.kind == DefKind::Struct
-                                            && let Some(lp) = sinfo.signature.find('(')
-                                            && let Some(rp) = sinfo.signature.rfind(')')
-                                            && rp > lp
-                                        {
-                                            let parts = split_top_level_commas(
-                                                &sinfo.signature[lp + 1..rp],
-                                            );
-                                            if let Some(fpart) = parts.get(fidx) {
-                                                let fty = fpart
-                                                    .trim()
-                                                    .trim_start_matches("pub(crate)")
-                                                    .trim_start_matches("pub(super)")
-                                                    .trim_start_matches("pub")
-                                                    .trim();
-                                                parse_ty_to_paths_or_prim(
-                                                    fty,
-                                                    &mut recv_prim,
-                                                    &mut recv_is_slice,
-                                                    &mut recv_ty_paths,
-                                                );
-                                            }
-                                        }
-                                        if recv_prim.is_some()
-                                            || recv_is_slice
-                                            || !recv_ty_paths.is_empty()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
+                                let fty = fpart
+                                    .trim()
+                                    .trim_start_matches("pub(crate)")
+                                    .trim_start_matches("pub(super)")
+                                    .trim_start_matches("pub")
+                                    .trim();
+                                parse_ty_to_paths_or_prim(
+                                    fty,
+                                    &mut recv_prim,
+                                    &mut recv_is_slice,
+                                    &mut recv_ty_paths,
+                                );
                             }
-                            break;
+                            if recv_prim.is_some() || recv_is_slice || !recv_ty_paths.is_empty() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -951,81 +783,57 @@ impl NavEngine {
                 && recv_ty_paths.is_empty()
             {
                 let fld_name = segs[0].as_str();
-                let fld_start = walk_back_rust_ident(src, end);
-                let mut before_fld = fld_start;
-                while before_fld > 0 && bytes[before_fld - 1].is_ascii_whitespace() {
-                    before_fld -= 1;
-                }
+                let mut before_fld = walk_back_rust_ident(src, end);
+                skip_ws_back(bytes, &mut before_fld);
                 if before_fld > 0 && bytes[before_fld - 1] == b'.' {
                     let mut before_dot = before_fld - 1;
-                    while before_dot > 0 && bytes[before_dot - 1].is_ascii_whitespace() {
-                        before_dot -= 1;
-                    }
+                    skip_ws_back(bytes, &mut before_dot);
                     let rs = walk_back_rust_ident(src, before_dot);
-                    if &src[rs..before_dot] == "self" {
-                        for &anc in &ancs {
-                            if tree.nodes[anc as usize].kind == SyntaxKind::IMPL {
-                                let impl_txt = tree.node_text(src, anc);
-                                let hdr_end = impl_txt.find('{').unwrap_or(impl_txt.len());
-                                if let Some(ref sty) =
-                                    crate::sig::parse_full_impl(&impl_txt[..hdr_end]).self_ty
-                                {
-                                    if let Some(sh) = sty.head_name()
-                                        && let Some(fty) =
-                                            find_local_struct_named_field(sh, fld_name)
+                    if &src[rs..before_dot] == "self"
+                        && let Some(ref sty) = enclosing_impl_self_ty(tree, src, dot_byte)
+                    {
+                        if let Some(sh) = sty.head_name()
+                            && let Some(fty) = find_local_struct_named_field(sh, fld_name)
+                        {
+                            parse_ty_to_paths_or_prim(
+                                &fty,
+                                &mut recv_prim,
+                                &mut recv_is_slice,
+                                &mut recv_ty_paths,
+                            );
+                        }
+                        if recv_prim.is_none() && !recv_is_slice && recv_ty_paths.is_empty() {
+                            for sgid in self.resolver.resolve_type_expr_with_overlay(
+                                from_crate,
+                                from_mod,
+                                inline_path,
+                                enclosing_item,
+                                sty,
+                                0,
+                                overlay,
+                            ) {
+                                let ug = self
+                                    .resolver
+                                    .unwrap_type_alias_with_overlay(sgid, 0, overlay);
+                                for ch in self.resolver.direct_children_fast(ug, overlay) {
+                                    if let Some(fi) = self.resolver.def_info(ch, overlay)
+                                        && fi.kind == DefKind::Field
+                                        && strip_raw_ident(&fi.name) == fld_name
+                                        && let Some((_, fty)) = fi.signature.split_once(':')
                                     {
                                         parse_ty_to_paths_or_prim(
-                                            &fty,
+                                            fty.trim(),
                                             &mut recv_prim,
                                             &mut recv_is_slice,
                                             &mut recv_ty_paths,
                                         );
-                                    }
-                                    if recv_prim.is_none()
-                                        && !recv_is_slice
-                                        && recv_ty_paths.is_empty()
-                                    {
-                                        for sgid in self.resolver.resolve_type_expr_with_overlay(
-                                            from_crate,
-                                            from_mod,
-                                            inline_path,
-                                            enclosing_item,
-                                            sty,
-                                            0,
-                                            overlay,
-                                        ) {
-                                            let ug = self
-                                                .resolver
-                                                .unwrap_type_alias_with_overlay(sgid, 0, overlay);
-                                            for ch in
-                                                self.resolver.direct_children_fast(ug, overlay)
-                                            {
-                                                if let Some(fi) =
-                                                    self.resolver.def_info(ch, overlay)
-                                                    && fi.kind == DefKind::Field
-                                                    && strip_raw_ident(&fi.name) == fld_name
-                                                    && let Some((_, fty)) =
-                                                        fi.signature.split_once(':')
-                                                {
-                                                    parse_ty_to_paths_or_prim(
-                                                        fty.trim(),
-                                                        &mut recv_prim,
-                                                        &mut recv_is_slice,
-                                                        &mut recv_ty_paths,
-                                                    );
-                                                    break;
-                                                }
-                                            }
-                                            if recv_prim.is_some()
-                                                || recv_is_slice
-                                                || !recv_ty_paths.is_empty()
-                                            {
-                                                break;
-                                            }
-                                        }
+                                        break;
                                     }
                                 }
-                                break;
+                                if recv_prim.is_some() || recv_is_slice || !recv_ty_paths.is_empty()
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1648,14 +1456,7 @@ impl NavEngine {
                 &mut res.items,
             );
             if is_integer_ty_head(prim) && has_ext_sys {
-                emit_static_dot_methods(
-                    PRIM_INT_DOT_METHODS,
-                    prefix,
-                    allow_snippet,
-                    1,
-                    &mut seen,
-                    &mut res.items,
-                );
+                emit_prim_int_dot_methods(prefix, allow_snippet, 1, &mut seen, &mut res.items);
             }
             if res.items.is_empty() && !prefix.is_empty() {
                 scan_matching_trait_impls(
@@ -1677,11 +1478,15 @@ impl NavEngine {
             // Macro-generated `core::sync::atomic::Atomic*` types (`static PM_TMP_SEQ: AtomicU64`,
             // `static IGNORE_MESSAGES: AtomicBool`, `Arc<AtomicBool>`) may not exist as parsed
             // structs in `.ridx` when generated by `atomic_int!` in `core/src/sync/atomic.rs`.
-            if has_ext_sys
-                && let Some(last) = segs.last().map(String::as_str)
-                && let Some(ms) = atomic_dot_methods_for_head(last)
-            {
-                emit_static_dot_methods(ms, prefix, allow_snippet, 0, &mut seen, &mut res.items);
+            if has_ext_sys && let Some(last) = segs.last().map(String::as_str) {
+                emit_atomic_dot_methods_for_head(
+                    last,
+                    prefix,
+                    allow_snippet,
+                    0,
+                    &mut seen,
+                    &mut res.items,
+                );
             }
             let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
             // When the receiver's type came from a cross-module `const`/`static`/`fn` signature,
@@ -1904,9 +1709,8 @@ impl NavEngine {
                     .iter()
                     .flatten()
                     .any(|&c| c == target_gid.crate_id)
-                && let Some(amethods) = atomic_dot_methods_for_head(head)
             {
-                emit_static_dot_methods(amethods, prefix, allow_snippet, 0, seen, out);
+                emit_atomic_dot_methods_for_head(head, prefix, allow_snippet, 0, seen, out);
             }
             for rec in self.world.impls_for_self_ty(hash64_str(head)) {
                 if rec.trait_key != 0
@@ -2074,18 +1878,6 @@ impl NavEngine {
                 }
             }
         }
-    }
-}
-
-/// Map `core::sync::atomic::Atomic*` type head names to their macro-generated method tables.
-pub(super) fn atomic_dot_methods_for_head(
-    head: &str,
-) -> Option<&'static [(&'static str, &'static str, &'static str)]> {
-    match head {
-        "AtomicBool" => Some(ATOMIC_BOOL_DOT_METHODS),
-        "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicUsize" | "AtomicI8"
-        | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicIsize" => Some(ATOMIC_INT_DOT_METHODS),
-        _ => None,
     }
 }
 

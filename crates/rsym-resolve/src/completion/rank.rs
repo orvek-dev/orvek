@@ -103,15 +103,27 @@ pub(crate) fn match_dot_member_rank(name: &str, query: &str) -> Option<u8> {
     (qi == qb.len()).then_some(5)
 }
 
+/// File-local working-set counts (borrowing `&str` from `src`, zero heap strings,
+/// strictly excluding the entire cursor line for zero data leakage).
+pub(super) struct FileLocalCounts<'a> {
+    /// Exact `<receiver>.<ident>` or `<container>::<ident>` matches in the file.
+    pub(super) container: FxHashMap<&'a str, u16>,
+    /// General `.<ident>` or `::<ident>` matches anywhere in the 32 KiB window.
+    pub(super) general: FxHashMap<&'a str, u16>,
+}
+
 /// Fast single-pass scan of the current file (up to 32 KiB centered on `byte_offset`, strictly
 /// excluding the entire line containing `byte_offset`) to count file-local `.ident` (dot) or
-/// `::ident` (path) working-set occurrences. Zero heap strings (borrows `&str` from `src`).
-pub(super) fn collect_file_local_ident_counts(
-    src: &str,
+/// `::ident` (path) working-set occurrences, distinguishing exact receiver/container matches
+/// (`Duration::from_millis`, `FxHashMap::default`, `p.error`) from general file usage.
+pub(super) fn collect_file_local_counts<'a>(
+    src: &'a str,
     byte_offset: u32,
     is_dot: bool,
-) -> FxHashMap<&str, u16> {
-    let mut counts: FxHashMap<&str, u16> = FxHashMap::default();
+    container_key: Option<&str>,
+) -> FileLocalCounts<'a> {
+    let mut container: FxHashMap<&'a str, u16> = FxHashMap::default();
+    let mut general: FxHashMap<&'a str, u16> = FxHashMap::default();
     let bytes = src.as_bytes();
     let off = (byte_offset as usize).min(bytes.len());
     let cur_line_start = src[..off].rfind('\n').map_or(0, |p| p + 1);
@@ -120,35 +132,42 @@ pub(super) fn collect_file_local_ident_counts(
     let win_start = off.saturating_sub(16384);
     let win_end = (off + 16384).min(bytes.len());
 
+    let prev_ident_matches = |pos: usize, key: &str| -> bool {
+        let mut p = pos;
+        skip_ws_back(bytes, &mut p);
+        p = p.max(win_start);
+        let max_scan = 96.min(p - win_start);
+        if !is_dot && skip_delim_back(bytes, &mut p, b'<', b'>', max_scan) {
+            if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
+                p -= 2;
+            }
+            skip_ws_back(bytes, &mut p);
+            p = p.max(win_start);
+        }
+        let end = p;
+        p = walk_back_rust_ident(src, end);
+        end > p && strip_raw_ident(&src[p..end]) == key
+    };
+
     let mut i = win_start;
     while i < win_end {
         if i >= cur_line_start && i < cur_line_end {
             i = cur_line_end;
             continue;
         }
-        let b = bytes[i];
-        if is_dot {
-            if b == b'.' && !(i > 0 && bytes[i - 1] == b'.') && bytes.get(i + 1) != Some(&b'.') {
-                let mut s = i + 1;
-                while s < win_end && bytes[s].is_ascii_whitespace() {
-                    s += 1;
-                }
-                if s < win_end && (bytes[s].is_ascii_alphabetic() || bytes[s] == b'_') {
-                    let mut e = s + 1;
-                    while e < win_end && is_ident_byte(bytes[e]) {
-                        e += 1;
-                    }
-                    if e >= s + 2 {
-                        let id = &src[s..e];
-                        let ent = counts.entry(id).or_insert(0);
-                        *ent = ent.saturating_add(1);
-                    }
-                    i = e;
-                    continue;
-                }
-            }
-        } else if b == b':' && i + 1 < win_end && bytes[i + 1] == b':' {
-            let mut s = i + 2;
+        let sep_len = if is_dot {
+            usize::from(
+                bytes[i] == b'.'
+                    && !(i > 0 && bytes[i - 1] == b'.')
+                    && bytes.get(i + 1) != Some(&b'.'),
+            )
+        } else if bytes[i] == b':' && i + 1 < win_end && bytes[i + 1] == b':' {
+            2
+        } else {
+            0
+        };
+        if sep_len > 0 {
+            let mut s = i + sep_len;
             while s < win_end && bytes[s].is_ascii_whitespace() {
                 s += 1;
             }
@@ -159,18 +178,33 @@ pub(super) fn collect_file_local_ident_counts(
                 }
                 if e >= s + 2 {
                     let id = &src[s..e];
-                    let ent = counts.entry(id).or_insert(0);
+                    let ent = general.entry(id).or_insert(0);
                     *ent = ent.saturating_add(1);
+                    if let Some(ck) = container_key
+                        && prev_ident_matches(i, ck)
+                    {
+                        let cent = container.entry(id).or_insert(0);
+                        *cent = cent.saturating_add(1);
+                    }
                 }
                 i = e;
                 continue;
             }
-            i += 2;
+            i += sep_len;
             continue;
         }
         i += 1;
     }
-    counts
+    FileLocalCounts { container, general }
+}
+
+#[cfg(test)]
+pub(super) fn collect_file_local_ident_counts(
+    src: &str,
+    byte_offset: u32,
+    is_dot: bool,
+) -> FxHashMap<&str, u16> {
+    collect_file_local_counts(src, byte_offset, is_dot, None).general
 }
 
 /// Find `(ws_file_idx, local_fn_idx)` for the current query position so workspace-wide reference
@@ -206,20 +240,19 @@ pub(super) fn locate_current_ws_file_and_fn(
     (Some(wfi), best_fn.map(|(i, _)| i))
 }
 
-/// Leak-free workspace reference popularity score (clangd-style `log2(1 + refs)`):
-/// counts functions across the workspace referencing `name` with matching `ctx_mask`,
-/// STRICTLY excluding `(cur_ws_file, cur_fn_idx)`.
-pub(super) fn workspace_popularity_score(
+/// Leak-free workspace identifier posting counts: returns `(other_fns, same_file_other_fns)`
+/// referencing `name` with matching `ctx_mask`, STRICTLY excluding `(cur_ws_file, cur_fn_idx)`.
+pub(super) fn workspace_popularity_counts(
     world: &rsym_store::MmapWorld,
     name: &str,
     ctx_mask: u8,
     cur_ws_file: Option<u16>,
     cur_fn_idx: Option<u16>,
     buf: &mut Vec<(u16, u16, u8)>,
-) -> i32 {
+) -> (u32, u8) {
     world.decode_ident_postings(hash64_str(name), buf);
     if buf.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let mut other_fns = 0u32;
     let mut same_file_other_fns = 0u32;
@@ -236,12 +269,7 @@ pub(super) fn workspace_popularity_score(
         }
         other_fns += 1;
     }
-    if other_fns == 0 {
-        return 0;
-    }
-    let global_pts = ((other_fns + 1).ilog2() as i32) * 22;
-    let local_fn_pts = (same_file_other_fns.min(4) as i32) * 14;
-    global_pts + local_fn_pts
+    (other_fns, same_file_other_fns.min(4) as u8)
 }
 
 #[inline]
@@ -262,6 +290,7 @@ fn detail_param_parens(detail: &str) -> Option<(usize, usize)> {
     Some((lp, rp))
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn method_detail_non_self_param_count(detail: &str) -> Option<usize> {
     let (lp, rp) = detail_param_parens(detail)?;
@@ -322,6 +351,7 @@ fn strip_trailing_where_clause(s: &str) -> &str {
     s.trim_end()
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn detail_return_type_str<'a>(kind: &str, detail: &'a str) -> Option<&'a str> {
     if matches!(kind, "method" | "fn") {
@@ -372,21 +402,26 @@ pub(super) fn is_callable_field_detail(detail: Option<&str>) -> bool {
         || t.contains("FnOnce(")
 }
 
+/// Universal blanket methods that are almost never invoked directly in dot/enum completion
+/// (`Any::type_id`, `Borrow::borrow`, `Clone::clone_from`, `From::from`, `TryFrom::try_from`).
 #[inline]
-pub(super) fn is_universal_blanket_dot_method(name: &str) -> bool {
+pub(super) fn is_hard_universal_blanket_method(name: &str) -> bool {
     matches!(
         name,
-        "clone"
-            | "clone_from"
-            | "into"
-            | "try_into"
-            | "borrow"
-            | "borrow_mut"
-            | "from"
-            | "try_from"
-            | "type_id"
-            | "to_owned"
+        "clone_from" | "borrow" | "borrow_mut" | "from" | "try_from" | "type_id"
     )
+}
+
+/// Commonly called universal trait methods (`Clone::clone`, `Into::into`, `TryInto::try_into`):
+/// gently offset vs inherent methods without hard-banishing behind hundreds of inherent items.
+#[inline]
+pub(super) fn is_soft_universal_blanket_method(name: &str) -> bool {
+    matches!(name, "clone" | "into" | "try_into")
+}
+
+#[inline]
+pub(super) fn is_universal_blanket_dot_method(name: &str) -> bool {
+    is_hard_universal_blanket_method(name) || is_soft_universal_blanket_method(name)
 }
 
 #[inline]
@@ -410,141 +445,45 @@ fn context_explicitly_expects_blanket(name: &str, site_ctx: &CompletionSiteCtx) 
 }
 
 #[inline]
+pub(super) fn in_word_list(name: &str, space_sep: &str) -> bool {
+    space_sep.split(' ').any(|w| w == name)
+}
+
+#[inline]
 pub(super) fn is_idiomatic_dot_method(name: &str) -> bool {
-    matches!(
+    in_word_list(
         name,
-        "len"
-            | "is_empty"
-            | "push"
-            | "push_str"
-            | "iter"
-            | "iter_mut"
-            | "into_iter"
-            | "unwrap"
-            | "expect"
-            | "clone"
-            | "map"
-            | "map_err"
-            | "and_then"
-            | "or_else"
-            | "to_owned"
-            | "to_string"
-            | "to_string_lossy"
-            | "as_str"
-            | "as_bytes"
-            | "as_ref"
-            | "as_mut"
-            | "insert"
-            | "get"
-            | "get_mut"
-            | "contains"
-            | "contains_key"
-            | "unwrap_or"
-            | "unwrap_or_else"
-            | "unwrap_or_default"
-            | "ok"
-            | "ok_or"
-            | "ok_or_else"
-            | "is_some"
-            | "is_none"
-            | "is_ok"
-            | "is_err"
-            | "first"
-            | "last"
-            | "pop"
-            | "extend"
-            | "collect"
-            | "filter"
-            | "filter_map"
-            | "find"
-            | "next"
-            | "enumerate"
-            | "any"
-            | "all"
-            | "trim"
-            | "starts_with"
-            | "ends_with"
-            | "split"
-            | "join"
-            | "into"
-            | "read"
-            | "write"
-            | "write_all"
-            | "parse"
-            | "take"
-            | "replace"
-            | "lines"
-            | "chars"
-            | "bytes"
-            | "exists"
-            | "is_dir"
-            | "is_file"
-            | "display"
-            | "clear"
-            | "remove"
-            | "retain"
-            | "sort"
-            | "copied"
-            | "cloned"
-            | "zip"
-            | "skip"
-            | "count"
+        "len is_empty push push_str iter iter_mut into_iter unwrap expect clone map map_err \
+         and_then or_else to_owned to_string to_string_lossy as_str as_bytes as_ref as_mut \
+         insert get get_mut contains contains_key unwrap_or unwrap_or_else unwrap_or_default \
+         ok ok_or ok_or_else is_some is_none is_ok is_err first last pop extend collect filter \
+         filter_map find next enumerate any all trim starts_with ends_with split join into read \
+         write write_all parse take replace lines chars bytes exists is_dir is_file display \
+         clear remove retain sort copied cloned zip skip count",
     )
 }
 
 #[inline]
 pub(super) fn is_obscure_low_level_method(name: &str) -> bool {
     name.starts_with('_')
-        || name.ends_with("_unchecked")
+        || name.contains("_unchecked")
         || name.ends_with("_ptr")
         || name.ends_with("_non_null")
-        || name.starts_with("align_to")
-        || name.starts_with("as_ascii")
-        || name.starts_with("spare_capacity")
-        || name.starts_with("into_raw_parts")
-        || name.starts_with("from_raw_parts")
-        || name.starts_with("assume_init")
-        || name.starts_with("ceil_char_boundary")
-        || name.starts_with("floor_char_boundary")
-        || name.starts_with("escape_unicode")
-        || name.starts_with("escape_debug")
-        || name.starts_with("escape_default")
-        || name.starts_with("encode_utf16")
-        || name.starts_with("select_nth_unstable")
-        || matches!(
+        || in_word_list(
             name,
-            "allocator"
-                | "as_non_null"
-                | "as_mut_ptr"
-                | "as_ptr"
-                | "as_mut_ptr_range"
-                | "as_ptr_range"
-                | "leak"
-                | "set_len"
-                | "array_chunks"
-                | "array_chunks_mut"
-                | "array_windows"
-                | "advance_by"
+            "allocator as_non_null as_mut_ptr as_ptr as_mut_ptr_range as_ptr_range leak set_len \
+             array_chunks array_chunks_mut array_windows advance_by",
         )
+        || "align_to as_ascii spare_capacity into_raw_parts from_raw_parts assume_init \
+            ceil_char_boundary floor_char_boundary escape_unicode escape_debug escape_default \
+            encode_utf16 select_nth_unstable"
+            .split(' ')
+            .any(|p| name.starts_with(p))
 }
 
 #[inline]
 pub(super) fn is_integer_ty_head(head: &str) -> bool {
-    matches!(
-        head,
-        "usize"
-            | "isize"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-    )
+    in_word_list(head, "usize isize u8 u16 u32 u64 u128 i8 i16 i32 i64 i128")
 }
 
 #[inline]
@@ -565,155 +504,43 @@ pub(super) fn scan_ident_after_dot(src: &str, dot_pos: usize) -> Option<&str> {
 
 #[inline]
 pub(super) fn is_option_or_result_chain_method(name: &str) -> bool {
-    matches!(
+    in_word_list(
         name,
-        "unwrap"
-            | "expect"
-            | "unwrap_or"
-            | "unwrap_or_else"
-            | "unwrap_or_default"
-            | "unwrap_err"
-            | "expect_err"
-            | "and_then"
-            | "or_else"
-            | "is_some"
-            | "is_none"
-            | "is_ok"
-            | "is_err"
-            | "ok"
-            | "err"
-            | "ok_or"
-            | "ok_or_else"
-            | "map_err"
-            | "map_or"
-            | "map_or_else"
-            | "as_deref"
-            | "as_deref_mut"
-            | "transpose"
-            | "flatten"
+        "unwrap expect unwrap_or unwrap_or_else unwrap_or_default unwrap_err expect_err and_then \
+         or_else or xor take replace is_some is_none is_some_and is_ok is_err is_ok_and \
+         is_err_and ok err ok_or ok_or_else map_err map_or map_or_else as_deref as_deref_mut \
+         transpose flatten",
     )
 }
 
 #[inline]
 pub(super) fn is_iter_chain_method(name: &str) -> bool {
-    matches!(
+    in_word_list(
         name,
-        "collect"
-            | "all"
-            | "any"
-            | "filter"
-            | "filter_map"
-            | "flat_map"
-            | "enumerate"
-            | "take"
-            | "skip"
-            | "fold"
-            | "try_fold"
-            | "rfold"
-            | "count"
-            | "for_each"
-            | "next"
-            | "nth"
-            | "last"
-            | "zip"
-            | "chain"
-            | "rev"
-            | "copied"
-            | "cloned"
-            | "position"
-            | "rposition"
-            | "find"
-            | "rfind"
-            | "find_map"
-            | "sum"
-            | "product"
-            | "reduce"
-            | "max_by_key"
-            | "min_by_key"
-            | "step_by"
-            | "cycle"
-            | "take_while"
-            | "skip_while"
-            | "map_while"
-            | "partition"
-            | "unzip"
-            | "peekable"
-            | "fuse"
+        "collect all any filter filter_map flat_map enumerate take skip fold try_fold rfold count \
+         for_each next nth last zip chain rev copied cloned position rposition find rfind \
+         find_map sum product reduce max_by_key min_by_key step_by cycle take_while skip_while \
+         map_while partition unzip peekable fuse",
     )
 }
 
 #[inline]
 pub(super) fn is_terminal_iter_method(name: &str) -> bool {
-    matches!(
+    in_word_list(
         name,
-        "collect"
-            | "count"
-            | "next"
-            | "last"
-            | "nth"
-            | "fold"
-            | "try_fold"
-            | "reduce"
-            | "sum"
-            | "product"
-            | "all"
-            | "any"
-            | "find"
-            | "find_map"
-            | "position"
-            | "rposition"
-            | "max"
-            | "min"
-            | "max_by"
-            | "min_by"
-            | "max_by_key"
-            | "min_by_key"
-            | "for_each"
-            | "try_for_each"
-            | "cmp"
-            | "eq"
-            | "ne"
-            | "size_hint"
+        "collect count next last nth fold try_fold reduce sum product all any find find_map \
+         position rposition max min max_by min_by max_by_key min_by_key for_each try_for_each \
+         cmp eq ne size_hint",
     )
 }
 
 #[inline]
 pub(super) fn is_word_overlap_stopword(w: &str) -> bool {
     w.len() < 3
-        || matches!(
+        || in_word_list(
             w,
-            "get"
-                | "set"
-                | "new"
-                | "the"
-                | "for"
-                | "with"
-                | "from"
-                | "into"
-                | "self"
-                | "mut"
-                | "ref"
-                | "val"
-                | "res"
-                | "ret"
-                | "tmp"
-                | "opt"
-                | "arg"
-                | "args"
-                | "out"
-                | "inp"
-                | "src"
-                | "dst"
-                | "std"
-                | "core"
-                | "pub"
-                | "use"
-                | "let"
-                | "true"
-                | "false"
-                | "some"
-                | "none"
-                | "err"
+            "get set new the for with from into self mut ref val res ret tmp opt arg args out inp \
+             src dst std core pub use let true false some none err",
         )
 }
 
@@ -737,6 +564,7 @@ pub(super) fn split_ident_words(ident: &str, out: &mut Vec<String>) {
                 || (prev.is_ascii_uppercase()
                     && cur.is_ascii_uppercase()
                     && next.is_some_and(|n| n.is_ascii_lowercase()))
+                || (prev.is_ascii_alphabetic() && cur.is_ascii_digit() && i - start >= 3)
             {
                 break;
             }
@@ -749,18 +577,25 @@ pub(super) fn split_ident_words(ident: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Compute meaningful word overlap score between `cand_label` and target context words
-/// (using exact word equality or 4+ char prefix stem match like `attrs` <-> `attribute`).
-pub(super) fn ident_word_overlap_score(cand_label: &str, target_words: &[String]) -> i32 {
+/// Count meaningful word overlaps (capped `0..=3`) between `cand_label` and target context words.
+pub(super) fn ident_word_overlap_hits(cand_label: &str, target_words: &[String]) -> u8 {
     if target_words.is_empty() {
         return 0;
+    }
+    let bare = strip_raw_ident(cand_label);
+    if bare.len() >= 4
+        && target_words
+            .iter()
+            .any(|tw| tw.len() == bare.len() && tw.eq_ignore_ascii_case(bare))
+    {
+        return 3;
     }
     let mut cwords = Vec::new();
     split_ident_words(cand_label, &mut cwords);
     if cwords.is_empty() {
         return 0;
     }
-    let mut hits = 0i32;
+    let mut hits = 0u8;
     for cw in &cwords {
         if target_words.iter().any(|tw| {
             tw == cw
@@ -770,10 +605,18 @@ pub(super) fn ident_word_overlap_score(cand_label: &str, target_words: &[String]
                         || tw.starts_with(cw.as_str())
                         || (tw.ends_with('s') && cw.starts_with(&tw[..tw.len() - 1]))))
         }) {
-            hits += 1;
+            hits = hits.saturating_add(1);
+            if hits >= 3 {
+                break;
+            }
         }
     }
-    (hits * 55).min(165)
+    hits
+}
+
+/// Compute meaningful word overlap score between `cand_label` and target context words.
+pub(super) fn ident_word_overlap_score(cand_label: &str, target_words: &[String]) -> i32 {
+    (ident_word_overlap_hits(cand_label, target_words) as i32 * 55).min(165)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -805,65 +648,75 @@ pub(super) fn classify_variant_shape(detail: Option<&str>) -> VariantShape {
     }
 }
 
+/// Legacy Rust primitive modules (`std::u32`, `std::usize`, `std::f64`, `std::char`, `std::bool`,
+/// `std::primitive`); excludes `std::str` because `std::str::from_utf8` is idiomatic modern Rust.
 #[inline]
 pub(super) fn is_legacy_primitive_module_name(name: &str) -> bool {
     crate::std_tables::is_int_prim(name)
         || crate::std_tables::is_float_prim(name)
-        || matches!(name, "str" | "char" | "bool" | "primitive")
+        || matches!(name, "char" | "bool" | "primitive")
 }
 
 #[inline]
 pub(super) fn is_iterator_like_method(name: &str, ret_head: Option<&str>) -> bool {
-    matches!(
+    in_word_list(
         name,
-        "iter"
-            | "iter_mut"
-            | "into_iter"
-            | "lines"
-            | "chars"
-            | "char_indices"
-            | "bytes"
-            | "split"
-            | "split_whitespace"
-            | "keys"
-            | "values"
-            | "drain"
-            | "entries"
-            | "components"
-            | "ancestors"
-            | "enumerate"
-            | "zip"
-            | "chain"
-            | "map"
-            | "filter"
-            | "filter_map"
-            | "flat_map"
-            | "copied"
-            | "cloned"
-            | "rev"
-            | "skip"
-            | "take"
+        "iter iter_mut into_iter by_ref fuse peekable cycle step_by lines chars char_indices \
+         bytes split split_whitespace keys values drain entries components ancestors enumerate \
+         zip chain map filter filter_map flat_map copied cloned rev skip take",
     ) || ret_head.is_some_and(|h| {
         h.contains("Iter")
-            || matches!(
+            || in_word_list(
                 h,
-                "Lines"
-                    | "Chars"
-                    | "CharIndices"
-                    | "Bytes"
-                    | "Split"
-                    | "Drain"
-                    | "Keys"
-                    | "Values"
-                    | "Map"
-                    | "Filter"
-                    | "FilterMap"
-                    | "FlatMap"
-                    | "Enumerate"
-                    | "Zip"
-                    | "Chain"
+                "Lines Chars CharIndices Bytes Split Drain Keys Values Map Filter FilterMap \
+                 FlatMap Enumerate Zip Chain",
             )
     })
+}
+
+#[inline]
+fn is_iterable_collection_ty(head: &str) -> bool {
+    in_word_list(
+        head,
+        "Vec [slice] HashMap HashSet BTreeMap BTreeSet VecDeque FxHashMap FxHashSet SmallVec \
+         IndexMap IndexSet Range RangeInclusive LinkedList BinaryHeap",
+    )
+}
+
+/// Returns `true` when `head` is an uninstantiated generic type parameter (`T`, `U`, `E`, `Self`,
+/// `Item`, `Output`, `Target`, `Owned`) rather than a concrete nominal type.
+#[inline]
+fn is_likely_generic_type_param(head: &str) -> bool {
+    (head.len() == 1 && head.as_bytes()[0].is_ascii_uppercase())
+        || in_word_list(head, "Self Item Output Target Owned Error Err")
+}
+
+/// Well-known concrete scalar/stdlib types where a mismatch against another distinct concrete
+/// expected type is a definite Rust type mismatch (never a generic wildcard!).
+#[inline]
+fn is_known_concrete_non_generic_head(head: &str) -> bool {
+    is_integer_ty_head(head)
+        || in_word_list(
+            head,
+            "bool char f32 f64 str String Path PathBuf OsStr OsString CStr CString Vec [slice] \
+             Option Result Iter IterMut IntoIter",
+        )
+}
+
+#[inline]
+fn normalized_alnum_eq(label: &str, norm_lower: &str) -> bool {
+    let mut it = label
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase());
+    let mut nb = norm_lower.bytes();
+    loop {
+        match (it.next(), nb.next()) {
+            (Some(a), Some(b)) if a == b => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 /// Standard-LSP in-scope prefix match: for 0- or 1-char prefixes, return ALL valid in-scope
@@ -931,12 +784,1114 @@ pub(super) fn flyimport_fuzzy_rank(cand: &str, prefix: &str) -> Option<u8> {
     None
 }
 
+/// Structured metadata extracted ONCE per completion candidate from shard `DefRecord` flags
+/// and (at most once) its display signature — eliminating redundant re-parsing across ranking passes.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct ParsedCandidateSig<'a> {
+    pub non_self_param_count: Option<usize>,
+    pub has_self_param: bool,
+    pub is_mut_self: bool,
+    pub is_owned_self: bool,
+    pub is_ref_self: bool,
+    pub is_unsafe: bool,
+    pub is_async: bool,
+    pub is_generic: bool,
+    pub is_private_or_crate: bool,
+    pub first_param_ty: Option<&'a str>,
+    pub ret_ty_raw: Option<&'a str>,
+    pub ret_ty_head: Option<&'a str>,
+    pub is_unit_return: bool,
+    pub ret_is_mut_ref: bool,
+    pub takes_closure: bool,
+    pub takes_range: bool,
+    pub variant_shape: Option<VariantShape>,
+}
+
+/// Completion domain for unified dot & path feature extraction.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CompletionDomain {
+    #[default]
+    Dot,
+    PathModule,
+    PathType,
+}
+
+/// Origin / precedence tier of a candidate before syntactic & locality ranking.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CandidateOriginTier {
+    Field,
+    #[default]
+    InherentOrVariant,
+    InScopeTraitOrAssoc,
+    SoftUniversalBlanket,
+    HardUniversalBlanket,
+    AutoImport,
+    Snippet,
+    Keyword,
+}
+
+/// Semantic compatibility between a candidate's value/return type and the expected `TypeExpr`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExpectedTypeMatch {
+    #[default]
+    None,
+    Exact,
+    GenericMatch,
+    DerefCoerce,
+    SameHeadSameRef,
+    SameHeadDiffRef,
+    ConcreteMismatch,
+    GenericConflict,
+    UnitMismatch,
+}
+
+/// Syntactic & return-type affinity for the enclosing expression/type position.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SyntacticAffinity {
+    #[default]
+    None,
+    StrongMatch,
+    MildMatch,
+    Mismatch,
+    StrongMismatch,
+}
+
+/// Alignment between call argument count / first-argument shape and candidate parameters.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ArityAndArgMatch {
+    #[default]
+    NotApplicable,
+    ExactArityAndArgType,
+    ExactArity,
+    ArgShapeMatchOnly,
+    ArityOrArgMismatch,
+    StrongMismatch,
+}
+
+/// Semantic identifier affinity with expected binding/field/param/comparison/context words.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NameAffinity {
+    #[default]
+    None,
+    ExactBindingOrField,
+    CaseInsensitiveBinding,
+    ExactCallParam,
+    ExactEqLhsMirror,
+    WordOverlap(u8),
+}
+
+/// Unified, zero-allocation explainable feature vector shared across dot and path completion.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CandidateFeatures {
+    pub domain: CompletionDomain,
+    /// Prefix match quality: 0=exact/empty, 1=prefix_cs, 2=prefix_ci, 3=initials, 4=subseq, 5=dot_fuzzy, 6=no_match.
+    pub prefix_match_rank: u8,
+    pub prefix_is_empty: bool,
+    pub origin_tier: CandidateOriginTier,
+    pub kind_position_score: i32,
+    pub expected_ty_match: ExpectedTypeMatch,
+    pub syntactic_affinity: SyntacticAffinity,
+    pub arity_arg_match: ArityAndArgMatch,
+    pub name_affinity: NameAffinity,
+    pub context_word_hits: u8,
+    pub match_arm_word_hits: u8,
+    pub is_same_crate: bool,
+    pub is_private_or_crate_vis: bool,
+    pub fn_recent_count: u8,
+    pub fn_min_dist_bytes: u16,
+    pub file_container_count: u8,
+    pub file_container_is_short_local: bool,
+    pub file_general_count: u8,
+    pub ws_other_fns: u32,
+    pub ws_same_file_other_fns: u8,
+    pub suppress_global_popularity: bool,
+    pub path_coherence: u8,
+    pub already_matched_in_prior_arm: bool,
+    pub next_unmatched_decl_order: bool,
+    pub is_unsafe_fn: bool,
+    pub in_unsafe_block: bool,
+    pub in_unsafe_expr_block: bool,
+    pub is_deprecated: bool,
+    pub is_underscore_internal: bool,
+    pub is_obscure_low_level: bool,
+    pub is_legacy_prim_mod: bool,
+    pub is_idiomatic_prior: u8,
+    pub is_shadow_clone_idiom: bool,
+    pub is_ufcs_self_method: bool,
+    pub is_demoted_self_method: bool,
+}
+
+/// Explainable per-feature score attribution returned by [`score_candidate`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScoreBreakdown {
+    pub kind_position: i32,
+    pub origin_tier: i32,
+    pub expected_type: i32,
+    pub syntactic_affinity: i32,
+    pub arity_and_args: i32,
+    pub name_affinity: i32,
+    pub locality_and_recency: i32,
+    pub workspace_popularity: i32,
+    pub path_coherence: i32,
+    pub match_exhaustiveness: i32,
+    pub quality_and_safety: i32,
+}
+
+impl ScoreBreakdown {
+    #[inline]
+    pub(crate) const fn total(&self) -> i32 {
+        self.kind_position
+            + self.origin_tier
+            + self.expected_type
+            + self.syntactic_affinity
+            + self.arity_and_args
+            + self.name_affinity
+            + self.locality_and_recency
+            + self.workspace_popularity
+            + self.path_coherence
+            + self.match_exhaustiveness
+            + self.quality_and_safety
+    }
+}
+
+/// Deterministic linear ranking weights for [`score_candidate`], tuned via offline ablation.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct RankingWeights {
+    pub origin_field: i32,
+    pub origin_inherent: i32,
+    pub origin_in_scope_trait: i32,
+    pub origin_soft_blanket: i32,
+    pub origin_hard_blanket: i32,
+    pub origin_auto_import: i32,
+    pub ty_exact: i32,
+    pub ty_generic_match: i32,
+    pub ty_deref_coerce: i32,
+    pub ty_same_head_same_ref: i32,
+    pub ty_same_head_diff_ref: i32,
+    pub ty_concrete_mismatch: i32,
+    pub ty_generic_conflict: i32,
+    pub ty_unit_mismatch: i32,
+    pub syn_strong_match: i32,
+    pub syn_mild_match: i32,
+    pub syn_mismatch: i32,
+    pub syn_strong_mismatch: i32,
+    pub arity_exact_and_arg: i32,
+    pub arity_exact: i32,
+    pub arity_arg_shape_only: i32,
+    pub arity_mismatch: i32,
+    pub arity_strong_mismatch: i32,
+    pub name_exact_binding: i32,
+    pub name_ci_binding: i32,
+    pub name_exact_call_param: i32,
+    pub name_eq_lhs_mirror: i32,
+    pub name_word_overlap: i32,
+    pub match_arm_word_overlap: i32,
+    pub same_crate: i32,
+    pub fn_recency_close: i32,
+    pub fn_recency_med: i32,
+    pub fn_recency_far: i32,
+    pub fn_recency_per_cnt: i32,
+    pub file_container_per_hit: i32,
+    pub file_short_local_per_hit: i32,
+    pub file_general_per_hit: i32,
+    pub ws_log2_weight: i32,
+    pub ws_same_file_fn_weight: i32,
+    pub path_coherence_mod: i32,
+    pub path_coherence_ty: i32,
+    pub prior_arm_penalty: i32,
+    pub next_decl_order_bonus: i32,
+    pub unsafe_outside_penalty: i32,
+    pub unsafe_inside_block_bonus: i32,
+    pub deprecated_penalty: i32,
+    pub underscore_penalty: i32,
+    pub obscure_penalty: i32,
+    pub legacy_prim_mod_penalty: i32,
+    pub idiomatic_mild: i32,
+    pub idiomatic_strong: i32,
+    pub shadow_clone_bonus: i32,
+}
+
+impl RankingWeights {
+    pub(crate) const DEFAULT: Self = Self {
+        origin_field: 30,
+        origin_inherent: 35,
+        origin_in_scope_trait: -5,
+        origin_soft_blanket: -80,
+        origin_hard_blanket: -165,
+        origin_auto_import: -80,
+        ty_exact: 215,
+        ty_generic_match: 190,
+        ty_deref_coerce: 165,
+        ty_same_head_same_ref: 165,
+        ty_same_head_diff_ref: 125,
+        ty_concrete_mismatch: -75,
+        ty_generic_conflict: -80,
+        ty_unit_mismatch: -115,
+        syn_strong_match: 165,
+        syn_mild_match: 95,
+        syn_mismatch: -110,
+        syn_strong_mismatch: -235,
+        arity_exact_and_arg: 245,
+        arity_exact: 165,
+        arity_arg_shape_only: 115,
+        arity_mismatch: -155,
+        arity_strong_mismatch: -245,
+        name_exact_binding: 295,
+        name_ci_binding: 210,
+        name_exact_call_param: 90,
+        name_eq_lhs_mirror: 195,
+        name_word_overlap: 60,
+        match_arm_word_overlap: 120,
+        same_crate: 28,
+        fn_recency_close: 50,
+        fn_recency_med: 28,
+        fn_recency_far: 14,
+        fn_recency_per_cnt: 9,
+        file_container_per_hit: 44,
+        file_short_local_per_hit: 18,
+        file_general_per_hit: 12,
+        ws_log2_weight: 22,
+        ws_same_file_fn_weight: 14,
+        path_coherence_mod: 360,
+        path_coherence_ty: 240,
+        prior_arm_penalty: -280,
+        next_decl_order_bonus: 115,
+        unsafe_outside_penalty: -155,
+        unsafe_inside_block_bonus: 95,
+        deprecated_penalty: -115,
+        underscore_penalty: -195,
+        obscure_penalty: -95,
+        legacy_prim_mod_penalty: -140,
+        idiomatic_mild: 26,
+        idiomatic_strong: 48,
+        shadow_clone_bonus: 320,
+    };
+
+    #[inline]
+    pub(crate) fn expected_type_score(&self, m: ExpectedTypeMatch) -> i32 {
+        match m {
+            ExpectedTypeMatch::None => 0,
+            ExpectedTypeMatch::Exact => self.ty_exact,
+            ExpectedTypeMatch::GenericMatch => self.ty_generic_match,
+            ExpectedTypeMatch::DerefCoerce => self.ty_deref_coerce,
+            ExpectedTypeMatch::SameHeadSameRef => self.ty_same_head_same_ref,
+            ExpectedTypeMatch::SameHeadDiffRef => self.ty_same_head_diff_ref,
+            ExpectedTypeMatch::ConcreteMismatch => self.ty_concrete_mismatch,
+            ExpectedTypeMatch::GenericConflict => self.ty_generic_conflict,
+            ExpectedTypeMatch::UnitMismatch => self.ty_unit_mismatch,
+        }
+    }
+}
+
+/// Shared syntactic affinity for type-position roles (`FnRetTopLevel`, `Result<Ok, Err>`).
+#[inline]
+fn eval_type_pos_role_affinity(
+    role: TypePosRole,
+    label: &str,
+    kind: &str,
+    allow_fn_ret: bool,
+) -> SyntacticAffinity {
+    let is_err = label == "Error" || label.ends_with("Error");
+    match role {
+        TypePosRole::FnRetTopLevel if allow_fn_ret => {
+            if kind == "type" || label == "Result" {
+                SyntacticAffinity::StrongMatch
+            } else if is_err && kind != "type" {
+                SyntacticAffinity::Mismatch
+            } else {
+                SyntacticAffinity::None
+            }
+        }
+        TypePosRole::ResultOkArg => {
+            if matches!(label, "Ok" | "Value" | "Output") {
+                SyntacticAffinity::StrongMatch
+            } else if is_err {
+                SyntacticAffinity::Mismatch
+            } else {
+                SyntacticAffinity::None
+            }
+        }
+        TypePosRole::ResultErrArg if is_err => SyntacticAffinity::StrongMatch,
+        _ => SyntacticAffinity::None,
+    }
+}
+
+/// Shared locality/recency/deprecation/popularity & final scoring pass for dot and path candidates.
+#[allow(clippy::too_many_arguments)]
+fn populate_locality_and_score(
+    world: &rsym_store::MmapWorld,
+    from_crate: u16,
+    cand: &CompletionCandidate,
+    sig: &ParsedCandidateSig<'_>,
+    site_ctx: &CompletionSiteCtx,
+    attr_cache: &AttrCheckCache,
+    fn_recency: &FxHashMap<String, (u32, usize)>,
+    file_counts: &FileLocalCounts<'_>,
+    ignore_file_general: bool,
+    cur_ws_file: Option<u16>,
+    cur_fn_idx: Option<u16>,
+    ctx_mask: u8,
+    postings_buf: &mut Vec<(u16, u16, u8)>,
+    features: &mut CandidateFeatures,
+) -> (i32, u8) {
+    let (ws_other_fns, ws_same_file_other_fns) =
+        if !features.suppress_global_popularity && ctx_mask != 0 {
+            workspace_popularity_counts(
+                world,
+                &cand.label,
+                ctx_mask,
+                cur_ws_file,
+                cur_fn_idx,
+                postings_buf,
+            )
+        } else {
+            (0, 0)
+        };
+    let (fn_recent_count, fn_min_dist_bytes) = fn_recency
+        .get(&cand.label)
+        .map(|&(c, d)| (c.min(4) as u8, d.min(u16::MAX as usize) as u16))
+        .unwrap_or((0, u16::MAX));
+    let is_same_crate = cand
+        .def_id
+        .is_some_and(|g| g.crate_id == from_crate && cand.kind != "keyword");
+    features.is_same_crate = is_same_crate;
+    features.is_private_or_crate_vis = is_same_crate && sig.is_private_or_crate;
+    features.fn_recent_count = fn_recent_count;
+    features.fn_min_dist_bytes = fn_min_dist_bytes;
+    features.file_container_count = file_counts
+        .container
+        .get(cand.label.as_str())
+        .copied()
+        .unwrap_or(0)
+        .min(6) as u8;
+    features.file_general_count = if ignore_file_general {
+        0
+    } else {
+        file_counts
+            .general
+            .get(cand.label.as_str())
+            .copied()
+            .unwrap_or(0)
+            .min(6) as u8
+    };
+    features.ws_other_fns = ws_other_fns;
+    features.ws_same_file_other_fns = ws_same_file_other_fns;
+    features.is_unsafe_fn = sig.is_unsafe;
+    features.in_unsafe_block = site_ctx.in_unsafe_block;
+    features.in_unsafe_expr_block = site_ctx.in_unsafe_expr_block;
+    features.is_deprecated = cand
+        .def_id
+        .and_then(|g| attr_cache.def_flags.get(&g))
+        .is_some_and(|fl| fl.deprecated);
+    features.is_underscore_internal = cand.label.starts_with('_');
+    features.is_obscure_low_level = is_obscure_low_level_method(&cand.label);
+    let score = score_candidate(features, &RankingWeights::DEFAULT).total();
+    (score, compute_candidate_sort_tier(features, score))
+}
+
+/// Pure, deterministic, explainable candidate scorer shared by dot and path completion.
+pub(crate) fn score_candidate(f: &CandidateFeatures, w: &RankingWeights) -> ScoreBreakdown {
+    if f.origin_tier == CandidateOriginTier::Snippet {
+        return ScoreBreakdown {
+            kind_position: -200,
+            ..ScoreBreakdown::default()
+        };
+    }
+    if f.origin_tier == CandidateOriginTier::Keyword {
+        return ScoreBreakdown {
+            kind_position: f.kind_position_score,
+            ..ScoreBreakdown::default()
+        };
+    }
+
+    let origin_tier = match f.origin_tier {
+        CandidateOriginTier::Field => w.origin_field,
+        CandidateOriginTier::InherentOrVariant => w.origin_inherent,
+        CandidateOriginTier::InScopeTraitOrAssoc => w.origin_in_scope_trait,
+        CandidateOriginTier::SoftUniversalBlanket => w.origin_soft_blanket,
+        CandidateOriginTier::HardUniversalBlanket => w.origin_hard_blanket,
+        CandidateOriginTier::AutoImport => w.origin_auto_import,
+        CandidateOriginTier::Snippet | CandidateOriginTier::Keyword => 0,
+    };
+
+    let expected_type = w.expected_type_score(f.expected_ty_match);
+
+    let syntactic_affinity = match f.syntactic_affinity {
+        SyntacticAffinity::None => 0,
+        SyntacticAffinity::StrongMatch => w.syn_strong_match,
+        SyntacticAffinity::MildMatch => w.syn_mild_match,
+        SyntacticAffinity::Mismatch => w.syn_mismatch,
+        SyntacticAffinity::StrongMismatch => w.syn_strong_mismatch,
+    };
+
+    let arity_and_args = match f.arity_arg_match {
+        ArityAndArgMatch::NotApplicable => 0,
+        ArityAndArgMatch::ExactArityAndArgType => w.arity_exact_and_arg,
+        ArityAndArgMatch::ExactArity => w.arity_exact,
+        ArityAndArgMatch::ArgShapeMatchOnly => w.arity_arg_shape_only,
+        ArityAndArgMatch::ArityOrArgMismatch => w.arity_mismatch,
+        ArityAndArgMatch::StrongMismatch => w.arity_strong_mismatch,
+    };
+
+    let mut name_affinity = match f.name_affinity {
+        NameAffinity::None => 0,
+        NameAffinity::ExactBindingOrField => w.name_exact_binding,
+        NameAffinity::CaseInsensitiveBinding => w.name_ci_binding,
+        NameAffinity::ExactCallParam => w.name_exact_call_param,
+        NameAffinity::ExactEqLhsMirror => w.name_eq_lhs_mirror,
+        NameAffinity::WordOverlap(h) => (h.min(3) as i32) * w.name_word_overlap,
+    };
+    if f.match_arm_word_hits > 0 && f.name_affinity != NameAffinity::ExactBindingOrField {
+        name_affinity += (f.match_arm_word_hits.min(3) as i32) * w.match_arm_word_overlap;
+    } else if !matches!(
+        f.name_affinity,
+        NameAffinity::ExactBindingOrField | NameAffinity::WordOverlap(_)
+    ) && f.context_word_hits > 0
+    {
+        name_affinity += (f.context_word_hits.min(3) as i32) * w.name_word_overlap;
+    }
+    if f.is_shadow_clone_idiom {
+        name_affinity += w.shadow_clone_bonus;
+    }
+
+    let mut locality_and_recency = 0i32;
+    if f.is_same_crate {
+        locality_and_recency += w.same_crate;
+    }
+    if !f.already_matched_in_prior_arm {
+        if f.fn_recent_count > 0 {
+            let rec_pts = if f.fn_min_dist_bytes <= 250 {
+                w.fn_recency_close
+            } else if f.fn_min_dist_bytes <= 1000 {
+                w.fn_recency_med
+            } else {
+                w.fn_recency_far
+            };
+            locality_and_recency +=
+                rec_pts + (f.fn_recent_count.min(4) as i32) * w.fn_recency_per_cnt;
+        }
+        // Never double-count container hits inside general file hits!
+        if f.file_container_count > 0 {
+            let per_hit = if f.file_container_is_short_local {
+                w.file_short_local_per_hit
+            } else {
+                w.file_container_per_hit
+            };
+            locality_and_recency += (f.file_container_count.min(4) as i32) * per_hit;
+        }
+        let other_file_hits = f.file_general_count.saturating_sub(f.file_container_count);
+        if !f.suppress_global_popularity && other_file_hits > 0 {
+            locality_and_recency += (other_file_hits.min(5) as i32) * w.file_general_per_hit;
+        }
+    }
+
+    let workspace_popularity = if f.suppress_global_popularity || f.ws_other_fns == 0 {
+        0
+    } else if f.origin_tier == CandidateOriginTier::SoftUniversalBlanket {
+        // Cap global popularity on `clone`/`into`/`try_into` and suppress same-file
+        // other-fn counts so unrelated `.clone()` calls do not beat inherent methods!
+        ((f.ws_other_fns.min(7) + 1).ilog2() as i32) * w.ws_log2_weight
+    } else {
+        ((f.ws_other_fns + 1).ilog2() as i32) * w.ws_log2_weight
+            + (f.ws_same_file_other_fns.min(4) as i32) * w.ws_same_file_fn_weight
+    };
+
+    let path_coherence = match f.path_coherence {
+        2 => w.path_coherence_mod,
+        1 => w.path_coherence_ty,
+        _ => 0,
+    };
+
+    let match_exhaustiveness = if f.already_matched_in_prior_arm {
+        w.prior_arm_penalty
+    } else if f.next_unmatched_decl_order {
+        w.next_decl_order_bonus
+    } else {
+        0
+    };
+
+    let mut quality_and_safety = 0i32;
+    if f.is_unsafe_fn {
+        if !f.in_unsafe_block {
+            quality_and_safety += w.unsafe_outside_penalty;
+        } else if f.in_unsafe_expr_block {
+            quality_and_safety += w.unsafe_inside_block_bonus;
+        }
+    }
+    if f.is_deprecated {
+        quality_and_safety += w.deprecated_penalty;
+    }
+    if f.is_underscore_internal {
+        quality_and_safety += w.underscore_penalty;
+    } else if f.is_obscure_low_level && !f.in_unsafe_expr_block {
+        quality_and_safety += w.obscure_penalty;
+    }
+    if f.is_legacy_prim_mod {
+        quality_and_safety += w.legacy_prim_mod_penalty;
+    }
+    if !f.suppress_global_popularity {
+        match f.is_idiomatic_prior {
+            2 => quality_and_safety += w.idiomatic_strong,
+            1 => quality_and_safety += w.idiomatic_mild,
+            _ => {}
+        }
+    }
+
+    ScoreBreakdown {
+        kind_position: f.kind_position_score,
+        origin_tier,
+        expected_type,
+        syntactic_affinity,
+        arity_and_args,
+        name_affinity,
+        locality_and_recency,
+        workspace_popularity,
+        path_coherence,
+        match_exhaustiveness,
+        quality_and_safety,
+    }
+}
+
+/// Map unified candidate features + score into a monotonic `sort_tier` (`0..=5`) so LSP `sortText`
+/// (`format!("{:01}_{:04}", sort_tier, idx)`) preserves prefix-match precedence and ranking order:
+/// - `0`: prefix-matching (or empty prefix) primary / soft-blanket candidate (`score >= 0`)
+/// - `1`: prefix-matching demoted candidate (`score < 0`)
+/// - `2`: hard universal blanket (`borrow`, `type_id`, `clone_from`) or non-UFCS self-method on type
+/// - `3`: auto-import candidate (`needs_import`)
+/// - `4`: fuzzy match (`mrank 3..=5`)
+/// - `5`: non-matching candidate (`mrank >= 6`) or postfix snippet
+#[inline]
+pub(crate) fn compute_candidate_sort_tier(f: &CandidateFeatures, score: i32) -> u8 {
+    if f.origin_tier == CandidateOriginTier::Snippet
+        || (!f.prefix_is_empty && f.prefix_match_rank >= 6)
+    {
+        return 5;
+    }
+    if !f.prefix_is_empty && f.prefix_match_rank >= 3 {
+        return 4;
+    }
+    if f.origin_tier == CandidateOriginTier::AutoImport {
+        return 3;
+    }
+    if f.origin_tier == CandidateOriginTier::HardUniversalBlanket || f.is_demoted_self_method {
+        return 2;
+    }
+    if score < 0 { 1 } else { 0 }
+}
+
+/// Single-pass extraction of structured signature & shard-record metadata for a candidate.
+fn extract_candidate_sig<'a>(
+    engine: &NavEngine,
+    cand: &'a CompletionCandidate,
+    overlay: Option<&DirtyOverlay>,
+    need_generic_check: bool,
+) -> ParsedCandidateSig<'a> {
+    let mut out = ParsedCandidateSig::default();
+    if let Some(gid) = cand.def_id {
+        if !is_overlay_def(gid.local_def)
+            && gid.local_def != MOD_ROOT
+            && let Some(sh) = engine.cache.get_shard(gid.crate_id)
+            && let Some(rec) = sh.view().defs().get(gid.local_def as usize)
+        {
+            out.is_unsafe = (rec.kind_flags & DEF_FLAG_UNSAFE) != 0;
+            out.has_self_param = (rec.kind_flags & rsym_store::DEF_FLAG_HAS_SELF_PARAM) != 0;
+            out.is_private_or_crate =
+                !matches!(rsym_store::unpack_vis(rec.kind_flags), Visibility::Pub);
+            if need_generic_check {
+                let (_, s) = sh.view().def_sig(rec);
+                out.is_generic = sig_has_generics(s);
+            }
+        } else if let Some(info) = engine.resolver.def_info(gid, overlay) {
+            out.is_unsafe = info.signature.contains("unsafe fn");
+            out.has_self_param = info.has_self_param;
+            out.is_private_or_crate = info.vis != Visibility::Pub;
+            if need_generic_check {
+                out.is_generic = sig_has_generics(&info.signature);
+            }
+        }
+    }
+    let det = cand.label_detail.as_deref().or(cand.detail.as_deref());
+    let Some(d) = det else {
+        return out;
+    };
+    if !out.is_unsafe && d.starts_with("unsafe fn") {
+        out.is_unsafe = true;
+    }
+    if need_generic_check && !out.is_generic {
+        out.is_generic = sig_has_generics(d);
+    }
+    match cand.kind.as_str() {
+        "method" | "fn" => {
+            out.is_async = d.contains("async ");
+            if let Some((lp, rp)) = detail_param_parens(d) {
+                let inner = d[lp + 1..rp].trim();
+                let mut non_self = 0usize;
+                if !inner.is_empty() {
+                    for part in split_top_level_commas(inner) {
+                        let p = part.trim();
+                        if is_self_param_fragment(p) {
+                            out.has_self_param = true;
+                            if p.contains("&mut") {
+                                out.is_mut_self = true;
+                            } else if p.starts_with('&') {
+                                out.is_ref_self = true;
+                            } else {
+                                out.is_owned_self = true;
+                            }
+                        } else {
+                            if non_self == 0 {
+                                let pty = p.split_once(':').map_or(p, |(_, rhs)| rhs).trim();
+                                out.first_param_ty = Some(pty);
+                            }
+                            non_self += 1;
+                        }
+                    }
+                }
+                out.non_self_param_count = Some(non_self);
+                out.takes_closure = d.contains("FnMut")
+                    || d.contains("FnOnce")
+                    || d.contains("Fn(")
+                    || d.contains("f: F")
+                    || d.contains("b: F")
+                    || d.contains("g: F")
+                    || d.contains("func: F")
+                    || d.contains("cb: F")
+                    || d.contains("predicate: P")
+                    || d.contains("pred: P")
+                    || d.contains("op: F");
+                out.takes_range = d.contains("Range") || d.contains("SliceIndex");
+
+                let tail = super::snippet::skip_ws_and_comments(&d[rp + 1..]);
+                if tail.is_empty()
+                    || tail
+                        .strip_prefix("where")
+                        .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                {
+                    out.is_unit_return = true;
+                } else if let Some(after_arrow) = tail.strip_prefix("->") {
+                    let clean = strip_trailing_where_clause(after_arrow);
+                    if clean == "()" {
+                        out.is_unit_return = true;
+                    } else if !clean.is_empty() {
+                        out.ret_ty_raw = Some(clean);
+                        let head = extract_type_head_from_text(clean);
+                        if !head.is_empty() {
+                            out.ret_ty_head = Some(head);
+                            if head.contains("Future") {
+                                out.is_async = true;
+                            }
+                        }
+                        out.ret_is_mut_ref = !clean.starts_with("&mut Self")
+                            && !clean.starts_with("&'a mut Self")
+                            && !clean.starts_with("&'_ mut Self")
+                            && (clean.starts_with("&mut ")
+                                || clean.contains("<&mut ")
+                                || clean.contains("IterMut"));
+                    }
+                }
+            }
+        }
+        "field" | "local" | "const" | "static" => {
+            let s = d.trim();
+            let raw = if let Some((_, rhs)) = s.split_once(':')
+                && !s.starts_with("fn(")
+                && !s.starts_with("unsafe fn(")
+            {
+                rhs.split('=').next().unwrap_or(rhs).trim()
+            } else {
+                s
+            };
+            if !raw.is_empty() && raw != "_" {
+                out.ret_ty_raw = Some(raw);
+                let head = extract_type_head_from_text(raw);
+                if !head.is_empty() {
+                    out.ret_ty_head = Some(head);
+                }
+            }
+        }
+        "variant" => {
+            out.variant_shape = Some(classify_variant_shape(Some(d)));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Classify compatibility between a candidate's return/value type and the substituted expected type.
+pub(crate) fn classify_type_expr_compatibility(
+    cand_ty: &crate::sig::TypeExpr,
+    expected_ty: &crate::sig::TypeExpr,
+) -> ExpectedTypeMatch {
+    let exp_head = expected_ty.head_name().unwrap_or("");
+    let cand_head = cand_ty.head_name().unwrap_or("");
+    if exp_head.is_empty()
+        || exp_head == "_"
+        || cand_head.is_empty()
+        || cand_head == "_"
+        || is_likely_generic_type_param(exp_head)
+    {
+        return ExpectedTypeMatch::None;
+    }
+    if cand_head == "()" && exp_head != "()" {
+        return ExpectedTypeMatch::UnitMismatch;
+    }
+    // `ToOwned::to_owned(&self) -> Self::Owned` matches concrete owned targets (`String`, `PathBuf`, ...).
+    if cand_head == "Owned"
+        && !expected_ty.is_ref
+        && matches!(
+            exp_head,
+            "String" | "PathBuf" | "OsString" | "CString" | "Vec"
+        )
+    {
+        return ExpectedTypeMatch::SameHeadSameRef;
+    }
+    if is_likely_generic_type_param(cand_head) {
+        return ExpectedTypeMatch::None;
+    }
+    if cand_ty.display_string() == expected_ty.display_string() {
+        return ExpectedTypeMatch::Exact;
+    }
+    if expected_ty.is_ref {
+        if exp_head == "str" && matches!(cand_head, "String" | "str" | "Cow") {
+            return ExpectedTypeMatch::DerefCoerce;
+        }
+        if expected_ty.is_slice() && matches!(cand_head, "Vec" | "[slice]") {
+            if let (Some(ca), Some(ea)) = (cand_ty.args.first(), expected_ty.args.first())
+                && let (Some(ch), Some(eh)) = (ca.head_name(), ea.head_name())
+                && ch != "_"
+                && eh != "_"
+                && !is_likely_generic_type_param(ch)
+                && !is_likely_generic_type_param(eh)
+                && ch != eh
+            {
+                return ExpectedTypeMatch::GenericConflict;
+            }
+            return ExpectedTypeMatch::DerefCoerce;
+        }
+        if (exp_head == "Path" && matches!(cand_head, "PathBuf" | "Path"))
+            || (exp_head == "OsStr" && matches!(cand_head, "OsString" | "OsStr"))
+            || (exp_head == "CStr" && matches!(cand_head, "CString" | "CStr"))
+        {
+            return ExpectedTypeMatch::DerefCoerce;
+        }
+    }
+    if cand_head == exp_head {
+        if !cand_ty.args.is_empty() && !expected_ty.args.is_empty() {
+            let mut saw_concrete_match = false;
+            let mut saw_concrete_conflict = false;
+            for (ca, ea) in cand_ty.args.iter().zip(expected_ty.args.iter()) {
+                let ch = ca.head_name().unwrap_or("");
+                let eh = ea.head_name().unwrap_or("");
+                if ch.is_empty()
+                    || eh.is_empty()
+                    || ch == "_"
+                    || eh == "_"
+                    || is_likely_generic_type_param(ch)
+                    || is_likely_generic_type_param(eh)
+                {
+                    continue;
+                }
+                if ch == eh {
+                    saw_concrete_match = true;
+                } else {
+                    saw_concrete_conflict = true;
+                }
+            }
+            if saw_concrete_conflict {
+                return ExpectedTypeMatch::GenericConflict;
+            }
+            if saw_concrete_match {
+                return ExpectedTypeMatch::GenericMatch;
+            }
+        }
+        return if cand_ty.is_ref == expected_ty.is_ref {
+            ExpectedTypeMatch::SameHeadSameRef
+        } else {
+            ExpectedTypeMatch::SameHeadDiffRef
+        };
+    }
+    // Definite incompatible concrete primitive/stdlib types (e.g. `len() -> usize` when `String` expected).
+    if is_known_concrete_non_generic_head(cand_head)
+        && is_known_concrete_non_generic_head(exp_head)
+        && !(is_integer_ty_head(cand_head) && is_integer_ty_head(exp_head))
+    {
+        return ExpectedTypeMatch::ConcreteMismatch;
+    }
+    ExpectedTypeMatch::None
+}
+
+/// Evaluate compatibility of `ParsedCandidateSig` against `site_ctx.expected_ty` / `expected_ty_head`,
+/// substituting `Self` with `self_ty_head` (e.g. `ColorSpecs::default() -> Self`) when known.
+fn eval_expected_type_match(
+    sig: &ParsedCandidateSig<'_>,
+    site_ctx: &CompletionSiteCtx,
+    self_ty_head: Option<&str>,
+) -> ExpectedTypeMatch {
+    if let Some(ref exp_ty) = site_ctx.expected_ty {
+        let exp_head = exp_ty.head_name().unwrap_or("");
+        if sig.is_unit_return && !exp_head.is_empty() && exp_head != "()" {
+            return ExpectedTypeMatch::UnitMismatch;
+        }
+        if let Some(raw) = sig.ret_ty_raw
+            && let Some(mut cand_ty) = crate::sig::parse_type_expr(raw)
+        {
+            if let Some(sh) = self_ty_head
+                && !sh.is_empty()
+                && sh != "Self"
+            {
+                cand_ty = cand_ty.substitute_self(&crate::sig::TypeExpr::simple(sh));
+            }
+            return classify_type_expr_compatibility(&cand_ty, exp_ty);
+        }
+        if let Some(ret_head) = sig.ret_ty_head {
+            let eff_head = if ret_head == "Self" {
+                self_ty_head.unwrap_or(ret_head)
+            } else {
+                ret_head
+            };
+            if eff_head == exp_head && !exp_head.is_empty() {
+                return ExpectedTypeMatch::SameHeadSameRef;
+            }
+        }
+        return ExpectedTypeMatch::None;
+    }
+    if let Some(exp_head) = site_ctx.expected_ty_head.as_deref()
+        && let Some(ret_head) = sig.ret_ty_head
+    {
+        let eff_head = if ret_head == "Self" {
+            self_ty_head.unwrap_or(ret_head)
+        } else {
+            ret_head
+        };
+        if eff_head == exp_head {
+            return ExpectedTypeMatch::SameHeadSameRef;
+        }
+    }
+    ExpectedTypeMatch::None
+}
+
+/// Classify first-argument shape compatibility (`+1` match, `0` neutral, `-1` conflict).
+fn classify_first_arg_compat(
+    first_arg: FirstArgKind,
+    sig: &ParsedCandidateSig<'_>,
+    call_arg_words: &[String],
+) -> i8 {
+    let pty = sig.first_param_ty.unwrap_or("");
+    let phead = extract_type_head_from_text(pty);
+    match first_arg {
+        FirstArgKind::None => 0,
+        FirstArgKind::Closure | FirstArgKind::FnPath => {
+            if sig.takes_closure {
+                1
+            } else if is_known_concrete_non_generic_head(phead) || pty.contains("Range") {
+                -1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::AsyncBlock => {
+            if pty.contains("Future") || phead == "F" {
+                1
+            } else if matches!(phead, "str" | "char" | "bool") || is_integer_ty_head(phead) {
+                -1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::Range => {
+            if sig.takes_range {
+                1
+            } else if sig.takes_closure
+                || is_integer_ty_head(phead)
+                || matches!(phead, "str" | "String" | "char" | "bool")
+            {
+                -1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::StringLit => {
+            if sig.takes_closure || matches!(phead, "char" | "bool") || is_integer_ty_head(phead) {
+                -1
+            } else if phead == "str"
+                || phead == "String"
+                || phead == "Path"
+                || phead == "OsStr"
+                || phead == "BStr"
+                || pty.contains("Pattern")
+                || pty.contains("Path")
+                || pty.contains("Str")
+                || pty.contains("str")
+                || pty.contains("Display")
+            {
+                1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::CharLit => {
+            if sig.takes_closure
+                || matches!(phead, "str" | "String" | "bool")
+                || is_integer_ty_head(phead)
+                || pty.contains("Range")
+            {
+                -1
+            } else if phead == "char"
+                || pty.contains("<char>")
+                || pty.contains("Option<char>")
+                || pty.contains("Pattern")
+            {
+                1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::IntLit => {
+            if sig.takes_closure || matches!(phead, "str" | "String" | "char" | "bool") {
+                -1
+            } else if is_integer_ty_head(phead) || phead == "Self" || pty.contains("Index") {
+                1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::BoolLit => {
+            if sig.takes_closure
+                || matches!(phead, "str" | "String" | "char")
+                || is_integer_ty_head(phead)
+            {
+                -1
+            } else if phead == "bool" {
+                1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::RefMut => {
+            if pty.starts_with("&mut ") || pty.starts_with("&'a mut ") {
+                1
+            } else if matches!(phead, "char" | "bool" | "str") || is_integer_ty_head(phead) {
+                -1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::Ref => {
+            if pty.starts_with("&mut ") {
+                -1
+            } else {
+                0
+            }
+        }
+        FirstArgKind::OtherExpr => {
+            if sig.takes_closure
+                && !call_arg_words.iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "f" | "cb" | "pred" | "predicate" | "func" | "closure" | "op"
+                    )
+                })
+            {
+                -1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Shared arity + first-argument compatibility evaluation for callable dot & path candidates.
+fn eval_arity_arg_match(
+    sig: &ParsedCandidateSig<'_>,
+    site_ctx: &CompletionSiteCtx,
+) -> ArityAndArgMatch {
+    let arg_compat =
+        classify_first_arg_compat(site_ctx.first_arg_kind, sig, &site_ctx.call_arg_words);
+    if let Some(exp_args) = site_ctx.call_arg_count
+        && let Some(param_cnt) = sig.non_self_param_count
+    {
+        if param_cnt == exp_args {
+            if arg_compat > 0 {
+                ArityAndArgMatch::ExactArityAndArgType
+            } else if arg_compat < 0 {
+                ArityAndArgMatch::ArityOrArgMismatch
+            } else {
+                ArityAndArgMatch::ExactArity
+            }
+        } else if arg_compat < 0 {
+            ArityAndArgMatch::StrongMismatch
+        } else {
+            ArityAndArgMatch::ArityOrArgMismatch
+        }
+    } else if arg_compat > 0 {
+        ArityAndArgMatch::ArgShapeMatchOnly
+    } else if arg_compat < 0 {
+        ArityAndArgMatch::ArityOrArgMismatch
+    } else {
+        ArityAndArgMatch::NotApplicable
+    }
+}
+
+/// Shared semantic name affinity evaluation (exact binding/field, normalized match-arm literal,
+/// call-param, `==` LHS mirror, and context word overlap).
+fn eval_name_affinity(
+    label: &str,
+    site_ctx: &CompletionSiteCtx,
+    context_words: &[String],
+) -> (NameAffinity, u8, u8) {
+    let context_word_hits = ident_word_overlap_hits(label, context_words);
+    let match_arm_word_hits = ident_word_overlap_hits(label, &site_ctx.match_arm_pat_words);
+    if let Some(ref norm) = site_ctx.match_arm_exact_norm
+        && normalized_alnum_eq(label, norm)
+    {
+        return (
+            NameAffinity::ExactBindingOrField,
+            context_word_hits,
+            match_arm_word_hits,
+        );
+    }
+    if site_ctx.eq_lhs_member.as_deref() == Some(label) {
+        return (
+            NameAffinity::ExactEqLhsMirror,
+            context_word_hits,
+            match_arm_word_hits,
+        );
+    }
+    if let Some(en) = site_ctx.expected_name.as_deref() {
+        if en == label {
+            let aff = if site_ctx.expected_name_is_call_param {
+                NameAffinity::ExactCallParam
+            } else {
+                NameAffinity::ExactBindingOrField
+            };
+            return (aff, context_word_hits, match_arm_word_hits);
+        }
+        if en.eq_ignore_ascii_case(label) {
+            let aff = if site_ctx.expected_name_is_call_param {
+                NameAffinity::ExactCallParam
+            } else {
+                NameAffinity::CaseInsensitiveBinding
+            };
+            return (aff, context_word_hits, match_arm_word_hits);
+        }
+    }
+    let aff = if context_word_hits > 0 {
+        NameAffinity::WordOverlap(context_word_hits)
+    } else {
+        NameAffinity::None
+    };
+    (aff, context_word_hits, match_arm_word_hits)
+}
+
 /// Collect deduplicated semantic context words (expected binding name, enclosing fn name,
 /// call argument words, match arm pattern words) for dot and path ranking.
 fn collect_ranking_context_words(site_ctx: &CompletionSiteCtx) -> Vec<String> {
     let mut context_words: Vec<String> = Vec::new();
     if let Some(en) = site_ctx.expected_name.as_deref() {
         split_ident_words(en, &mut context_words);
+    }
+    if let Some(ref lb) = site_ctx.let_binding_name {
+        split_ident_words(lb, &mut context_words);
     }
     if let Some(ref efn) = site_ctx.enclosing_fn_name {
         split_ident_words(efn, &mut context_words);
@@ -996,7 +1951,7 @@ fn collect_enclosing_fn_recency(
                 i += 1;
             }
             let ident = &slice[s..i];
-            if ident.len() >= 2 && !is_universal_blanket_dot_method(ident) {
+            if ident.len() >= 2 && !is_hard_universal_blanket_method(ident) {
                 let dist = cur_line_start.saturating_sub(scan_start + i);
                 let entry = stats.entry(ident.to_owned()).or_insert((0, usize::MAX));
                 entry.0 = entry.0.saturating_add(1);
@@ -1011,108 +1966,43 @@ fn collect_enclosing_fn_recency(
     stats
 }
 
-/// Parse a candidate's value / return `TypeExpr` from its completion detail string.
-fn parse_candidate_value_type(cand: &CompletionCandidate) -> Option<crate::sig::TypeExpr> {
-    let det = cand.label_detail.as_deref().or(cand.detail.as_deref())?;
-    let raw = match cand.kind.as_str() {
-        "method" | "fn" => detail_return_type_str(&cand.kind, det)?,
-        "field" | "local" | "const" | "static" => {
-            let s = det.trim();
-            if let Some((_, rhs)) = s.split_once(':')
-                && !s.starts_with("fn(")
-                && !s.starts_with("unsafe fn(")
-            {
-                rhs.split('=').next().unwrap_or(rhs).trim()
-            } else {
-                s
-            }
-        }
-        _ => return None,
-    };
-    let clean = raw.trim();
-    if clean.is_empty() || clean == "_" {
-        return None;
+/// Extract the immediate identifier directly preceding `dot_byte` (for receiver-contextualized
+/// file-local usage counts, e.g. `p` in `p.|`, `world` in `self.world.|`).
+fn extract_dot_receiver_key(src: &str, dot_byte: u32) -> Option<&str> {
+    let bytes = src.as_bytes();
+    let mut p = (dot_byte as usize).min(bytes.len());
+    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+        p -= 1;
     }
-    crate::sig::parse_type_expr(clean)
+    let end = p;
+    while p > 0 && is_ident_byte(bytes[p - 1]) {
+        p -= 1;
+    }
+    (end > p).then(|| strip_raw_ident(&src[p..end]))
 }
 
-/// Deterministic semantic type compatibility score between a candidate's value/return type and the
-/// substituted expected type (`expected_ty` from call-arg param, `let x: Ty`, or `fn -> Ty`).
-fn score_type_expr_compatibility(
-    cand_ty: &crate::sig::TypeExpr,
-    expected_ty: &crate::sig::TypeExpr,
-) -> i32 {
-    let exp_head = expected_ty.head_name().unwrap_or("");
-    let cand_head = cand_ty.head_name().unwrap_or("");
-    if exp_head.is_empty() || exp_head == "_" || cand_head.is_empty() || cand_head == "_" {
-        return 0;
+/// Detect the shadow-clone idiom (`let panic_file = panic_file.|`, `let token2 = token1.|`,
+/// `let path = path.as_ref().|`) without any per-repo or per-method hardcoding.
+#[inline]
+fn is_shadow_clone_binding(site_ctx: &CompletionSiteCtx) -> bool {
+    if site_ctx.expected_name_is_call_param {
+        return false;
     }
-    if cand_head == "()" && exp_head != "()" {
-        return -100;
+    let (Some(en), Some(rb)) = (
+        site_ctx.expected_name.as_deref(),
+        site_ctx.receiver_base_ident.as_deref(),
+    ) else {
+        return false;
+    };
+    if en == rb {
+        return true;
     }
-    // Check exact normalized equality (head + ref + non-wildcard generic args).
-    let norm_disp = |t: &crate::sig::TypeExpr| t.display_string();
-    if norm_disp(cand_ty) == norm_disp(expected_ty) {
-        return 190;
-    }
-    // Borrow / Deref coercion compatibility (`String` -> `&str`, `Vec<T>` -> `&[T]`,
-    // `PathBuf` -> `&Path`, `OsString` -> `&OsStr`, `CString` -> `&CStr`, `T` <-> `&T`).
-    if expected_ty.is_ref {
-        if exp_head == "str" && matches!(cand_head, "String" | "str" | "Cow") {
-            return 145;
-        }
-        if expected_ty.is_slice() && matches!(cand_head, "Vec" | "[slice]") {
-            if let (Some(ca), Some(ea)) = (cand_ty.args.first(), expected_ty.args.first())
-                && ca.head_name() != Some("_")
-                && ea.head_name() != Some("_")
-                && ca.head_name() != ea.head_name()
-            {
-                return -50;
-            }
-            return 145;
-        }
-        if (exp_head == "Path" && matches!(cand_head, "PathBuf" | "Path"))
-            || (exp_head == "OsStr" && matches!(cand_head, "OsString" | "OsStr"))
-            || (exp_head == "CStr" && matches!(cand_head, "CString" | "CStr"))
-        {
-            return 145;
-        }
-    }
-    // Same head comparison (including checking generic arg agreement vs conflict).
-    if cand_head == exp_head {
-        if !cand_ty.args.is_empty() && !expected_ty.args.is_empty() {
-            let mut saw_concrete_match = false;
-            let mut saw_concrete_conflict = false;
-            for (ca, ea) in cand_ty.args.iter().zip(expected_ty.args.iter()) {
-                let ch = ca.head_name().unwrap_or("");
-                let eh = ea.head_name().unwrap_or("");
-                if ch.is_empty() || eh.is_empty() || ch == "_" || eh == "_" {
-                    continue;
-                }
-                if ch == eh {
-                    saw_concrete_match = true;
-                } else {
-                    saw_concrete_conflict = true;
-                }
-            }
-            if saw_concrete_conflict {
-                return -75;
-            }
-            if saw_concrete_match {
-                return 165;
-            }
-        }
-        return if cand_ty.is_ref == expected_ty.is_ref {
-            150
-        } else {
-            115
-        };
-    }
-    0
+    let en_trim = en.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    let rb_trim = rb.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    en_trim.len() >= 3 && en_trim == rb_trim
 }
 
 type ScoredCandidate = (u8, u8, i32, u8, CompletionCandidate);
-type Stage2Entry = (u8, u8, i32, usize, ScoredCandidate);
 type IdentStage2GroupKey = (bool, bool, u8, u8, bool);
 type IdentStage2Entry = (IdentStage2GroupKey, i32, usize, CompletionCandidate);
 
@@ -1127,120 +2017,62 @@ fn sort_scored_candidates(scored: &mut [ScoredCandidate]) {
     });
 }
 
-/// Stage-2 deterministic reranker operating strictly on the top `<= 16` candidates produced by
-/// Stage 1, preserving `(out_tier, mrank)` tier invariants while refining ordering using:
-/// (1) substituted expected argument/binding/return `TypeExpr` compatibility & param name,
-/// (2) inherent vs blanket/trait-import preference,
-/// (3) enclosing-function usage & recency (strictly excluding current line),
-/// (4) call arity / receiver syntax match, and
-/// (5) deterministic tie-breaking (`stage1_idx`, `label`).
-fn rerank_top_candidates_stage2(
-    scored: &mut [ScoredCandidate],
-    tree: &crate::syntax_tree::SyntaxTree,
-    src: &str,
-    cursor_byte: u32,
-    site_ctx: &CompletionSiteCtx,
-    is_dot: bool,
-) {
-    let window = scored.len().min(STAGE2_RERANK_WINDOW);
-    if window <= 1 {
-        return;
-    }
-    let fn_recency = collect_enclosing_fn_recency(tree, src, cursor_byte);
-    let expected_ty = site_ctx.expected_ty.as_ref();
-    let expected_name = site_ctx.expected_name.as_deref();
-    let mut name_words: Vec<String> = Vec::new();
-    if let Some(en) = expected_name {
-        split_ident_words(en, &mut name_words);
-    }
-
-    let mut stage2: Vec<Stage2Entry> = Vec::with_capacity(window);
-    for (stage1_idx, item) in scored[..window].iter().cloned().enumerate() {
-        let (out_tier, mrank, s1_score, orig_tier, ref cand) = item;
-        let mut delta: i32 = 0;
-
-        // (1) Substituted expected argument/binding/return type compatibility.
-        if let Some(exp_ty) = expected_ty
-            && let Some(cand_ty) = parse_candidate_value_type(cand)
-        {
-            delta += score_type_expr_compatibility(&cand_ty, exp_ty);
-        }
-        if let Some(en) = expected_name {
-            if cand.label == en {
-                delta += 95;
-            } else if !name_words.is_empty() {
-                delta += ident_word_overlap_score(&cand.label, &name_words).min(75);
-            }
-        }
-
-        // (2) Inherent vs blanket/trait-import preference.
-        // Note: `tier2/probe_complete.rs` emits fields at tier 0, inherent methods at tier 1,
-        // in-scope trait methods at tier 2, and prelude blanket methods at tier 3.
-        if is_dot && cand.kind == "method" {
-            match orig_tier {
-                0 | 1 => delta += 30,
-                2 if !is_universal_blanket_dot_method(&cand.label) => delta -= 5,
-                _ => delta -= 35,
-            }
-        } else if cand.needs_import {
-            delta -= 25;
-        }
-
-        // (3) Enclosing-function usage & recency (excluding current line & universal blanket names).
-        if let Some(&(cnt, dist)) = fn_recency.get(&cand.label) {
-            let recency_pts = if dist <= 250 {
-                45
-            } else if dist <= 1000 {
-                25
-            } else {
-                12
-            };
-            delta += recency_pts + (cnt.min(4) as i32) * 8;
-        }
-
-        // (4) Call arity & receiver syntax match reinforcement.
-        let det = cand.label_detail.as_deref().or(cand.detail.as_deref());
-        if matches!(cand.kind.as_str(), "method" | "fn")
-            && let Some(d) = det
-            && let Some(pcnt) = method_detail_non_self_param_count(d)
-        {
-            if let Some(exp_args) = site_ctx.call_arg_count {
-                if pcnt == exp_args {
-                    delta += 35;
-                } else {
-                    delta -= 35;
-                }
-            } else if !site_ctx.is_call_followed
-                && !site_ctx.is_callback_arg
-                && site_ctx.is_value_expr
-                && pcnt == 0
-            {
-                delta += 16;
-            }
-        }
-
-        stage2.push((
-            out_tier,
-            mrank,
-            s1_score.saturating_add(delta),
-            stage1_idx,
-            item,
-        ));
-    }
-
-    rsym_store::sort_unstable_by_cmp(&mut stage2, |a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.3.cmp(&b.3))
-            .then_with(|| (a.4).4.label.cmp(&(b.4).4.label))
-    });
-    for (slot, (_, _, _, _, item)) in scored[..window].iter_mut().zip(stage2) {
-        *slot = item;
-    }
-}
-
 impl NavEngine {
+    /// Populate `site_ctx.expected_ty` from enclosing struct-literal field or call argument (zero Tier-2 fast path).
+    #[allow(clippy::too_many_arguments)]
+    fn enrich_site_expected_type(
+        &self,
+        from_crate: u16,
+        file_id: Option<u16>,
+        from_mod: u32,
+        inline_path: &[String],
+        enclosing_item: Option<u32>,
+        resolved_path: &Path,
+        tree: &crate::syntax_tree::SyntaxTree,
+        src: &str,
+        overlay: Option<&DirtyOverlay>,
+        site_ctx: &mut CompletionSiteCtx,
+    ) {
+        if site_ctx.expected_ty.is_some() {
+            return;
+        }
+        if let Some(ref rec_field) = site_ctx.enclosing_record_field
+            && let Some(fty) = self.resolve_record_field_expected_type(
+                from_crate,
+                from_mod,
+                inline_path,
+                enclosing_item,
+                rec_field,
+                overlay,
+            )
+        {
+            site_ctx.set_expected_ty(fty);
+            return;
+        }
+        if let Some(ref call_arg) = site_ctx.enclosing_call_arg {
+            let fid = file_id.or_else(|| self.locate_file(resolved_path).ok().map(|(_, f, _)| f));
+            if let Some(fid) = fid
+                && let Some((param_ty, param_name)) = self.resolve_call_arg_expected_type(
+                    tree,
+                    from_crate,
+                    fid,
+                    from_mod,
+                    inline_path,
+                    enclosing_item,
+                    src,
+                    call_arg,
+                    overlay,
+                )
+            {
+                site_ctx.set_expected_ty(param_ty);
+                if site_ctx.expected_name.is_none() && param_name.is_some() {
+                    site_ctx.expected_name = param_name;
+                    site_ctx.expected_name_is_call_param = true;
+                }
+            }
+        }
+    }
+
     /// Post-filter (anti-leakage), augment missing sysroot/blanket methods, and semantically rank
     /// dot-member completion candidates.
     #[allow(clippy::too_many_arguments)]
@@ -1267,33 +2099,28 @@ impl NavEngine {
             .items
             .iter()
             .any(|it| !matches!(it.kind.as_str(), "snippet" | "keyword"));
-        let prefix_start = (byte_offset as usize).saturating_sub(prefix.len()) as u32;
-        let mut site_ctx = analyze_site_context(tree, src, prefix_start, byte_offset, false, true);
-        if site_ctx.expected_ty.is_none()
-            && let Some(ref call_arg) = site_ctx.enclosing_call_arg
-            && let Some((param_ty, param_name)) = self.resolve_call_arg_expected_type(
-                tree,
-                from_crate,
-                file_id,
-                from_mod,
-                inline_path,
-                enclosing_item,
-                src,
-                call_arg,
-                overlay,
-            )
-        {
-            if let Some(h) = param_ty.head_name()
-                && !h.is_empty()
-                && h != "_"
-            {
-                site_ctx.expected_ty_head = Some(h.to_owned());
-            }
-            site_ctx.expected_ty = Some(param_ty);
-            if site_ctx.expected_name.is_none() {
-                site_ctx.expected_name = param_name;
-            }
-        }
+        let eff_byte_offset = if byte_offset <= dot_byte {
+            dot_byte
+                .saturating_add(1)
+                .saturating_add(prefix.len() as u32)
+        } else {
+            byte_offset
+        };
+        let prefix_start = (eff_byte_offset as usize).saturating_sub(prefix.len()) as u32;
+        let mut site_ctx =
+            analyze_site_context(tree, src, prefix_start, eff_byte_offset, false, true);
+        self.enrich_site_expected_type(
+            from_crate,
+            Some(file_id),
+            from_mod,
+            inline_path,
+            enclosing_item,
+            resolved_path,
+            tree,
+            src,
+            overlay,
+            &mut site_ctx,
+        );
 
         // 0. Augment real resolved dot receivers with missing macro-generated primitive integer
         //    inherent methods, raw pointer methods, universal prelude blanket methods, and
@@ -1355,8 +2182,7 @@ impl NavEngine {
                         &mut res.items,
                     );
                 } else if is_core_int_recv {
-                    emit_static_dot_methods(
-                        PRIM_INT_DOT_METHODS,
+                    emit_prim_int_dot_methods(
                         prefix,
                         allow_call_snippet,
                         1,
@@ -1372,34 +2198,52 @@ impl NavEngine {
                     .iter()
                     .any(|it| !matches!(it.kind.as_str(), "snippet" | "keyword"));
                 if has_real_member {
-                    for (tname, mname, det) in [
-                        ("Into", "into", "fn(self) -> T"),
-                        ("TryInto", "try_into", "fn(self) -> Result<T, Self::Error>"),
-                    ] {
-                        if prefix_matches(mname, prefix)
-                            && !existing.contains(mname)
-                            && let Some(tr_gid) = self.lookup_sysroot_trait_fst(&sys_ids, tname)
-                        {
-                            let fgid = self
-                                .resolver
-                                .find_direct_child_by_name(tr_gid, mname, true, overlay)
-                                .into_iter()
-                                .next();
+                    let push_sysroot_trait_method =
+                        |existing: &mut FxHashSet<String>,
+                         out: &mut Vec<CompletionCandidate>,
+                         tname: &str,
+                         mname: &str,
+                         det: &str,
+                         require_trait: bool| {
+                            if !prefix_matches(mname, prefix) || existing.contains(mname) {
+                                return;
+                            }
+                            let tr_gid = self.lookup_sysroot_trait_fst(&sys_ids, tname);
+                            if require_trait && tr_gid.is_none() {
+                                return;
+                            }
+                            let fgid = tr_gid.and_then(|tr| {
+                                self.resolver
+                                    .find_direct_child_by_name(tr, mname, true, overlay)
+                                    .into_iter()
+                                    .next()
+                            });
                             existing.insert(mname.to_owned());
-                            res.items.push(make_candidate_parts(
+                            out.push(make_candidate(
                                 mname.to_owned(),
                                 "method",
-                                Some(det.to_owned()),
                                 Some(det.to_owned()),
                                 allow_call_snippet.then(|| format!("{mname}()$0")),
                                 2,
                                 fgid,
                             ));
-                        }
-                    }
-
-                    // `ToString::to_string` on `str`/`String`/Display/formatted receivers
-                    // (uses O(1) FST lookup — `ToString` lives in `alloc::string`, not `find_std_lang_trait_fast`!).
+                        };
+                    push_sysroot_trait_method(
+                        &mut existing,
+                        &mut res.items,
+                        "Into",
+                        "into",
+                        "fn(self) -> T",
+                        true,
+                    );
+                    push_sysroot_trait_method(
+                        &mut existing,
+                        &mut res.items,
+                        "TryInto",
+                        "try_into",
+                        "fn(self) -> Result<T, Self::Error>",
+                        true,
+                    );
                     let looks_displayable = (existing.contains("as_bytes")
                         && existing.contains("len"))
                         || existing.contains("fmt")
@@ -1407,26 +2251,15 @@ impl NavEngine {
                         || (existing.contains("eq") && existing.contains("ne"))
                         || (existing.contains("collect") && existing.contains("count"))
                         || is_core_int_recv;
-                    if looks_displayable
-                        && prefix_matches("to_string", prefix)
-                        && !existing.contains("to_string")
-                        && let Some(tr_gid) = self.lookup_sysroot_trait_fst(&sys_ids, "ToString")
-                    {
-                        let fgid = self
-                            .resolver
-                            .find_direct_child_by_name(tr_gid, "to_string", true, overlay)
-                            .into_iter()
-                            .next();
-                        existing.insert("to_string".to_owned());
-                        res.items.push(make_candidate_parts(
-                            "to_string".to_owned(),
-                            "method",
-                            Some("fn(&self) -> String".to_owned()),
-                            Some("fn(&self) -> String".to_owned()),
-                            allow_call_snippet.then(|| "to_string()$0".to_owned()),
-                            2,
-                            fgid,
-                        ));
+                    if looks_displayable {
+                        push_sysroot_trait_method(
+                            &mut existing,
+                            &mut res.items,
+                            "ToString",
+                            "to_string",
+                            "fn(&self) -> String",
+                            true,
+                        );
                     }
 
                     // 0c. `self: Pin<&mut Self>` receiver inherent `Pin` methods (`self.as_mut()`,
@@ -1516,33 +2349,14 @@ impl NavEngine {
                     // and `DoubleEndedIterator` prelude methods (`rfind`, `next_back`, `rev`, `rfold`, `rposition`)
                     // on slice/vec/range iterators (`pool.iter().rfind(...)`).
                     if existing.contains("next") && existing.contains("by_ref") {
-                        if !existing.contains("into_iter") && prefix_matches("into_iter", prefix) {
-                            let fgid = self
-                                .lookup_sysroot_trait_fst(&sys_ids, "IntoIterator")
-                                .and_then(|tr| {
-                                    self.resolver
-                                        .find_direct_child_by_name(tr, "into_iter", true, overlay)
-                                        .into_iter()
-                                        .next()
-                                });
-                            existing.insert("into_iter".to_owned());
-                            res.items.push(CompletionCandidate {
-                                label: "into_iter".to_owned(),
-                                kind: "method".to_owned(),
-                                detail: Some(
-                                    "fn(self) -> <Self as IntoIterator>::IntoIter".to_owned(),
-                                ),
-                                label_detail: Some(
-                                    "fn(self) -> <Self as IntoIterator>::IntoIter".to_owned(),
-                                ),
-                                insert_snippet: allow_call_snippet
-                                    .then(|| "into_iter()$0".to_owned()),
-                                sort_tier: 2,
-                                def_id: fgid,
-                                needs_import: false,
-                                text_edit: None,
-                            });
-                        }
+                        push_sysroot_trait_method(
+                            &mut existing,
+                            &mut res.items,
+                            "IntoIterator",
+                            "into_iter",
+                            "fn(self) -> <Self as IntoIterator>::IntoIter",
+                            false,
+                        );
                         if existing.contains("find")
                             && (existing.contains("as_slice")
                                 || existing.contains("len")
@@ -1591,19 +2405,10 @@ impl NavEngine {
                         && !existing.contains("copy_from_slice")
                         && pre_dot_s.ends_with(']')
                     {
-                        let pb = pre_dot_s.as_bytes();
-                        let mut d = 1i32;
-                        let mut p = pb.len() - 1;
-                        let floor = p.saturating_sub(256);
-                        while p > floor && d > 0 {
-                            p -= 1;
-                            match pb[p] {
-                                b']' => d += 1,
-                                b'[' => d -= 1,
-                                _ => {}
-                            }
-                        }
-                        if d == 0 && pre_dot_s[p + 1..pb.len() - 1].contains("..") {
+                        let mut p = pre_dot_s.len();
+                        if skip_delim_back(pre_dot_s.as_bytes(), &mut p, b'[', b']', 256)
+                            && pre_dot_s[p + 1..pre_dot_s.len() - 1].contains("..")
+                        {
                             self.emit_sysroot_inherent_methods(
                                 &[hash64_str("[slice]"), hash64_str("slice")],
                                 from_crate,
@@ -1836,40 +2641,18 @@ impl NavEngine {
             && (site_ctx.followed_by_open_paren || site_ctx.is_stmt_expr || multiline_paren_after)
         {
             let dot_u = (dot_byte as usize).min(src.len());
-            let recv_start = {
-                let mut e = dot_u;
-                while e > 0 && src.as_bytes()[e - 1].is_ascii_whitespace() {
+            let bytes = src.as_bytes();
+            let mut e = dot_u;
+            skip_ws_back(bytes, &mut e);
+            let recv_start = if skip_delim_back(bytes, &mut e, b'{', b'}', 512) {
+                skip_ws_back(bytes, &mut e);
+                let floor = e.saturating_sub(512);
+                while e > floor && (is_ident_byte(bytes[e - 1]) || bytes[e - 1] == b':') {
                     e -= 1;
                 }
-                if e > 0 && src.as_bytes()[e - 1] == b'}' {
-                    let bytes = src.as_bytes();
-                    let mut p = e - 1;
-                    let mut d = 1i32;
-                    let floor = p.saturating_sub(512);
-                    while p > floor && d > 0 {
-                        p -= 1;
-                        match bytes[p] {
-                            b'}' => d += 1,
-                            b'{' => d -= 1,
-                            _ => {}
-                        }
-                    }
-                    if d == 0 {
-                        let mut ps = p;
-                        while ps > floor && bytes[ps - 1].is_ascii_whitespace() {
-                            ps -= 1;
-                        }
-                        while ps > floor && (is_ident_byte(bytes[ps - 1]) || bytes[ps - 1] == b':')
-                        {
-                            ps -= 1;
-                        }
-                        ps
-                    } else {
-                        find_expr_chain_start(src, dot_u, true)
-                    }
-                } else {
-                    find_expr_chain_start(src, dot_u, true)
-                }
+                e
+            } else {
+                find_expr_chain_start(src, dot_u, true)
             };
             let recv_txt = src.get(recv_start..dot_u).map(str::trim).unwrap_or("");
             if !recv_txt.is_empty() && !recv_txt.starts_with('(') {
@@ -1948,67 +2731,180 @@ impl NavEngine {
             return;
         }
 
-        // 2. Principled semantic ranking: combine inherent/trait tier, call arity,
-        //    syntactic/type affinity, chained-method & `?` affinity, word-overlap with
-        //    expected binding & call arguments, leak-free workspace popularity, same-file locality,
-        //    and unsafe/deprecated/obscure demotion.
+        // 2. Unified explainable single-pass semantic ranking via `CandidateFeatures`.
         let (cur_ws_file, cur_fn_idx) =
             locate_current_ws_file_and_fn(&self.world, resolved_path, dot_byte);
-        let file_counts = collect_file_local_ident_counts(src, byte_offset, true);
+        let recv_key = extract_dot_receiver_key(src, dot_byte);
+        let recv_is_short_local = recv_key.is_some_and(|k| k.len() <= 2 && k != "self");
+        let file_counts = collect_file_local_counts(src, eff_byte_offset, true, recv_key);
+        let fn_recency = collect_enclosing_fn_recency(tree, src, prefix_start);
         let mut postings_buf: Vec<(u16, u16, u8)> = Vec::new();
-        let expected_ty = site_ctx.expected_ty_head.as_deref();
-        let expected_name = site_ctx.expected_name.as_deref();
         let context_words = collect_ranking_context_words(&site_ctx);
+        let shadow_clone = is_shadow_clone_binding(&site_ctx);
         let has_inherent_members = res.items.iter().any(|c| {
             !c.needs_import && ((c.kind == "method" && c.sort_tier <= 1) || c.kind == "field")
         });
+        let has_same_crate_inherent = res.items.iter().any(|c| {
+            !c.needs_import
+                && ((c.kind == "method" && c.sort_tier <= 1) || c.kind == "field")
+                && c.def_id.is_some_and(|g| g.crate_id == from_crate)
+        });
 
-        let mut scored: Vec<(u8, u8, i32, u8, CompletionCandidate)> =
-            Vec::with_capacity(res.items.len());
+        // O(1) dot-chain member coherence: when `.next_member` immediately follows the cursor,
+        // find which concrete type heads actually own `.next_member` (plus raw pointers and `Self`).
+        let chain_next_m = site_ctx.followed_chain_method.as_deref().filter(|&m| {
+            !matches!(
+                m,
+                "clone"
+                    | "into"
+                    | "try_into"
+                    | "to_string"
+                    | "to_owned"
+                    | "borrow"
+                    | "borrow_mut"
+                    | "type_id"
+                    | "fmt"
+                    | "eq"
+                    | "ne"
+                    | "cmp"
+                    | "partial_cmp"
+                    | "hash"
+                    | "as_ref"
+                    | "as_mut"
+                    | "deref"
+                    | "deref_mut"
+                    | "default"
+                    | "await"
+                    | "map"
+            )
+        });
+        let recv_has_chain_next_m =
+            chain_next_m.is_some_and(|nm| res.items.iter().any(|c| c.label == nm));
+        let chain_next_is_ptr_method = chain_next_m.is_some_and(|nm| {
+            matches!(
+                nm,
+                "cast"
+                    | "cast_const"
+                    | "cast_mut"
+                    | "is_null"
+                    | "offset"
+                    | "byte_offset"
+                    | "wrapping_add"
+                    | "wrapping_sub"
+                    | "addr"
+                    | "read_unaligned"
+                    | "write_unaligned"
+            )
+        });
+        let mut chain_next_type_heads: FxHashSet<String> = FxHashSet::default();
+        if let Some(nm) = chain_next_m
+            && !is_option_or_result_chain_method(nm)
+            && !is_iter_chain_method(nm)
+        {
+            let defs = self.world.lookup_exact_symbol(nm);
+            if defs.len() <= 48 {
+                for (cid, ldef, dkind) in defs {
+                    if !matches!(dkind, DefKind::Field | DefKind::Fn) {
+                        continue;
+                    }
+                    let Some(sh) = self.cache.get_shard(cid) else {
+                        continue;
+                    };
+                    let view = sh.view();
+                    let Some(rec) = view.defs().get(ldef as usize) else {
+                        continue;
+                    };
+                    if rec.parent_def == u32::MAX {
+                        continue;
+                    }
+                    let Some(prec) = view.defs().get(rec.parent_def as usize) else {
+                        continue;
+                    };
+                    match rsym_store::unpack_kind(prec.kind_flags) {
+                        DefKind::Struct | DefKind::Enum | DefKind::Union => {
+                            let pn = strip_raw_ident(view.def_name(prec));
+                            if !pn.is_empty() {
+                                chain_next_type_heads.insert(pn.to_owned());
+                            }
+                        }
+                        DefKind::Impl => {
+                            let (_, isig) = view.def_sig(prec);
+                            let h = crate::sig::parse_impl_header(isig).self_type_head;
+                            if !h.is_empty() {
+                                chain_next_type_heads.insert(h);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(res.items.len());
         for mut cand in res.items.drain(..) {
             let mrank = if prefix.is_empty() {
                 0u8
             } else {
-                match_dot_member_rank(&cand.label, prefix).unwrap_or(5)
+                match_dot_member_rank(&cand.label, prefix).unwrap_or(6)
             };
             let orig_tier = cand.sort_tier;
-            let is_fuzzy = mrank >= 3;
-            let is_import = cand.needs_import;
-            let is_snippet = cand.kind == "snippet";
-            let clone_matches_owned_expected = cand.label == "clone"
-                && site_ctx.expected_ty.as_ref().is_some_and(|exp| {
-                    !exp.is_ref
-                        && parse_candidate_value_type(&cand)
-                            .is_some_and(|ct| score_type_expr_compatibility(&ct, exp) >= 150)
-                });
-            let is_demoted_blanket = has_inherent_members
-                && orig_tier >= 2
-                && !is_import
-                && cand.kind == "method"
-                && is_universal_blanket_dot_method(&cand.label)
-                && !clone_matches_owned_expected
-                && !context_explicitly_expects_blanket(&cand.label, &site_ctx);
+            let sig = extract_candidate_sig(self, &cand, overlay, false);
+            let exp_ty_match = eval_expected_type_match(&sig, &site_ctx, None);
 
-            let mut score: i32 = match cand.kind.as_str() {
+            let is_hard_blanket = has_inherent_members
+                && orig_tier >= 2
+                && !cand.needs_import
+                && cand.kind == "method"
+                && is_hard_universal_blanket_method(&cand.label)
+                && !context_explicitly_expects_blanket(&cand.label, &site_ctx);
+            let is_soft_blanket = has_inherent_members
+                && orig_tier >= 2
+                && !cand.needs_import
+                && cand.kind == "method"
+                && is_soft_universal_blanket_method(&cand.label)
+                && !context_explicitly_expects_blanket(&cand.label, &site_ctx)
+                && !matches!(
+                    exp_ty_match,
+                    ExpectedTypeMatch::Exact
+                        | ExpectedTypeMatch::GenericMatch
+                        | ExpectedTypeMatch::SameHeadSameRef
+                );
+
+            let origin_tier = match cand.kind.as_str() {
+                "snippet" => CandidateOriginTier::Snippet,
+                "keyword" => CandidateOriginTier::Keyword,
+                _ if cand.needs_import => CandidateOriginTier::AutoImport,
+                "field" => CandidateOriginTier::Field,
+                _ if is_hard_blanket => CandidateOriginTier::HardUniversalBlanket,
+                _ if is_soft_blanket => CandidateOriginTier::SoftUniversalBlanket,
+                _ if orig_tier <= 1 => CandidateOriginTier::InherentOrVariant,
+                _ => CandidateOriginTier::InScopeTraitOrAssoc,
+            };
+
+            let mut kind_position_score: i32 = match cand.kind.as_str() {
                 "snippet" => -200,
                 "keyword" => 260,
                 "field" => {
                     let mut s = 145;
                     if site_ctx.followed_by_assign {
                         s += 220;
+                    } else if site_ctx.is_stmt_expr {
+                        if !is_callable_field_detail(
+                            cand.label_detail.as_deref().or(cand.detail.as_deref()),
+                        ) {
+                            s -= 260;
+                        }
                     } else if !site_ctx.is_call_followed && !site_ctx.followed_by_open_paren {
-                        // In Rust, bare `.ident` without trailing `(` / `::<` strongly favors
-                        // struct fields over methods.
-                        s += 95;
+                        s += 80;
                     }
                     s
                 }
                 _ => {
                     let mut s = match orig_tier {
-                        0 => 165,
+                        0 => 155,
                         1 => 115,
-                        2 => 90,
-                        3 => 55,
+                        2 => 95,
+                        3 => 65,
                         _ => -40,
                     };
                     if cand.kind == "method"
@@ -2019,113 +2915,49 @@ impl NavEngine {
                     s
                 }
             };
+            if site_ctx.wants_iter_tuple
+                && matches!(
+                    cand.label.as_str(),
+                    "enumerate" | "zip" | "char_indices" | "iter" | "into_iter"
+                )
+            {
+                kind_position_score += 95;
+            }
 
-            if !is_snippet {
-                // Same-crate user methods/fields get a modest locality boost over stdlib methods.
-                if let Some(gid) = cand.def_id
-                    && gid.crate_id == from_crate
-                    && cand.kind != "keyword"
-                {
-                    score += 30;
-                }
-                // Strong semantic affinity when target binding/field name matches candidate label
-                // (`let haystack_builder = args.|()`, `Config { column: low.| }`, `let this_value = &params.|`).
-                if let Some(en) = expected_name {
-                    if en == cand.label {
-                        score += 260;
-                    } else if en.eq_ignore_ascii_case(&cand.label) {
-                        score += 190;
-                    }
-                }
-                score += ident_word_overlap_score(&cand.label, &context_words);
-
-                // Call arity alignment when existing `(...)` follows.
-                let det = cand.label_detail.as_deref().or(cand.detail.as_deref());
-                if let Some(exp_args) = site_ctx.call_arg_count
-                    && matches!(cand.kind.as_str(), "method" | "fn")
-                    && let Some(d) = det
-                    && let Some(param_cnt) = method_detail_non_self_param_count(d)
-                {
-                    if param_cnt == exp_args {
-                        score += 160;
-                    } else {
-                        score -= 145;
-                    }
-                }
-                if matches!(cand.kind.as_str(), "method" | "fn")
-                    && let Some(d) = det
-                {
-                    let takes_closure = d.contains("FnMut")
-                        || d.contains("FnOnce")
-                        || d.contains("Fn(")
-                        || d.contains("f: F")
-                        || d.contains("predicate: P")
-                        || d.contains("pred: P")
-                        || d.contains("op: F");
-                    if site_ctx.call_first_arg_is_closure {
-                        if takes_closure {
-                            score += 110;
-                        } else if d.contains("usize") || d.contains("Range") {
-                            score -= 110;
-                        }
-                    } else if site_ctx.call_first_arg_is_range && d.contains("Range") {
-                        score += 125;
-                    } else if site_ctx.call_arg_count.is_some_and(|n| n >= 1)
-                        && takes_closure
-                        && !site_ctx.call_arg_words.iter().any(|w| {
-                            matches!(
-                                w.as_str(),
-                                "f" | "cb" | "pred" | "predicate" | "func" | "closure"
-                            )
-                        })
+            let mut syntactic_affinity = SyntacticAffinity::None;
+            if matches!(cand.kind.as_str(), "method" | "fn" | "field") {
+                let ret_head = sig.ret_ty_head;
+                if site_ctx.followed_chain_method.as_deref() == Some("map") {
+                    if matches!(ret_head, Some("Option" | "Result" | "Poll" | "ControlFlow"))
+                        || is_iterator_like_method(&cand.label, ret_head)
                     {
-                        score -= 95;
-                    }
-                }
-
-                // Return-type & statement/value/chained-call syntactic affinity.
-                if let Some(d) = det {
-                    let ret_str = detail_return_type_str(&cand.kind, d);
-                    let ret_head = ret_str.map(extract_type_head_from_text);
-                    let is_unit_ret = matches!(cand.kind.as_str(), "method" | "fn")
-                        && (ret_str.is_none() || ret_str == Some("()"));
-                    let is_mut_self = d.contains("&mut self");
-
-                    if site_ctx.followed_chain_method.as_deref() == Some("map") {
-                        if matches!(ret_head, Some("Option" | "Result" | "Poll" | "ControlFlow"))
-                            || is_iterator_like_method(&cand.label, ret_head)
-                        {
-                            score += 145;
-                        } else if is_unit_ret
-                            || ret_head == Some("bool")
-                            || ret_head.is_some_and(is_integer_ty_head)
-                            || ret_head == Some("str")
-                        {
-                            score -= 105;
-                        }
-                    }
-                    if site_ctx.wants_option_or_result {
-                        if matches!(ret_head, Some("Option" | "Result" | "Poll" | "ControlFlow")) {
-                            score += 165;
-                        } else if is_unit_ret
-                            || ret_head == Some("bool")
-                            || ret_head.is_some_and(is_integer_ty_head)
-                            || ret_head == Some("str")
-                        {
-                            score -= 120;
-                        }
-                    }
-                    if site_ctx.followed_chain_method.as_deref() == Some("await")
-                        && (d.contains("async ") || ret_head.is_some_and(|h| h.contains("Future")))
+                        syntactic_affinity = SyntacticAffinity::StrongMatch;
+                    } else if sig.is_unit_return
+                        || ret_head == Some("bool")
+                        || ret_head.is_some_and(is_integer_ty_head)
+                        || ret_head == Some("str")
                     {
-                        score += 150;
+                        syntactic_affinity = SyntacticAffinity::Mismatch;
                     }
-                    if site_ctx.wants_bool {
-                        if ret_head == Some("bool") {
-                            score += 135;
-                        } else if is_unit_ret {
-                            score -= 105;
-                        } else if matches!(
+                } else if site_ctx.wants_option_or_result {
+                    if matches!(ret_head, Some("Option" | "Result" | "Poll" | "ControlFlow")) {
+                        syntactic_affinity = SyntacticAffinity::StrongMatch;
+                    } else if sig.is_unit_return
+                        || ret_head == Some("bool")
+                        || ret_head.is_some_and(is_integer_ty_head)
+                        || ret_head == Some("str")
+                    {
+                        syntactic_affinity = SyntacticAffinity::Mismatch;
+                    }
+                } else if site_ctx.followed_chain_method.as_deref() == Some("await") && sig.is_async
+                {
+                    syntactic_affinity = SyntacticAffinity::StrongMatch;
+                } else if site_ctx.wants_bool {
+                    if ret_head == Some("bool") {
+                        syntactic_affinity = SyntacticAffinity::StrongMatch;
+                    } else if sig.is_unit_return
+                        || ret_head == Some("Self")
+                        || matches!(
                             ret_head,
                             Some(
                                 "String"
@@ -2139,148 +2971,138 @@ impl NavEngine {
                                     | "u64"
                                     | "i32"
                             )
-                        ) {
-                            score -= 75;
-                        }
+                        )
+                    {
+                        syntactic_affinity = SyntacticAffinity::Mismatch;
                     }
-                    if site_ctx.wants_iter {
-                        if is_iterator_like_method(&cand.label, ret_head) {
-                            score += 165;
-                        } else if is_terminal_iter_method(&cand.label)
-                            || is_unit_ret
-                            || matches!(
-                                ret_head,
-                                Some("bool" | "usize" | "u32" | "u64" | "i32" | "String" | "str")
+                } else if site_ctx.wants_iter {
+                    if is_iterator_like_method(&cand.label, ret_head)
+                        || ret_head.is_some_and(is_iterable_collection_ty)
+                    {
+                        syntactic_affinity = SyntacticAffinity::StrongMatch;
+                    } else if is_terminal_iter_method(&cand.label)
+                        || sig.is_unit_return
+                        || matches!(
+                            ret_head,
+                            Some(
+                                "bool"
+                                    | "usize"
+                                    | "u16"
+                                    | "u32"
+                                    | "u64"
+                                    | "i32"
+                                    | "String"
+                                    | "str"
+                                    | "PathBuf"
                             )
-                        {
-                            score -= 115;
-                        }
-                        if site_ctx.wants_iter_tuple
-                            && matches!(
-                                cand.label.as_str(),
-                                "enumerate" | "zip" | "char_indices" | "iter" | "into_iter"
-                            )
-                        {
-                            score += 110;
-                        }
-                    }
-                    if site_ctx.wants_int {
-                        if ret_head.is_some_and(is_integer_ty_head) {
-                            score += 110;
-                        } else if is_unit_ret {
-                            score -= 85;
-                        }
-                    }
-                    if site_ctx.is_stmt_expr {
-                        if is_unit_ret || is_mut_self {
-                            score += 155;
-                        } else if cand.kind == "method" {
-                            // Standalone pure `&self` query statement (`x.len();`) is a no-op!
-                            score -= 240;
-                        }
-                    } else if site_ctx.is_value_expr && is_unit_ret {
-                        score -= 140;
-                    }
-                    if let Some(exp_ty) = expected_ty
-                        && ret_head == Some(exp_ty)
+                        )
                     {
-                        score += 135;
+                        syntactic_affinity = SyntacticAffinity::Mismatch;
                     }
-                }
-
-                // Leak-free workspace reference popularity (strictly excluding current fn).
-                // Skip global popularity on universal blanket trait methods (`clone`, `into`,
-                // `borrow`, `try_into`, `type_id`, ...) so workspace-wide std calls never swamp
-                // the receiver's own inherent methods!
-                if !is_demoted_blanket {
-                    let ctx_mask = if cand.kind == "field" {
-                        CTX_FIELD
-                    } else {
-                        CTX_METHOD_CALL
-                    };
-                    score += workspace_popularity_score(
-                        &self.world,
-                        &cand.label,
-                        ctx_mask,
-                        cur_ws_file,
-                        cur_fn_idx,
-                        &mut postings_buf,
-                    );
-                }
-
-                // Same-file working-set locality (strictly excluding current line).
-                if !is_demoted_blanket && let Some(&fc) = file_counts.get(cand.label.as_str()) {
-                    score += (fc.min(8) as i32) * 18;
-                }
-
-                // Gentle idiomatic Rust method prior for cold/small repos.
-                if !is_demoted_blanket
-                    && cand.kind == "method"
-                    && is_idiomatic_dot_method(&cand.label)
-                {
-                    score += 28;
-                }
-
-                // Quality demotions: unsafe fn outside unsafe block, obscure low-level/raw-ptr APIs,
-                // leading `_` internals, and `#[deprecated]`.
-                let mut is_unsafe_fn = false;
-                if let Some(gid) = cand.def_id {
-                    if !is_overlay_def(gid.local_def)
-                        && gid.local_def != MOD_ROOT
-                        && let Some(sh) = self.cache.get_shard(gid.crate_id)
-                        && let Some(rec) = sh.view().defs().get(gid.local_def as usize)
-                    {
-                        is_unsafe_fn = (rec.kind_flags & DEF_FLAG_UNSAFE) != 0;
-                    } else if let Some(info) = self.resolver.def_info(gid, overlay) {
-                        is_unsafe_fn = info.signature.contains("unsafe fn");
+                } else if site_ctx.wants_int {
+                    if ret_head.is_some_and(is_integer_ty_head) {
+                        syntactic_affinity = SyntacticAffinity::MildMatch;
+                    } else if sig.is_unit_return {
+                        syntactic_affinity = SyntacticAffinity::Mismatch;
                     }
-                    if let Some(&fl) = attr_cache.def_flags.get(&gid)
-                        && fl.deprecated
-                    {
-                        score -= 110;
+                } else if site_ctx.is_stmt_expr && !site_ctx.followed_by_assign {
+                    if cand.kind == "method" {
+                        if sig.is_unit_return || (sig.is_mut_self && !sig.ret_is_mut_ref) {
+                            syntactic_affinity = SyntacticAffinity::StrongMatch;
+                        } else if sig.is_ref_self {
+                            // Pure `&self` non-unit query in statement pos (`x.len();`) is a no-op!
+                            syntactic_affinity = SyntacticAffinity::StrongMismatch;
+                        }
                     }
-                } else if det.is_some_and(|d| d.starts_with("unsafe fn")) {
-                    is_unsafe_fn = true;
-                }
-                if is_unsafe_fn && !site_ctx.in_unsafe_block {
-                    score -= 150;
-                }
-                if cand.label.starts_with('_') {
-                    score -= 190;
-                } else if is_obscure_low_level_method(&cand.label) {
-                    score -= 95;
+                } else if site_ctx.is_match_scrutinee {
+                    if sig.is_unit_return {
+                        syntactic_affinity = SyntacticAffinity::StrongMismatch;
+                    } else if ret_head == Some("bool") {
+                        syntactic_affinity = SyntacticAffinity::Mismatch;
+                    }
+                } else if site_ctx.is_value_expr && sig.is_unit_return {
+                    syntactic_affinity = SyntacticAffinity::Mismatch;
                 }
             }
 
-            // Map cleanly into monotonic `sort_tier` in `0..=5` so `proto.rs` `sortText`
-            // (`format!("{:01}_{:04}", c.sort_tier, idx)`) preserves our exact ranking:
-            //   0 = direct inherent methods, fields, non-blanket in-scope trait methods (score >= 0)
-            //   1 = demoted inherent methods (e.g. pure `&self` query in stmt pos)
-            //   2 = universal blanket trait methods (`clone`, `into`, `borrow`, `try_into`, ...)
-            //   3 = demoted non-inherent trait / blanket methods (score < 0)
-            //   4 = auto-import trait methods
-            //   5 = postfix snippets & fuzzy matches
-            let out_tier = if is_snippet || is_fuzzy {
-                5u8
-            } else if is_import {
-                4u8
-            } else if is_demoted_blanket {
-                if score < 0 { 3u8 } else { 2u8 }
-            } else if score < 0 {
-                if orig_tier <= 1 || cand.kind == "field" {
-                    1u8
-                } else {
-                    3u8
-                }
+            let arity_arg_match = if matches!(cand.kind.as_str(), "method" | "fn") {
+                eval_arity_arg_match(&sig, &site_ctx)
             } else {
-                0u8
+                ArityAndArgMatch::NotApplicable
             };
+            let (name_affinity, context_word_hits, match_arm_word_hits) =
+                eval_name_affinity(&cand.label, &site_ctx, &context_words);
+
+            let dot_chain_coherence = if syntactic_affinity != SyntacticAffinity::StrongMatch
+                && matches!(cand.kind.as_str(), "method" | "fn" | "field")
+            {
+                let ptr_ok = chain_next_is_ptr_method
+                    && sig
+                        .ret_ty_raw
+                        .is_some_and(|r| r.starts_with("*const ") || r.starts_with("*mut "));
+                let self_ok = recv_has_chain_next_m && sig.ret_ty_head == Some("Self");
+                let ty_ok = sig
+                    .ret_ty_head
+                    .is_some_and(|h| chain_next_type_heads.contains(h));
+                u8::from(ptr_ok || self_ok || ty_ok)
+            } else {
+                0
+            };
+
+            let ctx_mask = if matches!(cand.kind.as_str(), "snippet" | "keyword") {
+                0
+            } else if cand.kind == "field" {
+                CTX_FIELD
+            } else {
+                CTX_METHOD_CALL
+            };
+            let mut features = CandidateFeatures {
+                domain: CompletionDomain::Dot,
+                prefix_match_rank: mrank,
+                prefix_is_empty: prefix.is_empty(),
+                origin_tier,
+                kind_position_score,
+                expected_ty_match: exp_ty_match,
+                syntactic_affinity,
+                arity_arg_match,
+                name_affinity,
+                context_word_hits,
+                match_arm_word_hits,
+                file_container_is_short_local: recv_is_short_local,
+                suppress_global_popularity: is_hard_blanket
+                    || (is_soft_blanket
+                        && has_same_crate_inherent
+                        && !shadow_clone
+                        && site_ctx.expected_ty.is_none()),
+                path_coherence: dot_chain_coherence,
+                is_idiomatic_prior: u8::from(
+                    cand.kind == "method" && is_idiomatic_dot_method(&cand.label),
+                ),
+                is_shadow_clone_idiom: shadow_clone
+                    && matches!(cand.label.as_str(), "clone" | "to_owned"),
+                ..CandidateFeatures::default()
+            };
+            let (score, out_tier) = populate_locality_and_score(
+                &self.world,
+                from_crate,
+                &cand,
+                &sig,
+                &site_ctx,
+                attr_cache,
+                &fn_recency,
+                &file_counts,
+                false,
+                cur_ws_file,
+                cur_fn_idx,
+                ctx_mask,
+                &mut postings_buf,
+                &mut features,
+            );
             cand.sort_tier = out_tier;
             scored.push((out_tier, mrank, score, orig_tier, cand));
         }
 
         sort_scored_candidates(&mut scored);
-        rerank_top_candidates_stage2(&mut scored, tree, src, prefix_start, &site_ctx, true);
         res.items = scored.into_iter().map(|(_, _, _, _, c)| c).collect();
         self.augment_and_normalize_postfix_completions(
             from_crate,
@@ -2312,6 +3134,7 @@ impl NavEngine {
         src: &str,
         byte_offset: u32,
         prefix: &str,
+        container_seg: Option<&str>,
         in_use: bool,
         is_module_container: bool,
         site_ctx: &CompletionSiteCtx,
@@ -2321,7 +3144,6 @@ impl NavEngine {
         items: &mut Vec<CompletionCandidate>,
     ) {
         // 1. Strict anti-leakage & syntactic position filtering.
-        //    Run cheap in-memory kind filters FIRST before touching `AttrCheckCache`!
         items.retain(|cand| {
             if !in_use && (site_ctx.is_impl_trait_for || site_ctx.is_trait_bound) {
                 let kind_ok = matches!(cand.kind.as_str(), "trait" | "mod" | "module" | "crate")
@@ -2359,78 +3181,71 @@ impl NavEngine {
             return;
         }
 
-        // 2. Principled semantic ranking for path-qualified completions.
+        // 2. Enrich expected type from enclosing struct field or call argument (zero Tier-2 fast path).
         let mut enriched_ctx_owned: Option<CompletionSiteCtx> = None;
         if !in_use
             && site_ctx.expected_ty.is_none()
-            && let Some(ref call_arg) = site_ctx.enclosing_call_arg
-            && let Ok((_, fid, _)) = self.locate_file(resolved_path)
-            && let Some((param_ty, param_name)) = self.resolve_call_arg_expected_type(
-                tree,
+            && (site_ctx.enclosing_record_field.is_some() || site_ctx.enclosing_call_arg.is_some())
+        {
+            let mut cloned = site_ctx.clone();
+            self.enrich_site_expected_type(
                 from_crate,
-                fid,
+                None,
                 from_mod,
                 inline_path,
                 enclosing_item,
+                resolved_path,
+                tree,
                 src,
-                call_arg,
                 overlay,
-            )
-        {
-            let mut cloned = site_ctx.clone();
-            if let Some(h) = param_ty.head_name()
-                && !h.is_empty()
-                && h != "_"
-            {
-                cloned.expected_ty_head = Some(h.to_owned());
-            }
-            cloned.expected_ty = Some(param_ty);
-            if cloned.expected_name.is_none() {
-                cloned.expected_name = param_name;
-            }
+                &mut cloned,
+            );
             enriched_ctx_owned = Some(cloned);
         }
         let site_ctx = enriched_ctx_owned.as_ref().unwrap_or(site_ctx);
+        let prefix_start = (byte_offset as usize).saturating_sub(prefix.len()) as u32;
         let (cur_ws_file, cur_fn_idx) =
             locate_current_ws_file_and_fn(&self.world, resolved_path, byte_offset);
-        let file_counts = collect_file_local_ident_counts(src, byte_offset, false);
+        let file_counts = collect_file_local_counts(src, byte_offset, false, container_seg);
+        let fn_recency = if in_use {
+            FxHashMap::default()
+        } else {
+            collect_enclosing_fn_recency(tree, src, prefix_start)
+        };
         let mut postings_buf: Vec<(u16, u16, u8)> = Vec::new();
-        let expected_ty = site_ctx.expected_ty_head.as_deref();
-        let expected_name = site_ctx.expected_name.as_deref();
         let context_words = collect_ranking_context_words(site_ctx);
         let callback_method_pos =
             !is_module_container && site_ctx.is_callback_arg && !site_ctx.is_call_followed;
 
-        // Precompute O(1) owner modules/types containing `followed_path_seg` (`std::|::spawn`,
-        // `crate::|::MOD_ROOT`, `tokio::|::mpsc`) ONCE via FST lookup so we avoid building
-        // uncached `CrateModTree`s for external crates inside the candidate loop!
-        let next_seg_owners: FxHashSet<GlobalDefId> = if is_module_container
-            && site_ctx.followed_by_colons
-            && let Some(next_seg) = site_ctx.followed_path_seg.as_deref()
-        {
-            let mut owners = FxHashSet::default();
-            for (cid, ldef, _) in self.world.lookup_exact_symbol(next_seg) {
-                if let Some(sh) = self.cache.get_shard(cid) {
-                    let view = sh.view();
-                    let owner_mod = Resolver::def_owner_mod_fast(&view, ldef);
-                    owners.insert(GlobalDefId {
-                        crate_id: cid,
-                        local_def: owner_mod,
+        // Compute the next unmatched variant in enum source declaration order.
+        let next_decl_order_variant: Option<String> =
+            if !is_module_container && !site_ctx.prior_match_arm_variants.is_empty() {
+                let last_idx = site_ctx
+                    .last_prior_match_arm_variant
+                    .as_deref()
+                    .and_then(|lv| {
+                        items
+                            .iter()
+                            .position(|c| c.kind == "variant" && c.label == lv)
                     });
-                    if let Some(rec) = view.defs().get(ldef as usize)
-                        && rec.parent_def != u32::MAX
-                    {
-                        owners.insert(GlobalDefId {
-                            crate_id: cid,
-                            local_def: rec.parent_def,
-                        });
-                    }
-                }
-            }
-            owners
-        } else {
-            FxHashSet::default()
-        };
+                let start = last_idx.map_or(0, |i| i + 1);
+                items[start..]
+                    .iter()
+                    .chain(items[..start].iter())
+                    .find(|c| {
+                        c.kind == "variant"
+                            && !site_ctx
+                                .prior_match_arm_variants
+                                .iter()
+                                .any(|v| v == &c.label)
+                    })
+                    .map(|c| c.label.clone())
+            } else {
+                None
+            };
+
+        // Precompute O(1) owner modules/types (and sysroot owner module names for glob re-exports
+        // like `std::hash::Hasher` -> `core::hash::Hasher`) containing `followed_path_seg`.
         let sys_ids_path = if is_module_container
             && site_ctx.followed_by_colons
             && site_ctx.followed_path_seg.is_some()
@@ -2439,55 +3254,198 @@ impl NavEngine {
         } else {
             [None, None, None]
         };
+        let (next_seg_mod_owners, next_seg_mod_names, next_seg_ty_owners, next_seg_impl_heads): (
+            FxHashSet<GlobalDefId>,
+            FxHashSet<String>,
+            FxHashSet<GlobalDefId>,
+            FxHashSet<String>,
+        ) = if is_module_container
+            && site_ctx.followed_by_colons
+            && let Some(next_seg) = site_ctx.followed_path_seg.as_deref()
+        {
+            let mut mod_owners = FxHashSet::default();
+            let mut mod_names = FxHashSet::default();
+            let mut ty_owners = FxHashSet::default();
+            let mut impl_heads = FxHashSet::default();
+            let defs = self.world.lookup_exact_symbol(next_seg);
+            let is_common_ctor = matches!(next_seg, "new" | "default" | "from" | "with_capacity");
+            let collect_impls = defs.len() <= 96 || is_common_ctor;
+            let mut impl_scans = 0usize;
+            for (cid, ldef, _) in defs {
+                if let Some(sh) = self.cache.get_shard(cid) {
+                    let view = sh.view();
+                    let Some(rec) = view.defs().get(ldef as usize) else {
+                        continue;
+                    };
+                    let parent_kind = (rec.parent_def != u32::MAX)
+                        .then(|| view.defs().get(rec.parent_def as usize))
+                        .flatten()
+                        .map(|pr| rsym_store::unpack_kind(pr.kind_flags));
+                    let is_mod_level_item =
+                        rec.parent_def == u32::MAX || parent_kind == Some(DefKind::Module);
+                    if is_mod_level_item {
+                        let owner_mod = Resolver::def_owner_mod_fast(&view, ldef);
+                        mod_owners.insert(GlobalDefId {
+                            crate_id: cid,
+                            local_def: owner_mod,
+                        });
+                        let is_sysroot_cid = sys_ids_path.iter().flatten().any(|&c| c == cid);
+                        let mut cur = owner_mod;
+                        for _ in 0..4 {
+                            if cur == MOD_ROOT || cur == u32::MAX {
+                                break;
+                            }
+                            mod_owners.insert(GlobalDefId {
+                                crate_id: cid,
+                                local_def: cur,
+                            });
+                            if let Some(mrec) = view.defs().get(cur as usize) {
+                                if is_sysroot_cid {
+                                    let mn = strip_raw_ident(view.def_name(mrec));
+                                    if !mn.is_empty() {
+                                        mod_names.insert(mn.to_owned());
+                                    }
+                                }
+                                cur = Resolver::def_owner_mod_fast(&view, cur);
+                            } else {
+                                break;
+                            }
+                        }
+                    } else if rec.parent_def != u32::MAX {
+                        match parent_kind {
+                            Some(DefKind::Impl)
+                                if collect_impls
+                                    && (!is_common_ctor
+                                        || impl_scans < 96
+                                        || cid == from_crate
+                                        || sys_ids_path.iter().flatten().any(|&c| c == cid)) =>
+                            {
+                                impl_scans += 1;
+                                if let Some(prec) = view.defs().get(rec.parent_def as usize) {
+                                    let (_, isig) = view.def_sig(prec);
+                                    let h = crate::sig::parse_impl_header(isig).self_type_head;
+                                    if !h.is_empty() {
+                                        impl_heads.insert(h);
+                                    }
+                                }
+                            }
+                            Some(
+                                DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait,
+                            ) => {
+                                ty_owners.insert(GlobalDefId {
+                                    crate_id: cid,
+                                    local_def: rec.parent_def,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (mod_owners, mod_names, ty_owners, impl_heads)
+        } else {
+            (
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+            )
+        };
 
-        let has_concrete_variants_or_inherent = !is_module_container
-            && items.iter().any(|c| {
-                c.kind == "variant" || (!c.needs_import && c.sort_tier == 0 && c.kind != "snippet")
-            });
-        let mut scored: Vec<(u8, u8, i32, u8, CompletionCandidate)> =
-            Vec::with_capacity(items.len());
+        let has_enum_variants = !is_module_container && items.iter().any(|c| c.kind == "variant");
+        let has_consts = !is_module_container && items.iter().any(|c| c.kind == "const");
+        let has_concrete_variants_or_inherent = has_enum_variants
+            || (!is_module_container
+                && items
+                    .iter()
+                    .any(|c| !c.needs_import && c.sort_tier == 0 && c.kind != "snippet"));
+
+        let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(items.len());
         for mut cand in items.drain(..) {
             let orig_tier = cand.sort_tier;
             let mrank = if prefix.is_empty() {
                 0u8
             } else {
-                match_candidate_rank(&cand.label, prefix).unwrap_or(4)
+                match_candidate_rank(&cand.label, prefix).unwrap_or(6)
             };
-            // `sort_tier == 3` marks instance methods taking `self` on a type container (`Vec::as_mut_ptr`).
-            let is_self_method = !is_module_container
-                && cand.kind == "fn"
-                && (cand.sort_tier == 3
-                    || cand
-                        .def_id
-                        .and_then(|g| self.resolver.def_info(g, overlay))
-                        .is_some_and(|i| i.has_self_param));
-            let is_demoted_path_blanket = has_concrete_variants_or_inherent
-                && !site_ctx.is_call_followed
+            let need_gen_check = is_module_container
+                && site_ctx.followed_by_open_angle
+                && matches!(
+                    cand.kind.as_str(),
+                    "struct" | "enum" | "type" | "trait" | "union"
+                );
+            let mut sig = extract_candidate_sig(self, &cand, overlay, need_gen_check);
+            let self_ty_head = (!is_module_container)
+                .then_some(container_seg)
+                .flatten()
+                .filter(|&c| c != "Self");
+            if cand.kind == "variant" && sig.ret_ty_head.is_none() {
+                sig.ret_ty_head = self_ty_head;
+            }
+            let exp_ty_match = eval_expected_type_match(&sig, site_ctx, self_ty_head);
+            let is_self_method =
+                !is_module_container && cand.kind == "fn" && (orig_tier == 3 || sig.has_self_param);
+            let is_ufcs_self_call = is_self_method
+                && site_ctx.is_call_followed
+                && site_ctx
+                    .call_arg_count
+                    .is_some_and(|exp| sig.non_self_param_count.is_some_and(|ns| ns + 1 == exp))
+                && matches!(
+                    site_ctx.first_arg_kind,
+                    FirstArgKind::Ref | FirstArgKind::RefMut | FirstArgKind::OtherExpr
+                );
+            let is_demoted_self_method =
+                is_self_method && !callback_method_pos && !is_ufcs_self_call;
+
+            // On struct containers (`!has_enum_variants`) with `(` (`String::from("")`,
+            // `ArgGroup::from(&g)`), `From::from` is a primary constructor; on enum containers
+            // with 1-arg `(` (`IpAddr::from(...)`), treat `from` as soft (never hard-banished!).
+            let is_struct_from_ctor =
+                !has_enum_variants && site_ctx.is_call_followed && cand.label == "from";
+            let is_enum_from_call = has_enum_variants
+                && site_ctx.is_call_followed
+                && site_ctx.call_arg_count == Some(1)
+                && cand.label == "from";
+            let is_path_blanket = !is_module_container
+                && has_concrete_variants_or_inherent
                 && !callback_method_pos
+                && !is_struct_from_ctor
                 && orig_tier >= 2
                 && cand.kind == "fn"
-                && is_universal_blanket_dot_method(&cand.label)
+                && (is_universal_blanket_dot_method(&cand.label)
+                    || (has_enum_variants && cand.label == "default"))
                 && !context_explicitly_expects_blanket(&cand.label, site_ctx);
-            let det = cand.label_detail.as_deref().or(cand.detail.as_deref());
+            let is_hard_path_blanket = is_path_blanket
+                && !is_enum_from_call
+                && is_hard_universal_blanket_method(&cand.label);
 
-            let mut score: i32 = if is_module_container {
+            let origin_tier = if cand.kind == "keyword" {
+                CandidateOriginTier::Keyword
+            } else if cand.needs_import {
+                CandidateOriginTier::AutoImport
+            } else if is_hard_path_blanket {
+                CandidateOriginTier::HardUniversalBlanket
+            } else if is_path_blanket {
+                CandidateOriginTier::SoftUniversalBlanket
+            } else if is_module_container || cand.kind == "variant" || orig_tier <= 1 {
+                CandidateOriginTier::InherentOrVariant
+            } else {
+                CandidateOriginTier::InScopeTraitOrAssoc
+            };
+
+            let det = cand.label_detail.as_deref().or(cand.detail.as_deref());
+            let kind_position_score: i32 = if is_module_container {
                 if site_ctx.followed_by_colons {
                     match cand.kind.as_str() {
-                        "mod" | "module" | "crate" => {
-                            let mut s = 190;
-                            if is_legacy_primitive_module_name(&cand.label) {
-                                s -= 95;
-                            }
-                            s
-                        }
+                        "mod" | "module" | "crate" => 195,
                         "enum" | "struct" | "trait" | "type" | "union" => 130,
-                        _ => -80,
+                        _ => -90,
                     }
                 } else if site_ctx.is_impl_trait_for || site_ctx.is_trait_bound {
                     match cand.kind.as_str() {
-                        "trait" => 190,
+                        "trait" => 200,
                         "mod" | "module" => 130,
-                        _ => -100,
+                        _ => -110,
                     }
                 } else if site_ctx.followed_by_open_brace {
                     match cand.kind.as_str() {
@@ -2498,157 +3456,208 @@ impl NavEngine {
                     }
                 } else if site_ctx.is_strict_type_pos {
                     match cand.kind.as_str() {
-                        "struct" | "enum" | "type" | "union" => 170,
-                        "mod" | "module" => 115,
+                        "struct" | "enum" | "type" | "union" => 175,
+                        "mod" | "module" => 120,
                         "trait" => 35,
-                        _ => -110,
+                        _ => -120,
                     }
                 } else if site_ctx.is_call_followed {
                     match cand.kind.as_str() {
-                        "fn" => 235,
-                        "variant" => 190,
-                        "struct" => {
-                            if det.is_some_and(|d| d.contains('(')) {
-                                120
-                            } else {
-                                -130
-                            }
-                        }
-                        "enum" | "type" | "trait" | "union" | "mod" | "module" => -150,
-                        _ => -95,
+                        "fn" => 245,
+                        "variant" => 195,
+                        "struct" if det.is_some_and(|d| d.contains('(')) => 125,
+                        _ => -260,
                     }
                 } else {
+                    // Value/expression position without trailing `(` or `::`.
                     match cand.kind.as_str() {
-                        "fn" | "const" | "static" => 120,
-                        "mod" | "module" => 110,
-                        "struct" | "enum" => 100,
-                        "type" | "union" => 65,
-                        "trait" => 25,
+                        "const" | "static" => {
+                            if site_ctx.wants_int {
+                                225
+                            } else {
+                                180
+                            }
+                        }
+                        "fn" => {
+                            if site_ctx.wants_int {
+                                115
+                            } else {
+                                160
+                            }
+                        }
+                        "mod" | "module" => 130,
+                        "struct" | "enum" => 95,
+                        "type" | "union" => 45,
+                        "trait" => -40,
                         _ => 40,
                     }
                 }
-            } else {
-                // Type/Enum/Trait container (`Vec::`, `String::`, `SyntaxKind::`, `io::Error::`).
-                if is_self_method {
-                    if callback_method_pos {
-                        // `.map(String::as_str)` / `.map(str::trim)` / `.map(str::to_owned)`!
-                        215
+            } else if is_self_method {
+                if callback_method_pos {
+                    if sig.non_self_param_count == Some(0) {
+                        260
                     } else {
-                        -160
+                        -200
                     }
+                } else if is_ufcs_self_call {
+                    155
                 } else {
-                    match cand.kind.as_str() {
-                        "variant" => {
-                            let shape = classify_variant_shape(det);
-                            if !in_use && site_ctx.followed_by_open_brace {
-                                match shape {
-                                    VariantShape::Record => 290,
-                                    _ => -170,
-                                }
-                            } else if !in_use && site_ctx.followed_by_open_paren {
-                                match (shape, site_ctx.call_arg_count) {
-                                    (VariantShape::Tuple(n), Some(exp)) if n == exp => 290,
-                                    (VariantShape::Tuple(_), _) => 130,
-                                    _ => -170,
-                                }
-                            } else if !in_use && !site_ctx.is_callback_arg {
-                                match shape {
-                                    VariantShape::Unit => 225,
-                                    VariantShape::Tuple(_) => 135,
-                                    VariantShape::Record => 125,
-                                }
-                            } else if callback_method_pos {
-                                match shape {
-                                    VariantShape::Unit => -160,
-                                    VariantShape::Tuple(_) => 150,
-                                    VariantShape::Record => -160,
-                                }
-                            } else {
-                                185
+                    -180
+                }
+            } else {
+                match cand.kind.as_str() {
+                    "variant" => {
+                        let shape = sig.variant_shape.unwrap_or(VariantShape::Unit);
+                        if !in_use && site_ctx.followed_by_open_brace {
+                            match shape {
+                                VariantShape::Record => 295,
+                                _ => -180,
                             }
+                        } else if !in_use && site_ctx.followed_by_open_paren {
+                            match (shape, site_ctx.call_arg_count) {
+                                (VariantShape::Tuple(n), Some(exp)) if n == exp => 310,
+                                (VariantShape::Tuple(_), _) => 145,
+                                _ => -180,
+                            }
+                        } else if callback_method_pos {
+                            match shape {
+                                VariantShape::Tuple(1) => 160,
+                                VariantShape::Tuple(_) => 90,
+                                VariantShape::Unit | VariantShape::Record => -180,
+                            }
+                        } else if !in_use {
+                            match shape {
+                                VariantShape::Unit => 195,
+                                VariantShape::Tuple(_) => 185,
+                                VariantShape::Record => 160,
+                            }
+                        } else {
+                            185
                         }
-                        "type" => 180,
-                        "fn" => {
-                            let mut s = if cand.sort_tier <= 1 {
-                                175
-                            } else {
-                                // In-scope trait associated constructor (e.g. `From::from`, `Default::default`).
-                                150
-                            };
-                            if !in_use && !site_ctx.is_call_followed && !callback_method_pos {
-                                // Type/Enum container NOT followed by `(` and NOT a combinator callback:
-                                // unit variants & consts (`SyntaxKind::PATH`, `Edition::LATEST`) fit;
-                                // associated fns (`from`, `from_char`) cannot be used without `(...)`!
-                                s -= 140;
-                            }
-                            if callback_method_pos
-                                && let Some(d) = det
-                                && method_detail_non_self_param_count(d) == Some(0)
-                            {
-                                // `.map(String::|)` passes 1 item; 0-arg constructors don't fit!
-                                s -= 130;
-                            }
-                            s
-                        }
-                        "const" => {
-                            if callback_method_pos {
-                                -160
-                            } else {
-                                155
-                            }
-                        }
-                        _ => 80,
                     }
+                    "type" => 185,
+                    "fn" => {
+                        let mut s = if orig_tier <= 1 { 180 } else { 145 };
+                        if !in_use && site_ctx.followed_by_open_brace {
+                            s = -180;
+                        } else if !in_use && !site_ctx.is_call_followed && !callback_method_pos {
+                            if has_enum_variants {
+                                s -= 130;
+                            } else if has_consts
+                                && container_seg.is_some_and(|c| {
+                                    is_integer_ty_head(c) || matches!(c, "f32" | "f64")
+                                })
+                            {
+                                s -= 40;
+                            }
+                        }
+                        if callback_method_pos {
+                            if sig.non_self_param_count == Some(1) {
+                                let phead = sig
+                                    .first_param_ty
+                                    .map(extract_type_head_from_text)
+                                    .unwrap_or("");
+                                if cand.label == "from"
+                                    || phead == "Self"
+                                    || is_likely_generic_type_param(phead)
+                                    || container_seg.is_some_and(|c| c == phead)
+                                {
+                                    s += 10;
+                                } else {
+                                    s -= 80;
+                                }
+                            } else {
+                                s -= 190;
+                            }
+                        }
+                        s
+                    }
+                    "const" => {
+                        if callback_method_pos || (!in_use && site_ctx.followed_by_open_brace) {
+                            -180
+                        } else {
+                            175
+                        }
+                    }
+                    _ => 80,
                 }
             };
 
-            // Call arity alignment when existing `(...)` follows.
-            if let Some(exp_args) = site_ctx.call_arg_count
-                && cand.kind == "fn"
-                && !is_self_method
-                && let Some(d) = det
-                && let Some(param_cnt) = method_detail_non_self_param_count(d)
+            let mut syntactic_affinity = SyntacticAffinity::None;
+            if site_ctx.is_strict_type_pos {
+                syntactic_affinity = eval_type_pos_role_affinity(
+                    site_ctx.type_pos_role,
+                    &cand.label,
+                    &cand.kind,
+                    is_module_container,
+                );
+                if is_module_container
+                    && site_ctx.followed_by_open_angle
+                    && matches!(
+                        cand.kind.as_str(),
+                        "struct" | "enum" | "type" | "trait" | "union"
+                    )
+                {
+                    if sig.is_generic {
+                        if syntactic_affinity == SyntacticAffinity::None {
+                            syntactic_affinity = SyntacticAffinity::MildMatch;
+                        }
+                    } else {
+                        syntactic_affinity = SyntacticAffinity::Mismatch;
+                    }
+                }
+            } else if callback_method_pos && cand.kind == "fn" {
+                match site_ctx.callback_expected_ret {
+                    CallbackExpectedRet::Bool => {
+                        syntactic_affinity = if sig.ret_ty_head == Some("bool") {
+                            SyntacticAffinity::StrongMatch
+                        } else {
+                            SyntacticAffinity::Mismatch
+                        };
+                    }
+                    CallbackExpectedRet::OptionOrResult => {
+                        if matches!(sig.ret_ty_head, Some("Option" | "Result")) {
+                            syntactic_affinity = SyntacticAffinity::StrongMatch;
+                        } else if sig.is_unit_return
+                            || matches!(sig.ret_ty_head, Some("bool" | "Self"))
+                        {
+                            syntactic_affinity = SyntacticAffinity::Mismatch;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if site_ctx.wants_option_or_result
+                && matches!(
+                    sig.ret_ty_head,
+                    Some("Option" | "Result" | "Poll" | "ControlFlow")
+                )
             {
-                if param_cnt == exp_args {
-                    score += 155;
-                } else {
-                    score -= 130;
-                }
+                syntactic_affinity = SyntacticAffinity::StrongMatch;
+            } else if site_ctx.wants_int && sig.ret_ty_head.is_some_and(is_integer_ty_head) {
+                syntactic_affinity = SyntacticAffinity::MildMatch;
             }
 
-            if let Some(d) = det {
-                let ret_head =
-                    detail_return_type_str(&cand.kind, d).map(extract_type_head_from_text);
-                if let Some(exp_ty) = expected_ty
-                    && ret_head == Some(exp_ty)
-                {
-                    score += 120;
-                }
-                if site_ctx.wants_option_or_result
-                    && matches!(ret_head, Some("Option" | "Result" | "Poll" | "ControlFlow"))
-                {
-                    score += 130;
-                }
-            }
-            if let Some(en) = expected_name {
-                if en == cand.label {
-                    score += 220;
-                } else if en.eq_ignore_ascii_case(&cand.label) {
-                    score += 185;
-                }
-            }
-            score += ident_word_overlap_score(&cand.label, &context_words);
+            let arity_arg_match = if cand.kind == "fn" && !is_self_method {
+                eval_arity_arg_match(&sig, site_ctx)
+            } else if is_ufcs_self_call {
+                ArityAndArgMatch::ExactArity
+            } else {
+                ArityAndArgMatch::NotApplicable
+            };
+            let (name_affinity, context_word_hits, match_arm_word_hits) =
+                eval_name_affinity(&cand.label, site_ctx, &context_words);
 
-            // Path-coherence boost when followed by `::next_seg` (`std::|::spawn`,
-            // `std::|::transmute`, `crate::|::MOD_ROOT`, `tokio::|::mpsc`): O(1) check
-            // whether this candidate module/type actually exposes `next_seg`!
-            if is_module_container
+            let path_coherence = if is_module_container
                 && site_ctx.followed_by_colons
                 && let Some(next_seg) = site_ctx.followed_path_seg.as_deref()
                 && let Some(cgid) = cand.def_id
             {
                 if matches!(cand.kind.as_str(), "mod" | "module" | "crate") {
-                    let mod_has_next = if next_seg_owners.contains(&cgid) {
+                    let is_sysroot_cand =
+                        sys_ids_path.iter().flatten().any(|&c| c == cgid.crate_id);
+                    let mod_has_next = if next_seg_mod_owners.contains(&cgid)
+                        || (is_sysroot_cand && next_seg_mod_names.contains(&cand.label))
+                    {
                         true
                     } else if is_overlay_def(cgid.local_def) {
                         overlay
@@ -2660,9 +3669,7 @@ impl NavEngine {
                                     d.inline_mod_path == sub && strip_raw_ident(&d.name) == next_seg
                                 })
                             })
-                    } else if cgid.crate_id == from_crate
-                        || sys_ids_path.iter().flatten().any(|&c| c == cgid.crate_id)
-                    {
+                    } else if cgid.crate_id == from_crate || is_sysroot_cand {
                         self.resolver.get_mod_tree(cgid.crate_id).is_some_and(|mt| {
                             mt.mod_item_defs(cgid.local_def, next_seg).is_some()
                                 || mt
@@ -2672,111 +3679,129 @@ impl NavEngine {
                     } else {
                         false
                     };
-                    if mod_has_next {
-                        score += 360;
-                    }
+                    if mod_has_next { 2 } else { 0 }
                 } else if matches!(
                     cand.kind.as_str(),
                     "struct" | "enum" | "union" | "trait" | "type"
                 ) {
-                    let ty_has_next = next_seg_owners.contains(&cgid)
-                        || matches!(
-                            next_seg,
-                            "new" | "default" | "from" | "try_from" | "with_capacity"
-                        );
-                    if ty_has_next {
-                        score += 240;
-                    }
+                    let ty_has_next = next_seg_ty_owners.contains(&cgid)
+                        || next_seg_impl_heads.contains(cand.label.as_str())
+                        || (matches!(cand.kind.as_str(), "struct" | "enum")
+                            && matches!(next_seg, "default" | "from" | "try_from"));
+                    u8::from(ty_has_next)
+                } else {
+                    0
                 }
-            }
-
-            // Leak-free workspace reference popularity (strictly excluding current fn).
-            // Exclude `CTX_TYPE` for `mod` candidates on `std::|::foo` and for call-followed
-            // module-container sites (`tokio::io::duplex(64)`) so type names don't drown out fns.
-            let ctx_mask = if is_module_container
-                && ((site_ctx.followed_by_colons
-                    && matches!(cand.kind.as_str(), "mod" | "module" | "crate"))
-                    || site_ctx.is_call_followed)
-            {
-                CTX_QUALIFIED_SEG | CTX_PATH_SEG | CTX_IMPORT
             } else {
-                CTX_QUALIFIED_SEG | CTX_PATH_SEG | CTX_TYPE | CTX_IMPORT
+                0
             };
-            if !is_demoted_path_blanket {
-                score += workspace_popularity_score(
-                    &self.world,
-                    &cand.label,
-                    ctx_mask,
-                    cur_ws_file,
-                    cur_fn_idx,
-                    &mut postings_buf,
-                );
 
-                // Same-file working-set locality (strictly excluding current line).
-                if let Some(&fc) = file_counts.get(cand.label.as_str()) {
-                    score += (fc.min(8) as i32) * 20;
-                }
-
-                // Gentle idiomatic Rust constructor/path prior.
-                if !callback_method_pos {
-                    match cand.label.as_str() {
-                        "new" => score += 50,
-                        "default" | "from" | "with_capacity" | "parse" | "other" => score += 32,
-                        "Error" | "Result" | "Ok" | "Err" | "Some" | "None" | "Item" | "Output"
-                        | "Value" => score += 26,
-                        _ => {}
+            let ctx_mask = match cand.kind.as_str() {
+                "mod" | "module" | "crate" => CTX_PATH_SEG | CTX_IMPORT,
+                "fn" | "variant" | "const" | "static" => CTX_QUALIFIED_SEG | CTX_PATH_SEG,
+                "struct" | "enum" | "union" | "trait" | "type" => {
+                    if site_ctx.is_strict_type_pos
+                        || site_ctx.is_trait_bound
+                        || site_ctx.is_impl_trait_for
+                        || in_use
+                    {
+                        CTX_QUALIFIED_SEG | CTX_PATH_SEG | CTX_TYPE | CTX_IMPORT
+                    } else {
+                        CTX_QUALIFIED_SEG | CTX_PATH_SEG | CTX_IMPORT
                     }
-                } else if matches!(
+                }
+                _ => CTX_QUALIFIED_SEG | CTX_PATH_SEG | CTX_IMPORT,
+            };
+
+            let is_mod_cand = matches!(cand.kind.as_str(), "mod" | "module" | "crate");
+            let is_legacy_prim_mod = is_module_container
+                && is_mod_cand
+                && is_legacy_primitive_module_name(&cand.label)
+                && path_coherence == 0;
+            let is_idiomatic_prior = if callback_method_pos {
+                u8::from(matches!(
                     cand.label.as_str(),
                     "as_str" | "as_ref" | "to_owned" | "to_string" | "trim" | "clone" | "into"
-                ) {
-                    score += 45;
+                ))
+            } else if !is_module_container && cand.kind == "fn" {
+                match cand.label.as_str() {
+                    "new" => 2,
+                    "default" | "from" | "with_capacity" | "parse" | "other" => 1,
+                    _ => 0,
                 }
-            }
-
-            // Quality demotions: unsafe fn outside unsafe block, leading `_`, obscure/deprecated.
-            let mut is_unsafe_fn = false;
-            if let Some(gid) = cand.def_id {
-                if !is_overlay_def(gid.local_def)
-                    && gid.local_def != MOD_ROOT
-                    && let Some(sh) = self.cache.get_shard(gid.crate_id)
-                    && let Some(rec) = sh.view().defs().get(gid.local_def as usize)
-                {
-                    is_unsafe_fn = (rec.kind_flags & DEF_FLAG_UNSAFE) != 0;
-                } else if let Some(info) = self.resolver.def_info(gid, overlay) {
-                    is_unsafe_fn = info.signature.contains("unsafe fn");
-                }
-                if let Some(&fl) = attr_cache.def_flags.get(&gid)
-                    && fl.deprecated
-                {
-                    score -= 110;
-                }
-            }
-            if is_unsafe_fn && !site_ctx.in_unsafe_block {
-                score -= 150;
-            }
-            if cand.label.starts_with('_') {
-                score -= 190;
-            } else if is_obscure_low_level_method(&cand.label) {
-                score -= 80;
-            }
-
-            let out_tier = if (is_self_method && !callback_method_pos) || is_demoted_path_blanket {
-                2u8
-            } else if score < 0 {
-                1u8
+            } else if !is_mod_cand
+                && matches!(
+                    cand.label.as_str(),
+                    "Error"
+                        | "Result"
+                        | "Ok"
+                        | "Err"
+                        | "Some"
+                        | "None"
+                        | "Item"
+                        | "Output"
+                        | "Value"
+                )
+            {
+                1
             } else {
-                0u8
+                0
             };
+
+            let mut features = CandidateFeatures {
+                domain: if is_module_container {
+                    CompletionDomain::PathModule
+                } else {
+                    CompletionDomain::PathType
+                },
+                prefix_match_rank: mrank,
+                prefix_is_empty: prefix.is_empty(),
+                origin_tier,
+                kind_position_score,
+                expected_ty_match: exp_ty_match,
+                syntactic_affinity,
+                arity_arg_match,
+                name_affinity,
+                context_word_hits,
+                match_arm_word_hits,
+                suppress_global_popularity: is_hard_path_blanket || is_legacy_prim_mod,
+                path_coherence,
+                already_matched_in_prior_arm: !is_module_container
+                    && cand.kind == "variant"
+                    && site_ctx
+                        .prior_match_arm_variants
+                        .iter()
+                        .any(|v| v == &cand.label),
+                next_unmatched_decl_order: !is_module_container
+                    && cand.kind == "variant"
+                    && next_decl_order_variant.as_deref() == Some(cand.label.as_str()),
+                is_legacy_prim_mod,
+                is_idiomatic_prior,
+                is_ufcs_self_method: is_ufcs_self_call,
+                is_demoted_self_method,
+                ..CandidateFeatures::default()
+            };
+            let (score, out_tier) = populate_locality_and_score(
+                &self.world,
+                from_crate,
+                &cand,
+                &sig,
+                site_ctx,
+                attr_cache,
+                &fn_recency,
+                &file_counts,
+                is_mod_cand,
+                cur_ws_file,
+                cur_fn_idx,
+                ctx_mask,
+                &mut postings_buf,
+                &mut features,
+            );
             cand.sort_tier = out_tier;
             scored.push((out_tier, mrank, score, orig_tier, cand));
         }
 
         sort_scored_candidates(&mut scored);
-        let prefix_start = (byte_offset as usize).saturating_sub(prefix.len()) as u32;
-        if !in_use {
-            rerank_top_candidates_stage2(&mut scored, tree, src, prefix_start, site_ctx, false);
-        }
         *items = scored.into_iter().map(|(_, _, _, _, c)| c).collect();
     }
 
@@ -2934,15 +3959,17 @@ impl NavEngine {
                     }
                 } else {
                     let cand_ty = if cand.kind == "local" {
-                        local_types
-                            .get(&cand.label)
-                            .cloned()
-                            .or_else(|| parse_candidate_value_type(&cand))
+                        local_types.get(&cand.label).cloned().or_else(|| {
+                            let s = extract_candidate_sig(self, &cand, overlay, false);
+                            s.ret_ty_raw.and_then(crate::sig::parse_type_expr)
+                        })
                     } else {
-                        parse_candidate_value_type(&cand)
+                        let s = extract_candidate_sig(self, &cand, overlay, false);
+                        s.ret_ty_raw.and_then(crate::sig::parse_type_expr)
                     };
                     if let Some(ref ct) = cand_ty {
-                        score += score_type_expr_compatibility(ct, exp_ty);
+                        score += RankingWeights::DEFAULT
+                            .expected_type_score(classify_type_expr_compatibility(ct, exp_ty));
                     } else if matches!(cand.kind.as_str(), "struct" | "enum" | "type")
                         && exp_ty.head_name() == Some(cand.label.as_str())
                     {

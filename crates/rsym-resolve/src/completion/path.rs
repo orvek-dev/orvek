@@ -533,20 +533,17 @@ impl NavEngine {
             for dep in self.world.crate_deps(req.from_crate) {
                 let ename = self.world.str_at(dep.extern_name_off);
                 if !ename.is_empty() && ctx.path_matches(ename) && seen.insert(ename.to_owned()) {
-                    items.push(CompletionCandidate {
-                        label: ename.to_owned(),
-                        kind: "mod".to_owned(),
-                        detail: None,
-                        label_detail: None,
-                        insert_snippet: None,
-                        sort_tier: 0,
-                        def_id: Some(GlobalDefId {
+                    items.push(make_candidate(
+                        ename.to_owned(),
+                        "mod",
+                        None,
+                        None,
+                        0,
+                        Some(GlobalDefId {
                             crate_id: dep.to_crate,
                             local_def: MOD_ROOT,
                         }),
-                        needs_import: false,
-                        text_edit: None,
-                    });
+                    ));
                 }
             }
             rsym_store::sort_unstable_by_cmp(&mut items, |a, b| a.label.cmp(&b.label));
@@ -3234,17 +3231,15 @@ impl NavEngine {
                                 .next();
                             let di = resolved.and_then(|g| self.resolver.def_info(g, overlay));
                             let kind_str = di.as_ref().map(|i| i.kind.as_str()).unwrap_or("fn");
-                            items.push(CompletionCandidate {
-                                label: lname.to_owned(),
-                                kind: kind_str.to_owned(),
-                                detail: None,
-                                label_detail: None,
-                                insert_snippet: None,
-                                sort_tier: 2,
-                                def_id: resolved,
-                                needs_import: true,
-                                text_edit: None,
-                            });
+                            items.push(make_import_candidate(
+                                lname.to_owned(),
+                                kind_str,
+                                None,
+                                None,
+                                None,
+                                2,
+                                resolved,
+                            ));
                         }
                     }
                 } else if matches!(cinfo.kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
@@ -3278,17 +3273,15 @@ impl NavEngine {
                                     allow_snippet,
                                     false,
                                 );
-                                items.push(CompletionCandidate {
-                                    label: ci.name,
-                                    kind: kind_str.to_owned(),
-                                    detail: label_detail.clone(),
+                                items.push(make_import_candidate(
+                                    ci.name,
+                                    kind_str,
+                                    label_detail.clone(),
                                     label_detail,
                                     insert_snippet,
-                                    sort_tier: 2,
-                                    def_id: Some(child),
-                                    needs_import: true,
-                                    text_edit: None,
-                                });
+                                    2,
+                                    Some(child),
+                                ));
                             }
                         }
                     }
@@ -3440,6 +3433,7 @@ impl NavEngine {
             src,
             byte_offset,
             prefix,
+            segs.last().copied(),
             in_use,
             *is_module_container,
             site_ctx,
@@ -3670,17 +3664,14 @@ impl NavEngine {
                                     );
                                     (name.to_owned(), ld, ins)
                                 };
-                                items.push(CompletionCandidate {
+                                items.push(make_candidate(
                                     label,
-                                    kind: kind_str.to_owned(),
-                                    detail: label_detail.clone(),
+                                    kind_str,
                                     label_detail,
                                     insert_snippet,
-                                    sort_tier: 0,
-                                    def_id: Some(of.global_def_id(d.idx)),
-                                    needs_import: false,
-                                    text_edit: None,
-                                });
+                                    0,
+                                    Some(of.global_def_id(d.idx)),
+                                ));
                                 if items.len() >= limit {
                                     *truncated = true;
                                     return;
@@ -3747,17 +3738,14 @@ impl NavEngine {
                                 );
                                 (name.to_owned(), ld, ins)
                             };
-                            items.push(CompletionCandidate {
+                            items.push(make_candidate(
                                 label,
-                                kind: kind_str.to_owned(),
-                                detail: label_detail.clone(),
+                                kind_str,
                                 label_detail,
                                 insert_snippet,
-                                sort_tier: 0,
-                                def_id: Some(child_gid),
-                                needs_import: false,
-                                text_edit: None,
-                            });
+                                0,
+                                Some(child_gid),
+                            ));
                             if items.len() >= limit {
                                 *truncated = true;
                                 return;
@@ -3864,19 +3852,31 @@ impl NavEngine {
                     .next()
             }
         } else if !segs.is_empty() {
-            self.resolver
-                .resolve_path_with_overlay(
-                    mod_crate,
-                    mod_id,
-                    &[],
-                    None,
-                    segs,
-                    is_global,
-                    0,
-                    overlay,
-                )
-                .into_iter()
-                .next()
+            let candidates = self.resolver.resolve_path_with_overlay(
+                mod_crate,
+                mod_id,
+                &[],
+                None,
+                segs,
+                is_global,
+                0,
+                overlay,
+            );
+            // When a re-exported name exists in BOTH module and value namespaces (e.g.
+            // `std::iter::from_fn`, `once`, `empty`), prefer `DefKind::Fn` in value positions!
+            if !in_use && !strict_type_only && !in_pattern && candidates.len() > 1 {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|&g| {
+                        self.resolver
+                            .def_info(g, overlay)
+                            .is_some_and(|i| i.kind == DefKind::Fn)
+                    })
+                    .or_else(|| candidates.into_iter().next())
+            } else {
+                candidates.into_iter().next()
+            }
         } else {
             None
         };

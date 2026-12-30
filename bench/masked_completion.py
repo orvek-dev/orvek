@@ -8,14 +8,15 @@ comments, normal/byte/c/raw strings, char literals, attributes, macro invocation
   - `.ident`  (dot member access: method / field)
   - `::ident` (associated item / qualified path)
 
-For each deterministically sampled site:
-  1. Opens the file in `rsym-lsp` via `textDocument/didOpen` (read-only on disk!).
-  2. Masks the ENTIRE target identifier in-memory via `textDocument/didChange`
-     (0 prefix chars leaked; inserts a single space ONLY when immediately followed
-     by `.` or `:` to prevent `..` or `::::` token fusion).
-  3. Requests `textDocument/completion` right after `.` or `::`.
-  4. Immediately restores the original buffer via inverse `textDocument/didChange`
-     (never mutating any file on disk!).
+Evaluates 3 honest completion tiers in-memory (never mutating any file on disk):
+  - Tier 1 (`masked_replacement`): masks only the target identifier (0 prefix chars leaked;
+    inserts a single space ONLY when immediately followed by `.` or `:` to prevent token fusion).
+    Preserves exact historical apples-to-apples comparisons & `scorecard.py` schema.
+  - Tier 2 (`realistic_typing`): strips trailing `(args...)`, chained `.method()` / `::seg` /
+    `?` / binary-op tail after the cursor on the edited line (preserving outer closing delimiters
+    and multiline block `{` so file structure stays balanced while eliminating future lookahead).
+  - Tier 3 (`prefix_tiers`): evaluates 0-char, 1-char, 2-char, and 3-char prefixes on the
+    realistic truncated buffer (measuring how many keystrokes until the target reaches #1).
 
 Scores Recall@All, Recall@5, Recall@1, MRR (overall + `dot` vs `path`), P50/P95 ms,
 and server RSS / Physical footprint.
@@ -683,6 +684,219 @@ def rank_completion_items(res: Any, target_ident: str) -> tuple[int | None, int,
     return rank, len(ordered_labels), ordered_labels[:5]
 
 
+PREFIX_TIER_LENGTHS = (0, 1, 2, 3)
+
+
+def _utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _has_matching_brace_on_line(line: str, open_pos: int) -> bool:
+    """Return True iff `{` at `open_pos` has a matching `}` on the same line."""
+    n = len(line)
+    p = open_pos + 1
+    depth = 1
+    while p < n and depth > 0:
+        ch = line[p]
+        if ch == "/" and p + 1 < n and line[p + 1] == "/":
+            break
+        if ch == "/" and p + 1 < n and line[p + 1] == "*":
+            p = _skip_block_comment(line, p)
+            continue
+        if ch in ("r", "b", "c"):
+            rs = _skip_raw_string(line, p)
+            if rs is not None:
+                p = rs
+                continue
+            if ch in ("b", "c") and p + 1 < n and line[p + 1] == '"':
+                p = _skip_string_literal(line, p + 1)
+                continue
+            if ch == "b" and p + 1 < n and line[p + 1] == "'":
+                cl = _skip_char_literal(line, p + 1)
+                if cl is not None:
+                    p = cl
+                    continue
+        if ch == '"':
+            p = _skip_string_literal(line, p)
+            continue
+        if ch == "'":
+            cl = _skip_char_literal(line, p)
+            if cl is not None:
+                p = cl
+                continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        p += 1
+    return depth == 0
+
+
+def compute_realistic_strip_span(site: CompletionSite) -> tuple[int, int, str, str]:
+    """
+    Compute the realistic-typing truncation span `[site.start_char_0 .. strip_end_char]`
+    on `site.line_text`. Strips `site.ident`, any trailing turbofish `::<...>`, `(args...)`,
+    chained `.method()` / `::seg` / `?` / `[idx]` / single-line `{...}`, and trailing
+    same-line binary/comparison operators, while preserving outer closing delimiters
+    (`)`, `]`, `}`, `,`, `;`, `=>`, closing generic `>`, closing closure `|`) and
+    unclosed block-opening `{` so enclosing syntax remains balanced.
+
+    Returns `(strip_end_char_0, strip_end_u16_0, orig_span_text, rem_next_char)`.
+    """
+    line = site.line_text
+    n = len(line)
+    p = site.end_char_0
+    paren = 0
+    brack = 0
+    brace = 0
+    angle = 0
+
+    while p < n:
+        ch = line[p]
+        if ch == "/" and p + 1 < n and line[p + 1] == "/":
+            if paren == 0 and brack == 0 and brace == 0 and angle == 0:
+                break
+            p = n
+            break
+        if ch == "/" and p + 1 < n and line[p + 1] == "*":
+            p = _skip_block_comment(line, p)
+            continue
+        if ch in ("r", "b", "c"):
+            rs = _skip_raw_string(line, p)
+            if rs is not None:
+                p = rs
+                continue
+            if ch in ("b", "c") and p + 1 < n and line[p + 1] == '"':
+                p = _skip_string_literal(line, p + 1)
+                continue
+            if ch == "b" and p + 1 < n and line[p + 1] == "'":
+                cl = _skip_char_literal(line, p + 1)
+                if cl is not None:
+                    p = cl
+                    continue
+        if ch == '"':
+            p = _skip_string_literal(line, p)
+            continue
+        if ch == "'":
+            cl = _skip_char_literal(line, p)
+            if cl is not None:
+                p = cl
+                continue
+
+        if paren == 0 and brack == 0 and brace == 0 and angle == 0:
+            if ch in (")", "]", "}", ",", ";"):
+                break
+            if ch == "=" and p + 1 < n and line[p + 1] == ">":
+                break
+            if (
+                ch == ">"
+                and (p == 0 or line[p - 1] not in ("-", "=", " ", "\t"))
+                and (p + 1 >= n or line[p + 1] not in ("=", ">"))
+            ):
+                break
+            if (
+                ch == "|"
+                and (p == 0 or line[p - 1] not in (" ", "\t", "|"))
+                and (p + 1 >= n or line[p + 1] not in ("|", "="))
+            ):
+                break
+            if ch == "{":
+                if _has_matching_brace_on_line(line, p):
+                    brace += 1
+                    p += 1
+                    continue
+                break
+            if ch == "(":
+                paren += 1
+            elif ch == "[":
+                brack += 1
+            elif ch == "<":
+                if (
+                    p > 0
+                    and line[p - 1] not in (" ", "\t")
+                    and (p + 1 >= n or line[p + 1] not in ("=", "<"))
+                ):
+                    angle += 1
+        else:
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                brack += 1
+            elif ch == "]":
+                brack = max(0, brack - 1)
+            elif ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif ch == "<" and angle > 0:
+                angle += 1
+            elif ch == ">" and angle > 0:
+                angle -= 1
+        p += 1
+
+    # Preserve spacing before kept `{` or trailing `//` comment.
+    while p > site.end_char_0 and p < n and line[p] in ("{", "/") and line[p - 1] in (" ", "\t"):
+        p -= 1
+
+    strip_end_char_0 = max(site.end_char_0, p)
+    orig_span = line[site.start_char_0:strip_end_char_0]
+    strip_end_u16_0 = site.start_u16_0 + _utf16_len(orig_span)
+    rem_next_char = line[strip_end_char_0 : strip_end_char_0 + 1]
+    return strip_end_char_0, strip_end_u16_0, orig_span, rem_next_char
+
+
+def _summarize_records(recs: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(recs)
+    if n == 0:
+        return {
+            "total": 0,
+            "hit_all": 0,
+            "hit_5": 0,
+            "hit_1": 0,
+            "recall_at_all": 0.0,
+            "recall_at_5": 0.0,
+            "recall_at_1": 0.0,
+            "mrr": 0.0,
+            "empty_response_rate": 0.0,
+            "mean_items": 0.0,
+            "latency_ms": {"p50": 0.0, "p95": 0.0, "mean": 0.0, "max": 0.0},
+        }
+    hit_all = sum(1 for r in recs if r["rank"] is not None)
+    hit_5 = sum(1 for r in recs if r["rank"] is not None and r["rank"] <= 5)
+    hit_1 = sum(1 for r in recs if r["rank"] == 1)
+    mrr = sum((1.0 / r["rank"]) for r in recs if r["rank"] is not None) / n
+    empty = sum(1 for r in recs if r["n_items"] == 0)
+    lats = [r["ms"] for r in recs]
+    return {
+        "total": n,
+        "hit_all": hit_all,
+        "hit_5": hit_5,
+        "hit_1": hit_1,
+        "recall_at_all": round(hit_all / n, 6),
+        "recall_at_5": round(hit_5 / n, 6),
+        "recall_at_1": round(hit_1 / n, 6),
+        "mrr": round(mrr, 6),
+        "empty_response_rate": round(empty / n, 6),
+        "mean_items": round(sum(r["n_items"] for r in recs) / n, 2),
+        "latency_ms": {
+            "p50": percentile(lats, 50),
+            "p95": percentile(lats, 95),
+            "mean": round(sum(lats) / n, 3),
+            "max": round(max(lats), 3),
+        },
+    }
+
+
+def _summarize_tier_bucket(recs: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "overall": _summarize_records(recs),
+        "dot": _summarize_records([r for r in recs if r["kind"] == "dot"]),
+        "path": _summarize_records([r for r in recs if r["kind"] == "path"]),
+    }
+
+
 def run_masked_completion_for_repo(
     repo_name: str,
     repo_path: str,
@@ -690,6 +904,8 @@ def run_masked_completion_for_repo(
     world_path: str,
     lsp_bin: str,
     all_features: bool = False,
+    enabled_tiers: frozenset[str] = frozenset({"masked", "realistic", "prefix"}),
+    site_dump_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     manifest_path = os.path.join(repo_path, "Cargo.toml")
     cmd = [
@@ -718,8 +934,14 @@ def run_masked_completion_for_repo(
     for s in sites:
         by_file[s.realpath].append(s)
 
+    run_realistic = "realistic" in enabled_tiers or "prefix" in enabled_tiers
+    run_prefix = "prefix" in enabled_tiers
+
     records: list[dict[str, Any]] = []
+    realistic_records: list[dict[str, Any]] = []
+    prefix_records: dict[str, list[dict[str, Any]]] = {str(k): [] for k in PREFIX_TIER_LENGTHS}
     misses: dict[str, list[dict[str, Any]]] = {"dot": [], "path": []}
+    realistic_misses: dict[str, list[dict[str, Any]]] = {"dot": [], "path": []}
     file_hashes_before: dict[str, str] = {}
 
     try:
@@ -742,8 +964,7 @@ def run_masked_completion_for_repo(
             )
 
             for site in by_file[realpath]:
-                # Pure zero-prefix mask (never leaks target token!).
-                # Insert single space only if immediately followed by `.` or `:` to avoid `..` / `::::`.
+                # --- Tier 1: masked_replacement (exact historical zero-prefix full mask) ---
                 mask_text = " " if site.next_char in (".", ":") else ""
                 ver += 1
                 client.notify(
@@ -784,7 +1005,7 @@ def run_masked_completion_for_repo(
                                     "start": {"line": site.line_0, "character": site.start_u16_0},
                                     "end": {
                                         "line": site.line_0,
-                                        "character": site.start_u16_0 + len(mask_text),
+                                        "character": site.start_u16_0 + _utf16_len(mask_text),
                                     },
                                 },
                                 "text": site.ident,
@@ -815,6 +1036,156 @@ def run_masked_completion_for_repo(
                         }
                     )
 
+                dump_row: dict[str, Any] | None = None
+                if site_dump_rows is not None:
+                    dump_row = {
+                        "repo": repo_name,
+                        "file": site.rel_path,
+                        "line": site.line_0 + 1,
+                        "kind": site.kind,
+                        "target": site.ident,
+                        "tier1_rank": rank,
+                        "tier1_n_items": n_items,
+                        "tier1_top5": top5,
+                        "snippet": site.line_text.strip()[:140],
+                    }
+
+                # --- Tier 2 (realistic_typing) & Tier 3 (prefix_tiers: 0, 1, 2, 3) ---
+                if run_realistic:
+                    _, strip_end_u16_0, orig_span, rem_next = compute_realistic_strip_span(site)
+                    r_mask_text = " " if rem_next in (".", ":") else ""
+                    ver += 1
+                    client.notify(
+                        "textDocument/didChange",
+                        {
+                            "textDocument": {"uri": uri, "version": ver},
+                            "contentChanges": [
+                                {
+                                    "range": {
+                                        "start": {"line": site.line_0, "character": site.start_u16_0},
+                                        "end": {"line": site.line_0, "character": strip_end_u16_0},
+                                    },
+                                    "text": r_mask_text,
+                                }
+                            ],
+                        },
+                    )
+                    cur_span_u16 = _utf16_len(r_mask_text)
+
+                    r_resp, r_ms = client.request(
+                        "textDocument/completion",
+                        {
+                            "textDocument": {"uri": uri},
+                            "position": {"line": site.line_0, "character": site.start_u16_0},
+                        },
+                        timeout=30.0,
+                    )
+                    r_rank, r_n_items, r_top5 = rank_completion_items(r_resp.get("result"), site.ident)
+                    r_rec = {
+                        "kind": site.kind,
+                        "rank": r_rank,
+                        "n_items": r_n_items,
+                        "ms": r_ms,
+                    }
+                    realistic_records.append(r_rec)
+                    if r_rank is None and len(realistic_misses[site.kind]) < 20:
+                        realistic_misses[site.kind].append(
+                            {
+                                "file": site.rel_path,
+                                "line": site.line_0 + 1,
+                                "col_u16": site.start_u16_0,
+                                "kind": site.kind,
+                                "target": site.ident,
+                                "returned_count": r_n_items,
+                                "top5": r_top5,
+                                "snippet": site.line_text.strip()[:140],
+                            }
+                        )
+                    if dump_row is not None:
+                        dump_row["tier2_rank"] = r_rank
+                        dump_row["tier2_n_items"] = r_n_items
+                        dump_row["tier2_top5"] = r_top5
+
+                    if run_prefix:
+                        prefix_records["0"].append(r_rec)
+                        prev_pref = ""
+                        prev_rec = r_rec
+                        for k in PREFIX_TIER_LENGTHS[1:]:
+                            pref = site.ident[:k]
+                            if pref == prev_pref:
+                                prefix_records[str(k)].append(prev_rec)
+                                if dump_row is not None:
+                                    dump_row[f"p{k}_rank"] = prev_rec["rank"]
+                                continue
+                            new_text = pref + r_mask_text
+                            ver += 1
+                            client.notify(
+                                "textDocument/didChange",
+                                {
+                                    "textDocument": {"uri": uri, "version": ver},
+                                    "contentChanges": [
+                                        {
+                                            "range": {
+                                                "start": {"line": site.line_0, "character": site.start_u16_0},
+                                                "end": {
+                                                    "line": site.line_0,
+                                                    "character": site.start_u16_0 + cur_span_u16,
+                                                },
+                                            },
+                                            "text": new_text,
+                                        }
+                                    ],
+                                },
+                            )
+                            cur_span_u16 = _utf16_len(new_text)
+                            p_resp, p_ms = client.request(
+                                "textDocument/completion",
+                                {
+                                    "textDocument": {"uri": uri},
+                                    "position": {
+                                        "line": site.line_0,
+                                        "character": site.start_u16_0 + _utf16_len(pref),
+                                    },
+                                },
+                                timeout=30.0,
+                            )
+                            p_rank, p_n_items, _ = rank_completion_items(p_resp.get("result"), site.ident)
+                            p_rec = {
+                                "kind": site.kind,
+                                "rank": p_rank,
+                                "n_items": p_n_items,
+                                "ms": p_ms,
+                            }
+                            prefix_records[str(k)].append(p_rec)
+                            prev_pref = pref
+                            prev_rec = p_rec
+                            if dump_row is not None:
+                                dump_row[f"p{k}_rank"] = p_rank
+
+                    # Restore exact original span on the line
+                    ver += 1
+                    client.notify(
+                        "textDocument/didChange",
+                        {
+                            "textDocument": {"uri": uri, "version": ver},
+                            "contentChanges": [
+                                {
+                                    "range": {
+                                        "start": {"line": site.line_0, "character": site.start_u16_0},
+                                        "end": {
+                                            "line": site.line_0,
+                                            "character": site.start_u16_0 + cur_span_u16,
+                                        },
+                                    },
+                                    "text": orig_span,
+                                }
+                            ],
+                        },
+                    )
+
+                if dump_row is not None and site_dump_rows is not None:
+                    site_dump_rows.append(dump_row)
+
             client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
 
         mem_post_soak = measure_pid_memory(client.proc.pid)
@@ -827,70 +1198,42 @@ def run_masked_completion_for_repo(
         if h_after != h_before:
             raise RuntimeError(f"Disk immutability check failed for {rp}!")
 
-    def summarize(recs: list[dict[str, Any]]) -> dict[str, Any]:
-        n = len(recs)
-        if n == 0:
-            return {
-                "total": 0,
-                "recall_at_all": 0.0,
-                "recall_at_5": 0.0,
-                "recall_at_1": 0.0,
-                "mrr": 0.0,
-                "empty_response_rate": 0.0,
-                "mean_items": 0.0,
-                "latency_ms": {"p50": 0.0, "p95": 0.0, "mean": 0.0, "max": 0.0},
-            }
-        hit_all = sum(1 for r in recs if r["rank"] is not None)
-        hit_5 = sum(1 for r in recs if r["rank"] is not None and r["rank"] <= 5)
-        hit_1 = sum(1 for r in recs if r["rank"] == 1)
-        mrr = sum((1.0 / r["rank"]) for r in recs if r["rank"] is not None) / n
-        empty = sum(1 for r in recs if r["n_items"] == 0)
-        lats = [r["ms"] for r in recs]
-        return {
-            "total": n,
-            "hit_all": hit_all,
-            "hit_5": hit_5,
-            "hit_1": hit_1,
-            "recall_at_all": round(hit_all / n, 6),
-            "recall_at_5": round(hit_5 / n, 6),
-            "recall_at_1": round(hit_1 / n, 6),
-            "mrr": round(mrr, 6),
-            "empty_response_rate": round(empty / n, 6),
-            "mean_items": round(sum(r["n_items"] for r in recs) / n, 2),
-            "latency_ms": {
-                "p50": percentile(lats, 50),
-                "p95": percentile(lats, 95),
-                "mean": round(sum(lats) / n, 3),
-                "max": round(max(lats), 3),
-            },
+    masked_bucket = _summarize_tier_bucket(records)
+    tiers_payload: dict[str, Any] = {
+        "masked_replacement": masked_bucket,
+    }
+    if run_realistic:
+        tiers_payload["realistic_typing"] = _summarize_tier_bucket(realistic_records)
+    if run_prefix:
+        tiers_payload["prefix_tiers"] = {
+            str(k): _summarize_tier_bucket(prefix_records[str(k)]) for k in PREFIX_TIER_LENGTHS
         }
 
-    dot_recs = [r for r in records if r["kind"] == "dot"]
-    path_recs = [r for r in records if r["kind"] == "path"]
-
-    return {
+    out = {
         "files_touched": len(by_file),
         "disk_hashes_verified": len(file_hashes_before),
         "init_ms": init_ms,
-        "overall": summarize(records),
-        "dot": summarize(dot_recs),
-        "path": summarize(path_recs),
+        "overall": masked_bucket["overall"],
+        "dot": masked_bucket["dot"],
+        "path": masked_bucket["path"],
+        "tiers": tiers_payload,
         "server_memory_post_init": mem_post_init,
         "server_memory_post_soak": mem_post_soak,
         "top_misses": misses,
     }
+    if run_realistic:
+        out["realistic_top_misses"] = realistic_misses
+    return out
 
 
-def aggregate_completion(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
+def _aggregate_bucket_list(buckets: list[dict[str, Any]]) -> dict[str, Any]:
     def agg_slice(key: str) -> dict[str, Any]:
-        total = sum(r["metrics"][key]["total"] for r in repo_results)
-        hit_all = sum(r["metrics"][key].get("hit_all", 0) for r in repo_results)
-        hit_5 = sum(r["metrics"][key].get("hit_5", 0) for r in repo_results)
-        hit_1 = sum(r["metrics"][key].get("hit_1", 0) for r in repo_results)
-        mrr_num = sum(r["metrics"][key]["mrr"] * r["metrics"][key]["total"] for r in repo_results)
-        empty_num = sum(
-            r["metrics"][key]["empty_response_rate"] * r["metrics"][key]["total"] for r in repo_results
-        )
+        total = sum(b[key]["total"] for b in buckets)
+        hit_all = sum(b[key].get("hit_all", 0) for b in buckets)
+        hit_5 = sum(b[key].get("hit_5", 0) for b in buckets)
+        hit_1 = sum(b[key].get("hit_1", 0) for b in buckets)
+        mrr_num = sum(b[key]["mrr"] * b[key]["total"] for b in buckets)
+        empty_num = sum(b[key]["empty_response_rate"] * b[key]["total"] for b in buckets)
         return {
             "total": total,
             "hit_all": hit_all,
@@ -901,14 +1244,39 @@ def aggregate_completion(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
             "recall_at_1": round(hit_1 / total, 6) if total else 0.0,
             "mrr": round(mrr_num / total, 6) if total else 0.0,
             "empty_response_rate": round(empty_num / total, 6) if total else 0.0,
-            "max_p95_ms": max((r["metrics"][key]["latency_ms"]["p95"] for r in repo_results), default=0.0),
+            "max_p95_ms": max((b[key]["latency_ms"]["p95"] for b in buckets), default=0.0),
+        }
+
+    return {
+        "overall": agg_slice("overall"),
+        "dot": agg_slice("dot"),
+        "path": agg_slice("path"),
+    }
+
+
+def aggregate_completion(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
+    masked_agg = _aggregate_bucket_list([r["metrics"] for r in repo_results])
+    tiers_agg: dict[str, Any] = {
+        "masked_replacement": masked_agg,
+    }
+    if repo_results and "realistic_typing" in repo_results[0]["metrics"].get("tiers", {}):
+        tiers_agg["realistic_typing"] = _aggregate_bucket_list(
+            [r["metrics"]["tiers"]["realistic_typing"] for r in repo_results]
+        )
+    if repo_results and "prefix_tiers" in repo_results[0]["metrics"].get("tiers", {}):
+        tiers_agg["prefix_tiers"] = {
+            str(k): _aggregate_bucket_list(
+                [r["metrics"]["tiers"]["prefix_tiers"][str(k)] for r in repo_results]
+            )
+            for k in PREFIX_TIER_LENGTHS
         }
 
     return {
         "repos_count": len(repo_results),
-        "overall": agg_slice("overall"),
-        "dot": agg_slice("dot"),
-        "path": agg_slice("path"),
+        "overall": masked_agg["overall"],
+        "dot": masked_agg["dot"],
+        "path": masked_agg["path"],
+        "tiers": tiers_agg,
         "max_server_rss_mb": max(
             (r["metrics"]["server_memory_post_soak"].get("ps_rss_mb", 0.0) for r in repo_results),
             default=0.0,
@@ -939,8 +1307,33 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force-reindex", action="store_true")
     ap.add_argument("--include-examples", action="store_true")
+    ap.add_argument(
+        "--tiers",
+        default="all",
+        help="Evaluation tiers: `all` (default) or comma-separated subset of `masked,realistic,prefix`",
+    )
+    ap.add_argument(
+        "--dump-sites",
+        default=None,
+        help="Optional JSONL path to write per-site rank diagnostics for offline ablation",
+    )
     ap.add_argument("--output", default=None)
     return ap.parse_args()
+
+
+def _parse_tiers_arg(raw: str) -> frozenset[str]:
+    val = (raw or "all").strip().lower()
+    if val == "all":
+        return frozenset({"masked", "realistic", "prefix"})
+    parts = {p.strip() for p in val.split(",") if p.strip()}
+    valid = {"masked", "realistic", "prefix"}
+    bad = parts - valid
+    if bad:
+        sys.exit(f"Invalid --tiers value(s): {sorted(bad)} (expected subset of {sorted(valid)} or `all`)")
+    parts.add("masked")
+    if "prefix" in parts:
+        parts.add("realistic")
+    return frozenset(parts)
 
 
 def main() -> int:
@@ -999,9 +1392,11 @@ def main() -> int:
     if not repo_specs:
         sys.exit("No matching corpus repositories found")
 
+    enabled_tiers = _parse_tiers_arg(args.tiers)
     rsym_ver = subprocess.check_output([args.rsym_bin, "--version"], text=True).strip()
     t_all = time.perf_counter()
     repo_results: list[dict[str, Any]] = []
+    site_dump_rows: list[dict[str, Any]] | None = [] if args.dump_sites else None
 
     for spec in repo_specs:
         name = spec["name"]
@@ -1019,14 +1414,24 @@ def main() -> int:
             f"sampled {len(sites)} sites...",
             flush=True,
         )
-        metrics = run_masked_completion_for_repo(name, path, sites, world_path, args.lsp_bin, all_features=args.all_features)
+        metrics = run_masked_completion_for_repo(
+            name,
+            path,
+            sites,
+            world_path,
+            args.lsp_bin,
+            all_features=args.all_features,
+            enabled_tiers=enabled_tiers,
+            site_dump_rows=site_dump_rows,
+        )
         ov = metrics["overall"]
         dt = metrics["dot"]
         pt = metrics["path"]
         print(
-            f"    Overall: R@All={ov['recall_at_all']*100:.1f}% R@5={ov['recall_at_5']*100:.1f}% "
+            f"    Tier1 (masked)   : R@All={ov['recall_at_all']*100:.1f}% R@5={ov['recall_at_5']*100:.1f}% "
             f"R@1={ov['recall_at_1']*100:.1f}% MRR={ov['mrr']:.3f} P95={ov['latency_ms']['p95']:.1f}ms "
-            f"RSS={metrics['server_memory_post_soak'].get('ps_rss_mb', 0):.1f}MB",
+            f"RSS={metrics['server_memory_post_soak'].get('ps_rss_mb', 0):.1f}MB "
+            f"Phys={metrics['server_memory_post_soak'].get('phys_footprint_mb', 0):.1f}MB",
             flush=True,
         )
         print(
@@ -1039,6 +1444,26 @@ def main() -> int:
             f"R@1={pt['recall_at_1']*100:.1f}% MRR={pt['mrr']:.3f} (n={pt['total']})",
             flush=True,
         )
+        tiers_m = metrics.get("tiers") or {}
+        if "realistic_typing" in tiers_m:
+            rov = tiers_m["realistic_typing"]["overall"]
+            rdt = tiers_m["realistic_typing"]["dot"]
+            rpt = tiers_m["realistic_typing"]["path"]
+            print(
+                f"    Tier2 (realistic): R@All={rov['recall_at_all']*100:.1f}% R@5={rov['recall_at_5']*100:.1f}% "
+                f"R@1={rov['recall_at_1']*100:.1f}% MRR={rov['mrr']:.3f} P95={rov['latency_ms']['p95']:.1f}ms "
+                f"(dot R@1={rdt['recall_at_1']*100:.1f}% MRR={rdt['mrr']:.3f}, "
+                f"path R@1={rpt['recall_at_1']*100:.1f}% MRR={rpt['mrr']:.3f})",
+                flush=True,
+            )
+        if "prefix_tiers" in tiers_m:
+            p_summary = " | ".join(
+                f"p{k}: R@1={tiers_m['prefix_tiers'][str(k)]['overall']['recall_at_1']*100:.1f}% "
+                f"R@5={tiers_m['prefix_tiers'][str(k)]['overall']['recall_at_5']*100:.1f}% "
+                f"MRR={tiers_m['prefix_tiers'][str(k)]['overall']['mrr']:.3f}"
+                for k in PREFIX_TIER_LENGTHS
+            )
+            print(f"    Tier3 (prefix)   : {p_summary}", flush=True)
         repo_results.append(
             {
                 "name": name,
@@ -1050,6 +1475,7 @@ def main() -> int:
             }
         )
 
+    summary = aggregate_completion(repo_results)
     payload = {
         "schema_version": 1,
         "corpus": args.corpus,
@@ -1063,12 +1489,51 @@ def main() -> int:
             "seed": args.seed,
             "samples_per_repo": args.samples,
             "mask_mode": "zero_prefix_full_mask",
+            "tiers": sorted(enabled_tiers),
             "include_examples": args.include_examples,
         },
         "elapsed_sec": round(time.perf_counter() - t_all, 2),
-        "summary": aggregate_completion(repo_results),
+        "summary": summary,
         "repos": repo_results,
     }
+
+    print("\n=== Aggregate Summary ===", flush=True)
+    t1 = summary["tiers"]["masked_replacement"]
+    print(
+        f"  Tier 1 (masked_replacement): Overall R@All={t1['overall']['recall_at_all']*100:.1f}% "
+        f"R@5={t1['overall']['recall_at_5']*100:.1f}% R@1={t1['overall']['recall_at_1']*100:.1f}% "
+        f"MRR={t1['overall']['mrr']:.3f} maxP95={t1['overall']['max_p95_ms']:.1f}ms "
+        f"(dot R@1={t1['dot']['recall_at_1']*100:.1f}% MRR={t1['dot']['mrr']:.3f}, "
+        f"path R@1={t1['path']['recall_at_1']*100:.1f}% MRR={t1['path']['mrr']:.3f})",
+        flush=True,
+    )
+    if "realistic_typing" in summary["tiers"]:
+        t2 = summary["tiers"]["realistic_typing"]
+        print(
+            f"  Tier 2 (realistic_typing)  : Overall R@All={t2['overall']['recall_at_all']*100:.1f}% "
+            f"R@5={t2['overall']['recall_at_5']*100:.1f}% R@1={t2['overall']['recall_at_1']*100:.1f}% "
+            f"MRR={t2['overall']['mrr']:.3f} maxP95={t2['overall']['max_p95_ms']:.1f}ms "
+            f"(dot R@1={t2['dot']['recall_at_1']*100:.1f}% MRR={t2['dot']['mrr']:.3f}, "
+            f"path R@1={t2['path']['recall_at_1']*100:.1f}% MRR={t2['path']['mrr']:.3f})",
+            flush=True,
+        )
+    if "prefix_tiers" in summary["tiers"]:
+        for k in PREFIX_TIER_LENGTHS:
+            pk = summary["tiers"]["prefix_tiers"][str(k)]
+            print(
+                f"  Tier 3 (prefix={k})          : Overall R@1={pk['overall']['recall_at_1']*100:.1f}% "
+                f"R@5={pk['overall']['recall_at_5']*100:.1f}% MRR={pk['overall']['mrr']:.3f} "
+                f"(dot R@1={pk['dot']['recall_at_1']*100:.1f}% MRR={pk['dot']['mrr']:.3f}, "
+                f"path R@1={pk['path']['recall_at_1']*100:.1f}% MRR={pk['path']['mrr']:.3f})",
+                flush=True,
+            )
+
+    if args.dump_sites and site_dump_rows is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(args.dump_sites)), exist_ok=True)
+        with open(args.dump_sites, "w", encoding="utf-8") as df:
+            for row in site_dump_rows:
+                df.write(json.dumps(row) + "\n")
+        print(f"Wrote {len(site_dump_rows)} per-site diagnostic rows to {args.dump_sites}", flush=True)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as f:

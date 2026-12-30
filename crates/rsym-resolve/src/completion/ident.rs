@@ -383,22 +383,17 @@ impl NavEngine {
                                 let ltxt =
                                     tree.node_text(src, ln).trim().trim_end_matches(':').trim();
                                 if ltxt.starts_with('\'') && seen_lbl.insert(ltxt.to_owned()) {
-                                    lbl_items.push(CompletionCandidate {
-                                        label: ltxt.to_owned(),
-                                        kind: "keyword".to_owned(),
-                                        detail: None,
-                                        label_detail: None,
-                                        insert_snippet: None,
-                                        sort_tier: 0,
-                                        def_id: None,
-                                        needs_import: false,
-                                        text_edit: Some(CompletionTextEdit {
-                                            byte_start: quote_pos as u32,
-                                            byte_end: byte_offset,
-                                            new_text: ltxt.to_owned(),
-                                            is_snippet: false,
-                                        }),
-                                    });
+                                    lbl_items.push(make_edit_candidate(
+                                        ltxt.to_owned(),
+                                        "keyword",
+                                        None,
+                                        None,
+                                        0,
+                                        quote_pos as u32,
+                                        byte_offset,
+                                        ltxt.to_owned(),
+                                        false,
+                                    ));
                                 }
                             }
                         }
@@ -474,20 +469,17 @@ impl NavEngine {
             for dep in self.world.crate_deps(crate_id) {
                 let ename = self.world.str_at(dep.extern_name_off);
                 if !ename.is_empty() && seen_names.insert(ename.to_owned()) {
-                    items.push(CompletionCandidate {
-                        label: ename.to_owned(),
-                        kind: "mod".to_owned(),
-                        detail: None,
-                        label_detail: None,
-                        insert_snippet: None,
-                        sort_tier: 0,
-                        def_id: Some(GlobalDefId {
+                    items.push(make_candidate(
+                        ename.to_owned(),
+                        "mod",
+                        None,
+                        None,
+                        0,
+                        Some(GlobalDefId {
                             crate_id: dep.to_crate,
                             local_def: MOD_ROOT,
                         }),
-                        needs_import: false,
-                        text_edit: None,
-                    });
+                    ));
                 }
             }
             // Same-module submodules & enums (overlay + shard).
@@ -541,20 +533,17 @@ impl NavEngine {
                         if matches!(dk, DefKind::Module | DefKind::Enum)
                             && seen_names.insert(name.to_owned())
                         {
-                            items.push(CompletionCandidate {
-                                label: name.to_owned(),
-                                kind: dk.as_str().to_owned(),
-                                detail: None,
-                                label_detail: None,
-                                insert_snippet: None,
-                                sort_tier: 0,
-                                def_id: Some(GlobalDefId {
+                            items.push(make_candidate(
+                                name.to_owned(),
+                                dk.as_str(),
+                                None,
+                                None,
+                                0,
+                                Some(GlobalDefId {
                                     crate_id,
                                     local_def: ldef,
                                 }),
-                                needs_import: false,
-                                text_edit: None,
-                            });
+                            ));
                         }
                     }
                 }
@@ -916,22 +905,17 @@ impl NavEngine {
                         .unwrap_type_alias_with_overlay(gid, 0, overlay);
                     if self.type_implements_default(u, overlay) {
                         if seen_names.insert("..Default::default()".to_owned()) {
-                            items.push(CompletionCandidate {
-                                label: "..Default::default()".to_owned(),
-                                kind: "field".to_owned(),
-                                detail: Some("..Default::default()".to_owned()),
-                                label_detail: None,
-                                insert_snippet: None,
-                                sort_tier: 0,
-                                def_id: None,
-                                needs_import: false,
-                                text_edit: Some(CompletionTextEdit {
-                                    byte_start: (dp - 2) as u32,
-                                    byte_end: byte_offset,
-                                    new_text: "..Default::default()".to_owned(),
-                                    is_snippet: false,
-                                }),
-                            });
+                            items.push(make_edit_candidate(
+                                "..Default::default()".to_owned(),
+                                "field",
+                                Some("..Default::default()".to_owned()),
+                                None,
+                                0,
+                                (dp - 2) as u32,
+                                byte_offset,
+                                "..Default::default()".to_owned(),
+                                false,
+                            ));
                         }
                         if let Some(sinfo) = self.resolver.def_info(u, overlay) {
                             let sname = strip_raw_ident(&sinfo.name);
@@ -1336,20 +1320,17 @@ impl NavEngine {
             for dep in self.world.crate_deps(crate_id) {
                 let ename = self.world.str_at(dep.extern_name_off);
                 if !ename.is_empty() && seen_names.insert(ename.to_owned()) {
-                    items.push(CompletionCandidate {
-                        label: ename.to_owned(),
-                        kind: "mod".to_owned(),
-                        detail: None,
-                        label_detail: None,
-                        insert_snippet: None,
-                        sort_tier: 1,
-                        def_id: Some(GlobalDefId {
+                    items.push(make_candidate(
+                        ename.to_owned(),
+                        "mod",
+                        None,
+                        None,
+                        1,
+                        Some(GlobalDefId {
                             crate_id: dep.to_crate,
                             local_def: MOD_ROOT,
                         }),
-                        needs_import: false,
-                        text_edit: None,
-                    });
+                    ));
                 }
             }
             // Standard Rust prelude items (`Result`, `Option`, `Ok`, `Err`, `Default`, `Fn`,
@@ -1587,17 +1568,15 @@ impl NavEngine {
                         &d.signature,
                         before_win,
                     );
-                    items.push(CompletionCandidate {
+                    items.push(make_candidate_parts(
                         label,
-                        kind: d.kind.as_str().to_owned(),
-                        detail: Some(self.world.crate_name(crate_id).to_owned()),
+                        d.kind.as_str(),
+                        Some(self.world.crate_name(crate_id).to_owned()),
                         label_detail,
                         insert_snippet,
-                        sort_tier: 1,
-                        def_id: Some(gid),
-                        needs_import: false,
-                        text_edit: None,
-                    });
+                        1,
+                        Some(gid),
+                    ));
                 }
             }
             for (imp_idx, (imp_inline, imp)) in of.imports.iter().enumerate() {
@@ -1813,17 +1792,15 @@ impl NavEngine {
                                 sig_str,
                                 before_win_owned.as_deref(),
                             );
-                        items.push(CompletionCandidate {
+                        items.push(make_candidate_parts(
                             label,
-                            kind: kind.as_str().to_owned(),
-                            detail: Some(self.world.crate_name(crate_id).to_owned()),
+                            kind.as_str(),
+                            Some(self.world.crate_name(crate_id).to_owned()),
                             label_detail,
                             insert_snippet,
-                            sort_tier: 1,
-                            def_id: Some(gid),
-                            needs_import: false,
-                            text_edit: None,
-                        });
+                            1,
+                            Some(gid),
+                        ));
                     }
                 }
             }
@@ -2648,17 +2625,14 @@ impl NavEngine {
                                     if ft.head_name() == Some(exp_head.as_str()) {
                                         let expr_lbl = format!("{self_head}::{cname}.{fidx}");
                                         if seen_names.insert(expr_lbl.clone()) {
-                                            items.push(CompletionCandidate {
-                                                label: expr_lbl,
-                                                kind: "snippet".to_owned(),
-                                                detail: Some(exp_head.clone()),
-                                                label_detail: Some(exp_head.clone()),
-                                                insert_snippet: None,
-                                                sort_tier: 2,
-                                                def_id: None,
-                                                needs_import: false,
-                                                text_edit: None,
-                                            });
+                                            items.push(make_candidate(
+                                                expr_lbl,
+                                                "snippet",
+                                                Some(exp_head.clone()),
+                                                None,
+                                                2,
+                                                None,
+                                            ));
                                         }
                                     }
                                 }
@@ -3469,17 +3443,15 @@ impl NavEngine {
         {
             seen_defs.insert(g);
         }
-        items.push(CompletionCandidate {
-            label: local_name.to_owned(),
-            kind: kind_str,
-            detail: resolved.map(|g| self.world.crate_name(g.crate_id).to_owned()),
+        items.push(make_candidate_parts(
+            local_name.to_owned(),
+            &kind_str,
+            resolved.map(|g| self.world.crate_name(g.crate_id).to_owned()),
             label_detail,
             insert_snippet,
-            sort_tier: 1,
-            def_id: resolved,
-            needs_import: false,
-            text_edit: None,
-        });
+            1,
+            resolved,
+        ));
     }
 
     fn try_build_fst_ident_candidate(

@@ -1297,17 +1297,15 @@ pub(super) fn make_candidate(
     sort_tier: u8,
     def_id: Option<GlobalDefId>,
 ) -> CompletionCandidate {
-    CompletionCandidate {
+    make_candidate_parts(
         label,
-        kind: kind.to_owned(),
-        detail: detail.clone(),
-        label_detail: detail,
+        kind,
+        detail.clone(),
+        detail,
         insert_snippet,
         sort_tier,
         def_id,
-        needs_import: false,
-        text_edit: None,
-    }
+    )
 }
 
 /// Construct a non-import `CompletionCandidate` with distinct `detail` and `label_detail`.
@@ -1334,6 +1332,54 @@ pub(super) fn make_candidate_parts(
     }
 }
 
+/// Construct an auto-import (`needs_import = true`) `CompletionCandidate`.
+#[inline]
+pub(super) fn make_import_candidate(
+    label: String,
+    kind: &str,
+    detail: Option<String>,
+    label_detail: Option<String>,
+    insert_snippet: Option<String>,
+    sort_tier: u8,
+    def_id: Option<GlobalDefId>,
+) -> CompletionCandidate {
+    let mut c = make_candidate_parts(
+        label,
+        kind,
+        detail,
+        label_detail,
+        insert_snippet,
+        sort_tier,
+        def_id,
+    );
+    c.needs_import = true;
+    c
+}
+
+/// Construct a `CompletionCandidate` carrying an explicit `CompletionTextEdit`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_edit_candidate(
+    label: String,
+    kind: &str,
+    detail: Option<String>,
+    label_detail: Option<String>,
+    sort_tier: u8,
+    byte_start: u32,
+    byte_end: u32,
+    new_text: String,
+    is_snippet: bool,
+) -> CompletionCandidate {
+    let mut c = make_candidate_parts(label, kind, detail, label_detail, None, sort_tier, None);
+    c.text_edit = Some(CompletionTextEdit {
+        byte_start,
+        byte_end,
+        new_text,
+        is_snippet,
+    });
+    c
+}
+
 /// Construct a keyword `CompletionCandidate`.
 #[inline]
 pub(super) fn kw_candidate(
@@ -1341,15 +1387,13 @@ pub(super) fn kw_candidate(
     insert_snippet: Option<String>,
     sort_tier: u8,
 ) -> CompletionCandidate {
-    CompletionCandidate {
-        label: kw.to_owned(),
-        kind: "keyword".to_owned(),
-        detail: None,
-        label_detail: None,
+    make_candidate_parts(
+        kw.to_owned(),
+        "keyword",
+        None,
+        None,
         insert_snippet,
         sort_tier,
-        def_id: None,
-        needs_import: false,
-        text_edit: None,
-    }
+        None,
+    )
 }

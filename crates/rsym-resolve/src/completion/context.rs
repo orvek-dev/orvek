@@ -11,6 +11,88 @@ pub(super) struct ExistingSuffix {
     pub(super) has_record_brace: bool,
 }
 
+/// Walk `pos` backward over ASCII whitespace.
+#[inline]
+pub(super) fn skip_ws_back(bytes: &[u8], pos: &mut usize) {
+    while *pos > 0 && bytes[*pos - 1].is_ascii_whitespace() {
+        *pos -= 1;
+    }
+}
+
+/// If `bytes[*pos - 1] == close`, walk `*pos` backward past the balanced `open..close` pair
+/// (within `max_scan` bytes) leaving `*pos` at the opening byte and returning `true`.
+#[inline]
+pub(super) fn skip_delim_back(
+    bytes: &[u8],
+    pos: &mut usize,
+    open: u8,
+    close: u8,
+    max_scan: usize,
+) -> bool {
+    if *pos == 0 || bytes[*pos - 1] != close {
+        return false;
+    }
+    let mut p = *pos - 1;
+    let mut depth = 1i32;
+    let floor = p.saturating_sub(max_scan);
+    while p > floor && depth > 0 {
+        p -= 1;
+        if bytes[p] == close {
+            depth += 1;
+        } else if bytes[p] == open {
+            depth -= 1;
+        }
+    }
+    if depth == 0 {
+        *pos = p;
+        true
+    } else {
+        false
+    }
+}
+
+/// Return `(byte_start, byte_end)` of the first direct child token of `nid` matching `kind`.
+#[inline]
+pub(super) fn find_node_tok_span(
+    tree: &crate::syntax_tree::SyntaxTree,
+    nid: u32,
+    kind: rsym_parser::SyntaxKind,
+) -> Option<(u32, u32)> {
+    tree.nodes[nid as usize].children.iter().find_map(|c| {
+        if let crate::syntax_tree::Child::Tok(tid) = *c
+            && tree.tokens[tid as usize].kind == kind
+        {
+            let t = &tree.tokens[tid as usize];
+            Some((t.byte_start, t.byte_end))
+        } else {
+            None
+        }
+    })
+}
+
+/// Walk `pos` backward past a `::`-qualified path (with optional balanced `<...>` generics).
+#[inline]
+fn skip_path_with_generics_back(bytes: &[u8], pos: &mut usize) {
+    let mut angle = 0i32;
+    while *pos > 0 {
+        let b = bytes[*pos - 1];
+        if b == b'>' {
+            if *pos >= 2 && bytes[*pos - 2] == b'-' {
+                break;
+            }
+            angle += 1;
+            *pos -= 1;
+        } else if b == b'<' && angle > 0 {
+            angle -= 1;
+            *pos -= 1;
+        } else if angle > 0 || is_ident_byte(b) || b == b':' || b == b'#' {
+            *pos -= 1;
+        } else {
+            break;
+        }
+    }
+}
+
 /// Skip whitespace and comments with a bounded byte budget so malformed/huge comments never cause
 /// unbounded scans. Returns `(saw_newline, started_multiline_block_comment_on_same_line)`.
 pub(super) fn skip_ws_and_comments_bounded(
@@ -143,36 +225,10 @@ pub(super) fn looks_like_record_brace_block(src: &str, brace_pos: usize) -> bool
             }
         }
         let first_ident = &src[id_start..k];
-        if matches!(
+        if in_word_list(
             first_ident,
-            "let"
-                | "return"
-                | "if"
-                | "else"
-                | "while"
-                | "for"
-                | "loop"
-                | "match"
-                | "fn"
-                | "struct"
-                | "enum"
-                | "union"
-                | "impl"
-                | "mod"
-                | "use"
-                | "const"
-                | "static"
-                | "trait"
-                | "type"
-                | "break"
-                | "continue"
-                | "unsafe"
-                | "async"
-                | "pub"
-                | "extern"
-                | "move"
-                | "where"
-                | "in"
+            "let return if else while for loop match fn struct enum union impl mod use const \
+             static trait type break continue unsafe async pub extern move where in",
         ) {
             return false;
         }
@@ -182,45 +238,28 @@ pub(super) fn looks_like_record_brace_block(src: &str, brace_pos: usize) -> bool
             return false;
         }
         let next = bytes[k];
-        let is_single_colon = next == b':' && bytes.get(k + 1) != Some(&b':');
-        if !is_single_colon && next != b',' && next != b'}' {
+        if !(next == b':' && bytes.get(k + 1) != Some(&b':')) && next != b',' && next != b'}' {
             return false;
         }
     }
 
     // 2. Scan inside `{ ... }` up to 1024 bytes: reject any top-level `;` (statement block).
     let mut i = brace_pos + 1;
-    let mut brace_d = 1i32;
-    let mut paren_d = 0i32;
-    let mut brack_d = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
+    let (mut brace_d, mut paren_d, mut brack_d) = (1i32, 0i32, 0i32);
     while i < limit && brace_d > 0 {
-        let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(next) = crate::text_scan::skip_rust_comment(&bytes[..limit], i) {
+        if let Some(next) =
+            crate::text_scan::skip_rust_comment_or_string_no_char(&bytes[..limit], i)
+        {
             i = next;
             continue;
         }
-        match b {
-            b'"' => in_str = true,
+        match bytes[i] {
             b'{' => brace_d += 1,
             b'}' => brace_d -= 1,
             b'(' => paren_d += 1,
             b')' => paren_d = (paren_d - 1).max(0),
             b'[' => brack_d += 1,
             b']' => brack_d = (brack_d - 1).max(0),
-            // A top-level `;` inside `{ ... }` indicates a statement block, not record fields.
             b';' if brace_d == 1 && paren_d == 0 && brack_d == 0 => return false,
             _ => {}
         }
@@ -719,17 +758,12 @@ pub(super) fn in_use_statement(src: &str, byte_offset: u32) -> bool {
     let end = (byte_offset as usize).min(bytes.len());
     let is_use_tree_open_brace = |open_pos: usize| -> bool {
         let mut p = open_pos;
-        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-            p -= 1;
-        }
+        skip_ws_back(bytes, &mut p);
         if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
             return true;
         }
-        // `use {$0};`
         let we = p;
-        while p > 0 && is_ident_byte(bytes[p - 1]) {
-            p -= 1;
-        }
+        p = walk_back_rust_ident(src, we);
         &src[p..we] == "use" && (p == 0 || !is_ident_byte(bytes[p - 1]))
     };
 
@@ -744,24 +778,8 @@ pub(super) fn in_use_statement(src: &str, byte_offset: u32) -> bool {
             b'}' => {
                 // Only cross a balanced `{ ... }` group if it's a sibling `use` tree group
                 // (e.g. `use foo::{a::{b}, $0}`), NOT a preceding item body (`mod foo {}`).
-                let mut depth = 1i32;
-                let mut j = i;
-                let mut matched_open = None;
-                while j > 0 {
-                    j -= 1;
-                    match bytes[j] {
-                        b'}' => depth += 1,
-                        b'{' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                matched_open = Some(j);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(open_p) = matched_open
+                let mut open_p = i + 1;
+                if skip_delim_back(bytes, &mut open_p, b'{', b'}', i + 1)
                     && is_use_tree_open_brace(open_p)
                 {
                     i = open_p;
@@ -800,6 +818,49 @@ pub(super) fn in_use_statement(src: &str, byte_offset: u32) -> bool {
         || rest.starts_with("use{")
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum FirstArgKind {
+    #[default]
+    None,
+    Closure,
+    FnPath,
+    AsyncBlock,
+    Range,
+    StringLit,
+    CharLit,
+    IntLit,
+    BoolLit,
+    RefMut,
+    Ref,
+    OtherExpr,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum CallbackExpectedRet {
+    #[default]
+    None,
+    Any,
+    Bool,
+    OptionOrResult,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum TypePosRole {
+    #[default]
+    None,
+    FnRetTopLevel,
+    ResultOkArg,
+    ResultErrArg,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct EnclosingRecordFieldCtx {
+    pub(super) struct_path_segs: Vec<String>,
+    pub(super) is_global: bool,
+    pub(super) field_name: String,
+    pub(super) wrapper_ctor: Option<&'static str>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct EnclosingCallArgCtx {
     pub(super) call_nid: Option<u32>,
@@ -812,10 +873,12 @@ pub(super) struct EnclosingCallArgCtx {
 pub(super) struct CompletionSiteCtx {
     pub(super) followed_by_open_paren: bool,
     pub(super) followed_by_open_brace: bool,
+    pub(super) followed_by_open_angle: bool,
     pub(super) is_call_followed: bool,
     pub(super) call_arg_count: Option<usize>,
     pub(super) call_first_arg_is_closure: bool,
     pub(super) call_first_arg_is_range: bool,
+    pub(super) first_arg_kind: FirstArgKind,
     pub(super) followed_by_colons: bool,
     pub(super) followed_path_seg: Option<String>,
     pub(super) followed_by_dot_or_try: bool,
@@ -823,6 +886,7 @@ pub(super) struct CompletionSiteCtx {
     pub(super) followed_chain_method: Option<String>,
     pub(super) followed_by_assign: bool,
     pub(super) in_unsafe_block: bool,
+    pub(super) in_unsafe_expr_block: bool,
     pub(super) wants_bool: bool,
     pub(super) wants_iter: bool,
     pub(super) wants_iter_tuple: bool,
@@ -830,8 +894,11 @@ pub(super) struct CompletionSiteCtx {
     pub(super) wants_option_or_result: bool,
     pub(super) is_stmt_expr: bool,
     pub(super) is_value_expr: bool,
+    pub(super) is_match_scrutinee: bool,
     pub(super) is_callback_arg: bool,
+    pub(super) callback_expected_ret: CallbackExpectedRet,
     pub(super) is_strict_type_pos: bool,
+    pub(super) type_pos_role: TypePosRole,
     pub(super) is_missing_ret_arrow: bool,
     pub(super) ret_arrow_insert_byte: u32,
     pub(super) ret_arrow_needs_leading_space: bool,
@@ -844,10 +911,32 @@ pub(super) struct CompletionSiteCtx {
     pub(super) expected_ty_head: Option<String>,
     pub(super) expected_ty: Option<crate::sig::TypeExpr>,
     pub(super) enclosing_call_arg: Option<EnclosingCallArgCtx>,
+    pub(super) enclosing_record_field: Option<EnclosingRecordFieldCtx>,
+    pub(super) assign_lhs_local: Option<String>,
     pub(super) expected_name: Option<String>,
+    pub(super) expected_name_is_call_param: bool,
+    pub(super) eq_lhs_member: Option<String>,
+    pub(super) receiver_base_ident: Option<String>,
     pub(super) enclosing_fn_name: Option<String>,
+    pub(super) let_binding_name: Option<String>,
     pub(super) call_arg_words: Vec<String>,
     pub(super) match_arm_pat_words: Vec<String>,
+    pub(super) match_arm_exact_norm: Option<String>,
+    pub(super) prior_match_arm_variants: Vec<String>,
+    pub(super) last_prior_match_arm_variant: Option<String>,
+}
+
+impl CompletionSiteCtx {
+    #[inline]
+    pub(super) fn set_expected_ty(&mut self, te: crate::sig::TypeExpr) {
+        if let Some(h) = te.head_name()
+            && !h.is_empty()
+            && h != "_"
+        {
+            self.expected_ty_head = Some(h.to_owned());
+        }
+        self.expected_ty = Some(te);
+    }
 }
 
 /// Detect `impl <Trait> for <Type>` trait-header position (both `impl $0 for Bar {}` and
@@ -906,48 +995,13 @@ pub(super) fn is_impl_trait_for_header(
     // 2. Fallback lexical check for incomplete `impl outer::$0 for Bar { }` when parser emits ERROR.
     let bytes = src.as_bytes();
     let mut i = (prefix_start as usize).min(bytes.len());
-    let mut angle = 0i32;
-    while i > 0 {
-        let b = bytes[i - 1];
-        if b == b'>' {
-            angle += 1;
-            i -= 1;
-        } else if b == b'<' && angle > 0 {
-            angle -= 1;
-            i -= 1;
-        } else if angle > 0 || is_ident_byte(b) || b == b':' || b == b'#' {
-            i -= 1;
-        } else {
-            break;
-        }
-    }
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
-    // Optional generic param list `impl<T> ...`
-    if i > 0 && bytes[i - 1] == b'>' {
-        let mut d = 0i32;
-        while i > 0 {
-            i -= 1;
-            match bytes[i] {
-                b'>' => d += 1,
-                b'<' => {
-                    d -= 1;
-                    if d == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-            i -= 1;
-        }
+    skip_path_with_generics_back(bytes, &mut i);
+    skip_ws_back(bytes, &mut i);
+    if skip_delim_back(bytes, &mut i, b'<', b'>', usize::MAX) {
+        skip_ws_back(bytes, &mut i);
     }
     let kw_end = i;
-    while i > 0 && is_ident_byte(bytes[i - 1]) {
-        i -= 1;
-    }
+    i = walk_back_rust_ident(src, kw_end);
     if &src[i..kw_end] == "impl" {
         // Check forward before `{` or `;` for keyword `for`.
         let after_start = (byte_offset as usize).min(bytes.len());
@@ -984,34 +1038,20 @@ pub(super) fn count_call_args_at_paren(src: &str, open_paren: usize) -> Option<u
     }
     let limit = (open_paren + 2048).min(bytes.len());
     let mut i = open_paren + 1;
-    let mut paren = 1i32;
-    let mut brace = 0i32;
-    let mut brack = 0i32;
-    let mut angle = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut has_non_ws = false;
-    let mut commas = 0usize;
-    let mut last_was_comma = false;
+    let (mut paren, mut brace, mut brack, mut angle) = (1i32, 0i32, 0i32, 0i32);
+    let (mut has_non_ws, mut commas, mut last_was_comma) = (false, 0usize, false);
     while i < limit && paren > 0 {
-        let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => {
-                in_str = true;
+        if let Some(next) =
+            crate::text_scan::skip_rust_comment_or_string_no_char(&bytes[..limit], i)
+        {
+            if bytes[i] == b'"' {
                 has_non_ws = true;
                 last_was_comma = false;
             }
+            i = next;
+            continue;
+        }
+        match bytes[i] {
             b'(' => {
                 paren += 1;
                 has_non_ws = true;
@@ -1040,14 +1080,12 @@ pub(super) fn count_call_args_at_paren(src: &str, open_paren: usize) -> Option<u
                 has_non_ws = true;
                 last_was_comma = false;
             }
-            b'>' if paren == 1 && brace == 0 && brack == 0 && angle > 0 => {
-                angle -= 1;
-            }
+            b'>' if paren == 1 && brace == 0 && brack == 0 && angle > 0 => angle -= 1,
             b',' if paren == 1 && brace == 0 && brack == 0 && angle == 0 => {
                 commas += 1;
                 last_was_comma = true;
             }
-            _ if !b.is_ascii_whitespace() => {
+            b if !b.is_ascii_whitespace() => {
                 has_non_ws = true;
                 last_was_comma = false;
             }
@@ -1103,8 +1141,9 @@ pub(super) fn analyze_site_context(
             if same_line_paren {
                 ctx.call_arg_count = count_call_args_at_paren(src, rhs);
                 ctx.call_arg_words = extract_call_arg_words(src, rhs);
-                ctx.call_first_arg_is_closure = call_first_arg_starts_with_closure(src, rhs);
-                ctx.call_first_arg_is_range = call_first_arg_has_range(src, rhs);
+                ctx.first_arg_kind = classify_first_call_arg(src, rhs);
+                ctx.call_first_arg_is_closure = ctx.first_arg_kind == FirstArgKind::Closure;
+                ctx.call_first_arg_is_range = ctx.first_arg_kind == FirstArgKind::Range;
             }
             // Look past matching `)` for chained `.method` or `?`.
             if let Some(close) = find_matching_delim_fwd(bytes, rhs, b'(', b')', 2048) {
@@ -1129,7 +1168,13 @@ pub(super) fn analyze_site_context(
                 }
             }
         } else if bytes[rhs] == b'{' {
-            ctx.followed_by_open_brace = true;
+            ctx.followed_by_open_brace = looks_like_record_brace_block(src, rhs);
+        } else if bytes[rhs] == b'<'
+            && !is_dot
+            && !in_use
+            && bytes.get(rhs + 1).is_none_or(|&b| b != b'=' && b != b'<')
+        {
+            ctx.followed_by_open_angle = true;
         } else if rhs + 2 <= bytes.len() && bytes[rhs] == b':' && bytes[rhs + 1] == b':' {
             let mut tf = rhs + 2;
             skip_ws_and_comments_bounded(bytes, &mut tf, true, 128);
@@ -1182,13 +1227,9 @@ pub(super) fn analyze_site_context(
     // 2. Check `use ... as $0` rename position.
     if in_use {
         let mut p = (prefix_start as usize).min(bytes.len());
-        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-            p -= 1;
-        }
+        skip_ws_back(bytes, &mut p);
         let we = p;
-        while p > 0 && is_ident_byte(bytes[p - 1]) {
-            p -= 1;
-        }
+        p = walk_back_rust_ident(src, we);
         if &src[p..we] == "as" && (p == 0 || !is_ident_byte(bytes[p - 1])) {
             ctx.is_use_as_rename = true;
         }
@@ -1231,18 +1272,43 @@ pub(super) fn analyze_site_context(
 
     if let Some(tok_id) = anchor_tok {
         let ancestors = tree.ancestors(tree.tokens[tok_id as usize].parent);
-        // Check unsafe block/fn enclosing context.
+        // Check unsafe block/fn enclosing context and control-flow headers (`if`/`while`/`for`/`match`).
         for &anc in &ancestors {
             let k = tree.nodes[anc as usize].kind;
             if matches!(k, SyntaxKind::BLOCK_EXPR | SyntaxKind::FN) {
                 let txt = tree.node_text(src, anc).trim_start();
-                if txt.starts_with("unsafe ")
-                    || txt.starts_with("unsafe{")
-                    || txt.contains(" unsafe fn ")
-                {
+                if txt.starts_with("unsafe ") || txt.starts_with("unsafe{") {
+                    ctx.in_unsafe_block = true;
+                    if k == SyntaxKind::BLOCK_EXPR {
+                        ctx.in_unsafe_expr_block = true;
+                    }
+                    break;
+                }
+                if txt.contains(" unsafe fn ") {
                     ctx.in_unsafe_block = true;
                     break;
                 }
+            }
+        }
+        // Clear `followed_by_open_brace` whenever cursor sits in an `if`/`while`/`for`/`match`
+        // header before its body `{`, and detect `match` scrutinee position!
+        for &anc in &ancestors {
+            let k = tree.nodes[anc as usize].kind;
+            if matches!(k, SyntaxKind::BLOCK_EXPR | SyntaxKind::MATCH_ARM_LIST) {
+                break;
+            }
+            match k {
+                SyntaxKind::IF_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::FOR_EXPR => {
+                    ctx.followed_by_open_brace = false;
+                    break;
+                }
+                SyntaxKind::MATCH_EXPR => {
+                    ctx.followed_by_open_brace = false;
+                    ctx.is_match_scrutinee = true;
+                    ctx.is_value_expr = true;
+                    break;
+                }
+                _ => {}
             }
         }
 
@@ -1278,24 +1344,18 @@ pub(super) fn analyze_site_context(
             // Fallback lexical check for incomplete item declaration (`struct Str$0`, `enum Foo { Barba$0() }`).
             if at_ident_end && !ctx.is_decl_name {
                 let mut p = (prefix_start as usize).min(bytes.len());
-                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                    p -= 1;
-                }
+                skip_ws_back(bytes, &mut p);
                 let we = p;
-                while p > 0 && is_ident_byte(bytes[p - 1]) {
-                    p -= 1;
-                }
-                let prev_w = &src[p..we];
-                if matches!(prev_w, "struct" | "enum" | "union" | "trait" | "mod" | "fn")
-                    && (p == 0 || !is_ident_byte(bytes[p - 1]))
-                {
-                    // Make sure this isn't inside an `enum` tuple variant type like `Barba(Barba$0)`.
-                    if !ancestors
+                p = walk_back_rust_ident(src, we);
+                if matches!(
+                    &src[p..we],
+                    "struct" | "enum" | "union" | "trait" | "mod" | "fn"
+                ) && (p == 0 || !is_ident_byte(bytes[p - 1]))
+                    && !ancestors
                         .iter()
                         .any(|&a| tree.nodes[a as usize].kind == SyntaxKind::TUPLE_FIELD_LIST)
-                    {
-                        ctx.is_decl_name = true;
-                    }
+                {
+                    ctx.is_decl_name = true;
                 }
             }
             // Detect direct slot inside `trait Foo { som$0 }` or `impl Foo { som$0 }` (`ASSOC_ITEM_LIST`).
@@ -1372,38 +1432,17 @@ pub(super) fn analyze_site_context(
                     }
                     SyntaxKind::PARAM => {
                         // Inside `fn f(x: $0)` (after `:`) is type pos; before `:` is pattern pos!
-                        if let Some(colon) =
-                            tree.nodes[anc as usize].children.iter().find_map(|c| {
-                                if let crate::syntax_tree::Child::Tok(tid) = *c {
-                                    (tree.tokens[tid as usize].kind == SyntaxKind::COLON)
-                                        .then_some(tree.tokens[tid as usize].byte_end)
-                                } else {
-                                    None
-                                }
-                            })
-                            && byte_offset >= colon
+                        if find_node_tok_span(tree, anc, SyntaxKind::COLON)
+                            .is_some_and(|(_, c)| byte_offset >= c)
                         {
                             ctx.is_strict_type_pos = true;
                         }
                         break;
                     }
                     SyntaxKind::LET_STMT | SyntaxKind::CONST | SyntaxKind::STATIC => {
-                        let colon = tree.nodes[anc as usize].children.iter().find_map(|c| {
-                            if let crate::syntax_tree::Child::Tok(tid) = *c {
-                                (tree.tokens[tid as usize].kind == SyntaxKind::COLON)
-                                    .then_some(tree.tokens[tid as usize].byte_end)
-                            } else {
-                                None
-                            }
-                        });
-                        let eq = tree.nodes[anc as usize].children.iter().find_map(|c| {
-                            if let crate::syntax_tree::Child::Tok(tid) = *c {
-                                (tree.tokens[tid as usize].kind == SyntaxKind::EQ)
-                                    .then_some(tree.tokens[tid as usize].byte_start)
-                            } else {
-                                None
-                            }
-                        });
+                        let colon =
+                            find_node_tok_span(tree, anc, SyntaxKind::COLON).map(|(_, e)| e);
+                        let eq = find_node_tok_span(tree, anc, SyntaxKind::EQ).map(|(s, _)| s);
                         if let Some(c) = colon
                             && byte_offset >= c
                             && eq.is_none_or(|e| byte_offset <= e)
@@ -1430,17 +1469,12 @@ pub(super) fn analyze_site_context(
             // (`fn x() u$0`, `fn foo() $0`, `fn foo() foo::$0`, `fn foo()$0`, `identity! { fn foo() u$0 }`).
             if !ctx.is_decl_name && !ctx.is_trait_bound {
                 let mut ret_start = (prefix_start as usize).min(bytes.len());
-                // Walk backward across qualified path prefix (`foo::` / `crate::foo::`) if present.
                 loop {
                     let mut p = ret_start;
-                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
+                    skip_ws_back(bytes, &mut p);
                     if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
                         let mut seg_e = p - 2;
-                        while seg_e > 0 && bytes[seg_e - 1].is_ascii_whitespace() {
-                            seg_e -= 1;
-                        }
+                        skip_ws_back(bytes, &mut seg_e);
                         let seg_s = walk_back_rust_ident(src, seg_e);
                         if seg_s < seg_e {
                             ret_start = seg_s;
@@ -1450,65 +1484,26 @@ pub(super) fn analyze_site_context(
                     break;
                 }
                 let mut rp = ret_start;
-                while rp > 0 && bytes[rp - 1].is_ascii_whitespace() {
-                    rp -= 1;
-                }
-                if rp > 0 && bytes[rp - 1] == b')' && !src[rp..ret_start].contains("->") {
-                    // Find matching `(` for `)` and verify it is preceded by `fn <name>` (optional generics).
-                    let mut depth = 0i32;
-                    let mut lp = None;
-                    for idx in (0..rp).rev() {
-                        match bytes[idx] {
-                            b')' => depth += 1,
-                            b'(' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    lp = Some(idx);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
+                skip_ws_back(bytes, &mut rp);
+                let mut q = rp;
+                if !src[rp..ret_start].contains("->")
+                    && skip_delim_back(bytes, &mut q, b'(', b')', rp)
+                {
+                    skip_ws_back(bytes, &mut q);
+                    if skip_delim_back(bytes, &mut q, b'<', b'>', usize::MAX) {
+                        skip_ws_back(bytes, &mut q);
                     }
-                    if let Some(open_p) = lp {
-                        let mut q = open_p;
-                        while q > 0 && bytes[q - 1].is_ascii_whitespace() {
-                            q -= 1;
-                        }
-                        // Skip optional `<...>` generic param list on `fn foo<T>()`.
-                        if q > 0 && bytes[q - 1] == b'>' {
-                            let mut gd = 0i32;
-                            while q > 0 {
-                                q -= 1;
-                                match bytes[q] {
-                                    b'>' => gd += 1,
-                                    b'<' => {
-                                        gd -= 1;
-                                        if gd == 0 {
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            while q > 0 && bytes[q - 1].is_ascii_whitespace() {
-                                q -= 1;
-                            }
-                        }
-                        let name_s = walk_back_rust_ident(src, q);
-                        if name_s < q {
-                            let mut kw_e = name_s;
-                            while kw_e > 0 && bytes[kw_e - 1].is_ascii_whitespace() {
-                                kw_e -= 1;
-                            }
-                            let kw_s = walk_back_rust_ident(src, kw_e);
-                            if &src[kw_s..kw_e] == "fn" {
-                                ctx.is_strict_type_pos = true;
-                                ctx.is_missing_ret_arrow = true;
-                                ctx.ret_arrow_insert_byte = ret_start as u32;
-                                ctx.ret_arrow_needs_leading_space =
-                                    ret_start > 0 && bytes[ret_start - 1] == b')';
-                            }
+                    let name_s = walk_back_rust_ident(src, q);
+                    if name_s < q {
+                        let mut kw_e = name_s;
+                        skip_ws_back(bytes, &mut kw_e);
+                        let kw_s = walk_back_rust_ident(src, kw_e);
+                        if &src[kw_s..kw_e] == "fn" {
+                            ctx.is_strict_type_pos = true;
+                            ctx.is_missing_ret_arrow = true;
+                            ctx.ret_arrow_insert_byte = ret_start as u32;
+                            ctx.ret_arrow_needs_leading_space =
+                                ret_start > 0 && bytes[ret_start - 1] == b')';
                         }
                     }
                 }
@@ -1521,19 +1516,81 @@ pub(super) fn analyze_site_context(
             ctx.pattern_ctx =
                 classify_pattern_context(tree, src, prefix_start, byte_offset, &ancestors);
         }
+        if !ctx.is_strict_type_pos {
+            ctx.followed_by_open_angle = false;
+        } else if !is_dot && !in_use {
+            // Classify top-level fn return type (`fn f() -> mod::|`) vs `Result<Ok, Err>` generic args.
+            for &anc in &ancestors {
+                let k = tree.nodes[anc as usize].kind;
+                if k == SyntaxKind::GENERIC_ARG_LIST {
+                    let parent = tree.nodes[anc as usize].parent;
+                    let owner_is_result = parent != u32::MAX
+                        && tree.nodes[parent as usize].kind == SyntaxKind::PATH_SEGMENT
+                        && tree.first_ident_tok(parent).is_some_and(|tid| {
+                            strip_raw_ident(tree.tok_text(src, tid)) == "Result"
+                        });
+                    if owner_is_result {
+                        let mut arg_idx = 0usize;
+                        for ch in &tree.nodes[anc as usize].children {
+                            if let crate::syntax_tree::Child::Tok(tid) = *ch
+                                && tree.tokens[tid as usize].kind == SyntaxKind::COMMA
+                                && tree.tokens[tid as usize].byte_end <= prefix_start
+                            {
+                                arg_idx += 1;
+                            }
+                        }
+                        ctx.type_pos_role = match arg_idx {
+                            0 => TypePosRole::ResultOkArg,
+                            1 => TypePosRole::ResultErrArg,
+                            _ => TypePosRole::None,
+                        };
+                    }
+                    break;
+                }
+                if k == SyntaxKind::RET_TYPE {
+                    ctx.type_pos_role = TypePosRole::FnRetTopLevel;
+                    break;
+                }
+                if matches!(
+                    k,
+                    SyntaxKind::TUPLE_TYPE
+                        | SyntaxKind::SLICE_TYPE
+                        | SyntaxKind::ARRAY_TYPE
+                        | SyntaxKind::PARAM
+                        | SyntaxKind::RECORD_FIELD
+                        | SyntaxKind::LET_STMT
+                        | SyntaxKind::BLOCK_EXPR
+                ) {
+                    break;
+                }
+            }
+        }
 
         // 5. Inspect enclosing expression context for semantic ranking (bool / iter / int / stmt / value / expected_ty).
         let expr_start = find_expr_chain_start(src, prefix_start as usize, is_dot);
+        if is_dot {
+            let mut r_end = (prefix_start as usize).min(bytes.len());
+            while r_end > 0 && bytes[r_end - 1].is_ascii_whitespace() {
+                r_end -= 1;
+            }
+            if r_end > 0 && bytes[r_end - 1] == b'.' {
+                let recv_slice = src.get(expr_start..r_end - 1).map(str::trim).unwrap_or("");
+                let base_end = recv_slice
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(recv_slice.len());
+                let base = strip_raw_ident(&recv_slice[..base_end]);
+                if !base.is_empty() && base != "self" && base.bytes().all(is_ident_byte) {
+                    ctx.receiver_base_ident = Some(base.to_owned());
+                }
+            }
+        }
         // Strip leading unary `&`, `&mut`, `*` before `expr_start` for `expected_name` / binding analysis
         // (`let this_value = &params.|;`, `match &self.| {`).
         let mut before_expr = expr_start;
-        while before_expr > 0 && bytes[before_expr - 1].is_ascii_whitespace() {
-            before_expr -= 1;
-        }
+        skip_ws_back(bytes, &mut before_expr);
         let mut before_unary = before_expr;
         for _ in 0..3 {
             if before_unary > 0 && matches!(bytes[before_unary - 1], b'&' | b'*') {
-                // Skip single `&` / `*`, NOT `&&`!
                 if bytes[before_unary - 1] == b'&'
                     && before_unary >= 2
                     && bytes[before_unary - 2] == b'&'
@@ -1541,22 +1598,16 @@ pub(super) fn analyze_site_context(
                     break;
                 }
                 before_unary -= 1;
-                while before_unary > 0 && bytes[before_unary - 1].is_ascii_whitespace() {
-                    before_unary -= 1;
-                }
+                skip_ws_back(bytes, &mut before_unary);
             } else if before_unary >= 3
                 && &bytes[before_unary - 3..before_unary] == b"mut"
                 && (before_unary == 3 || !is_ident_byte(bytes[before_unary - 4]))
             {
                 let mut probe = before_unary - 3;
-                while probe > 0 && bytes[probe - 1].is_ascii_whitespace() {
-                    probe -= 1;
-                }
+                skip_ws_back(bytes, &mut probe);
                 if probe > 0 && bytes[probe - 1] == b'&' {
                     before_unary = probe - 1;
-                    while before_unary > 0 && bytes[before_unary - 1].is_ascii_whitespace() {
-                        before_unary -= 1;
-                    }
+                    skip_ws_back(bytes, &mut before_unary);
                 } else {
                     break;
                 }
@@ -1581,6 +1632,38 @@ pub(super) fn analyze_site_context(
                 ctx.is_value_expr = true;
             } else if pb == b'=' {
                 ctx.is_value_expr = true;
+                if before_unary >= 2 && matches!(bytes[before_unary - 2], b'=' | b'!') {
+                    ctx.wants_bool = false;
+                    let mut lp = before_unary - 2;
+                    skip_ws_back(bytes, &mut lp);
+                    if lp > 0 {
+                        if bytes[lp - 1] == b'"' {
+                            ctx.expected_ty_head = Some("str".to_owned());
+                        } else if bytes[lp - 1].is_ascii_digit() {
+                            ctx.wants_int = true;
+                        } else {
+                            let mut mp = lp;
+                            skip_delim_back(bytes, &mut mp, b'(', b')', 64);
+                            let mend = mp;
+                            let mstart = walk_back_rust_ident(src, mend);
+                            let mword = strip_raw_ident(&src[mstart..mend]);
+                            if !mword.is_empty() {
+                                let mut before_m = mstart;
+                                skip_ws_back(bytes, &mut before_m);
+                                if before_m > 0
+                                    && bytes[before_m - 1] == b'.'
+                                    && !(before_m >= 2 && bytes[before_m - 2] == b'.')
+                                {
+                                    ctx.eq_lhs_member = Some(mword.to_owned());
+                                } else if matches!(mword, "true" | "false") {
+                                    ctx.wants_bool = true;
+                                } else if matches!(mword, "Some" | "None" | "Ok" | "Err") {
+                                    ctx.wants_option_or_result = true;
+                                }
+                            }
+                        }
+                    }
+                }
             } else if matches!(pb, b'(' | b',' | b'[' | b':') {
                 ctx.is_value_expr = true;
                 if pb == b'(' && !ctx.is_call_followed {
@@ -1594,44 +1677,40 @@ pub(super) fn analyze_site_context(
                     let ce = p;
                     let cs = walk_back_rust_ident(src, ce);
                     let callee = strip_raw_ident(&src[cs..ce]);
-                    ctx.is_callback_arg = matches!(
-                        callee,
+                    ctx.callback_expected_ret = match callee {
+                        "any" | "all" | "filter" | "retain" | "take_while" | "skip_while"
+                        | "partition" | "position" | "rposition" | "find" | "rfind"
+                        | "is_some_and" | "is_ok_and" | "is_err_and" | "starts_with"
+                        | "ends_with" | "contains" | "trim_matches" | "trim_start_matches"
+                        | "trim_end_matches" => CallbackExpectedRet::Bool,
+                        "and_then" | "filter_map" | "find_map" | "or_else" => {
+                            CallbackExpectedRet::OptionOrResult
+                        }
                         "map"
-                            | "map_err"
-                            | "and_then"
-                            | "or_else"
-                            | "filter"
-                            | "filter_map"
-                            | "flat_map"
-                            | "for_each"
-                            | "try_for_each"
-                            | "any"
-                            | "all"
-                            | "find"
-                            | "find_map"
-                            | "rfind"
-                            | "inspect"
-                            | "unwrap_or_else"
-                            | "ok_or_else"
-                            | "map_or_else"
-                            | "sort_by_key"
-                            | "min_by_key"
-                            | "max_by_key"
-                            | "position"
-                            | "rposition"
-                            | "contains"
-                            | "trim_matches"
-                            | "trim_start_matches"
-                            | "trim_end_matches"
-                            | "split"
-                            | "rsplit"
-                            | "matches"
-                            | "rmatches"
-                            | "retain"
-                            | "take_while"
-                            | "skip_while"
-                            | "partition"
-                    );
+                        | "map_err"
+                        | "flat_map"
+                        | "for_each"
+                        | "try_for_each"
+                        | "inspect"
+                        | "inspect_err"
+                        | "unwrap_or_else"
+                        | "ok_or_else"
+                        | "map_or"
+                        | "map_or_else"
+                        | "sort_by"
+                        | "sort_by_key"
+                        | "sort_unstable_by"
+                        | "sort_unstable_by_key"
+                        | "min_by_key"
+                        | "max_by_key"
+                        | "then_with"
+                        | "split"
+                        | "rsplit"
+                        | "matches"
+                        | "rmatches" => CallbackExpectedRet::Any,
+                        _ => CallbackExpectedRet::None,
+                    };
+                    ctx.is_callback_arg = ctx.callback_expected_ret != CallbackExpectedRet::None;
                 }
             } else if is_ident_byte(pb) {
                 let mut ws = before_unary;
@@ -1743,6 +1822,25 @@ pub(super) fn analyze_site_context(
                             && !tail.as_bytes().get(4).copied().is_some_and(is_ident_byte))
                     {
                         ctx.wants_option_or_result = true;
+                    } else if bytes[rhs_cmp].is_ascii_uppercase() {
+                        // `expr == EnumName::Variant` -> expected type head is `EnumName`.
+                        let mut re = rhs_cmp;
+                        while re < bytes.len() && is_ident_byte(bytes[re]) {
+                            re += 1;
+                        }
+                        let mut after_re = re;
+                        while after_re < bytes.len() && bytes[after_re].is_ascii_whitespace() {
+                            after_re += 1;
+                        }
+                        if after_re + 1 < bytes.len()
+                            && bytes[after_re] == b':'
+                            && bytes[after_re + 1] == b':'
+                        {
+                            let ty_name = strip_raw_ident(&src[rhs_cmp..re]);
+                            if !ty_name.is_empty() && ctx.expected_ty_head.is_none() {
+                                ctx.expected_ty_head = Some(ty_name.to_owned());
+                            }
+                        }
                     }
                 }
             } else if bytes[pe..].starts_with(b"as")
@@ -1772,56 +1870,36 @@ pub(super) fn analyze_site_context(
         // `let this_value = &params.|;`, `attrs: &[syn::|]`, `if let Some(x) = expr.|`).
         if before_unary > 0 {
             let pb = bytes[before_unary - 1];
+            let mut name_pos: Option<(usize, bool)> = None;
             if pb == b'='
                 && !matches!(
                     bytes.get(before_unary.saturating_sub(2)),
                     Some(b'=' | b'!' | b'<' | b'>')
                 )
             {
-                // Walk backward past optional `: Type` annotation to the LHS binding identifier.
                 let mut p = before_unary - 1;
-                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                    p -= 1;
-                }
-                // Check for `let Some(...) = ...` / `if let Some(...) = ...` / `let Ok/Err(...) = ...`.
-                if p > 0 && bytes[p - 1] == b')' {
-                    let mut q = p - 1;
-                    let mut depth = 1i32;
-                    let floor = q.saturating_sub(128);
-                    while q > floor && depth > 0 {
-                        q -= 1;
-                        match bytes[q] {
-                            b')' => depth += 1,
-                            b'(' => depth -= 1,
-                            _ => {}
+                skip_ws_back(bytes, &mut p);
+                let mut w_end = p;
+                if skip_delim_back(bytes, &mut w_end, b'(', b')', 128) {
+                    let w_start = walk_back_rust_ident(src, w_end);
+                    match strip_raw_ident(&src[w_start..w_end]) {
+                        "Some" => {
+                            ctx.expected_ty_head = Some("Option".to_owned());
+                            ctx.wants_option_or_result = true;
+                            ctx.wants_bool = false;
                         }
-                    }
-                    if depth == 0 {
-                        let w_end = q;
-                        let w_start = walk_back_rust_ident(src, w_end);
-                        match strip_raw_ident(&src[w_start..w_end]) {
-                            "Some" => {
-                                ctx.expected_ty_head = Some("Option".to_owned());
-                                ctx.wants_option_or_result = true;
-                                ctx.wants_bool = false;
-                            }
-                            "Ok" | "Err" => {
-                                ctx.expected_ty_head = Some("Result".to_owned());
-                                ctx.wants_option_or_result = true;
-                                ctx.wants_bool = false;
-                            }
-                            _ => {}
+                        "Ok" | "Err" => {
+                            ctx.expected_ty_head = Some("Result".to_owned());
+                            ctx.wants_option_or_result = true;
+                            ctx.wants_bool = false;
                         }
+                        _ => {}
                     }
                 }
-                // Check if there is a `:` between the binding and `=` (e.g. `let flag: bool = ...`).
-                let mut scan = p;
-                let mut ang = 0i32;
-                let mut par = 0i32;
+                let (mut scan, mut ang, mut par) = (p, 0i32, 0i32);
                 let floor = scan.saturating_sub(128);
                 while scan > floor {
-                    let b = bytes[scan - 1];
-                    match b {
+                    match bytes[scan - 1] {
                         b'>' => ang += 1,
                         b'<' if ang > 0 => ang -= 1,
                         b')' => par += 1,
@@ -1833,34 +1911,19 @@ pub(super) fn analyze_site_context(
                             && bytes.get(scan) != Some(&b':') =>
                         {
                             p = scan - 1;
-                            while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                                p -= 1;
-                            }
+                            skip_ws_back(bytes, &mut p);
                             break;
                         }
                         _ => {}
                     }
                     scan -= 1;
                 }
-                let id_end = p;
-                let id_start = walk_back_rust_ident(src, id_end);
-                let cand_name = strip_raw_ident(&src[id_start..id_end]);
-                if !cand_name.is_empty() && cand_name != "_" {
-                    ctx.expected_name = Some(cand_name.to_owned());
-                }
+                name_pos = Some((p, true));
             } else if pb == b':' && bytes.get(before_unary.saturating_sub(2)) != Some(&b':') {
                 let mut p = before_unary - 1;
-                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                    p -= 1;
-                }
-                let id_end = p;
-                let id_start = walk_back_rust_ident(src, id_end);
-                let cand_name = strip_raw_ident(&src[id_start..id_end]);
-                if !cand_name.is_empty() && cand_name != "_" {
-                    ctx.expected_name = Some(cand_name.to_owned());
-                }
+                skip_ws_back(bytes, &mut p);
+                name_pos = Some((p, false));
             } else if pb == b'[' && ctx.is_strict_type_pos {
-                // `attrs: &[syn::|]` -> walk past `&[` to extract param/field name `attrs`!
                 let mut p = before_unary - 1;
                 while p > 0
                     && (bytes[p - 1].is_ascii_whitespace()
@@ -1871,24 +1934,103 @@ pub(super) fn analyze_site_context(
                 }
                 if p > 0 && bytes[p - 1] == b':' && bytes.get(p.saturating_sub(2)) != Some(&b':') {
                     p -= 1;
-                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
-                    let id_end = p;
-                    let id_start = walk_back_rust_ident(src, id_end);
-                    let cand_name = strip_raw_ident(&src[id_start..id_end]);
-                    if !cand_name.is_empty() && cand_name != "_" {
-                        ctx.expected_name = Some(cand_name.to_owned());
+                    skip_ws_back(bytes, &mut p);
+                    name_pos = Some((p, false));
+                }
+            }
+            if let Some((id_end, is_assign)) = name_pos {
+                let id_start = walk_back_rust_ident(src, id_end);
+                let cand_name = strip_raw_ident(&src[id_start..id_end]);
+                if !cand_name.is_empty() && cand_name != "_" {
+                    ctx.expected_name = Some(cand_name.to_owned());
+                    if is_assign {
+                        let mut before_lhs = id_start;
+                        skip_ws_back(bytes, &mut before_lhs);
+                        if before_lhs == 0
+                            || matches!(bytes[before_lhs - 1], b';' | b'{' | b'}' | b'>')
+                        {
+                            ctx.assign_lhs_local = Some(cand_name.to_owned());
+                        }
                     }
                 }
             }
         }
 
-        // Extract expected return/binding type (`let x: Ty = ...`, `fn -> Ty`) OR enclosing
-        // call/method argument position (`foo(a, <cursor>)`, `x.bar(<cursor>)`) for substituted
-        // expected-type extraction in Stage-2 completion ranking!
+        // Extract expected return/binding/struct-field type (`let x: Ty = ...`, `fn -> Ty`,
+        // `Foo { field: <cursor> }`, implicit fn tail return) OR enclosing call/method argument
+        // position (`foo(a, <cursor>)`, `x.bar(<cursor>)`) for semantic completion ranking!
+        let mut wrapper_ctor: Option<&'static str> = None;
+        let mut passed_match_arm_rhs = false;
+        let mut passed_block_expr = false;
         for &anc in &ancestors {
             let k = tree.nodes[anc as usize].kind;
+            if k == SyntaxKind::BLOCK_EXPR {
+                passed_block_expr = true;
+            } else if k == SyntaxKind::MATCH_ARM {
+                let after_arrow = tree.nodes[anc as usize].children.iter().any(|c| {
+                    matches!(*c, crate::syntax_tree::Child::Tok(tid)
+                        if tree.tokens[tid as usize].kind == SyntaxKind::FAT_ARROW
+                            && byte_offset > tree.tokens[tid as usize].byte_end)
+                });
+                if after_arrow {
+                    passed_match_arm_rhs = true;
+                } else {
+                    break;
+                }
+            } else if (k == SyntaxKind::MATCH_EXPR && !passed_match_arm_rhs)
+                || (matches!(
+                    k,
+                    SyntaxKind::IF_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::FOR_EXPR
+                ) && !passed_block_expr)
+            {
+                break;
+            }
+            if k == SyntaxKind::RECORD_EXPR_FIELD {
+                if find_node_tok_span(tree, anc, SyntaxKind::COLON)
+                    .is_some_and(|(_, c)| prefix_start >= c)
+                    && let Some(nr) = tree.find_child(anc, SyntaxKind::NAME_REF)
+                    && let Some(ftid) = tree.first_ident_tok(nr)
+                {
+                    let fname = strip_raw_ident(tree.tok_text(src, ftid)).to_owned();
+                    let flist = tree.nodes[anc as usize].parent;
+                    let rec_expr = (flist != u32::MAX)
+                        .then(|| tree.nodes[flist as usize].parent)
+                        .filter(|&p| {
+                            p != u32::MAX && tree.nodes[p as usize].kind == SyntaxKind::RECORD_EXPR
+                        });
+                    if let Some(re_nid) = rec_expr
+                        && let Some(path_nid) = tree.find_child(re_nid, SyntaxKind::PATH)
+                    {
+                        let ptxt = tree.node_text(src, path_nid).trim();
+                        let is_g = ptxt.starts_with("::");
+                        let mut segs: Vec<String> = ptxt
+                            .strip_prefix("::")
+                            .unwrap_or(ptxt)
+                            .split("::")
+                            .map(|s| {
+                                strip_raw_ident(s.split('<').next().unwrap_or(s).trim()).to_owned()
+                            })
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if segs.len() == 1
+                            && segs[0] == "Self"
+                            && let Some(imp_self) = enclosing_impl_self_ty(tree, src, prefix_start)
+                            && !imp_self.path.is_empty()
+                        {
+                            segs = imp_self.path;
+                        }
+                        if !segs.is_empty() && !fname.is_empty() {
+                            ctx.enclosing_record_field = Some(EnclosingRecordFieldCtx {
+                                struct_path_segs: segs,
+                                is_global: is_g,
+                                field_name: fname,
+                                wrapper_ctor,
+                            });
+                        }
+                    }
+                }
+                break;
+            }
             if k == SyntaxKind::LET_STMT {
                 if let Some(ty_node) = tree.child_nodes(anc).find(|&c| {
                     matches!(
@@ -1904,28 +2046,19 @@ pub(super) fn analyze_site_context(
                     )
                 }) {
                     let ty_txt = tree.node_text(src, ty_node);
-                    let head = extract_type_head_from_text(ty_txt);
-                    if !head.is_empty() {
-                        ctx.expected_ty_head = Some(head.to_owned());
-                    }
                     if let Some(te) = crate::sig::parse_type_expr(ty_txt) {
-                        ctx.expected_ty = Some(te);
+                        ctx.set_expected_ty(unwrap_wrapper_expected_ty(te, wrapper_ctor));
                     }
                 }
                 break;
             }
             if k == SyntaxKind::RETURN_EXPR {
-                // Find enclosing FN's RET_TYPE.
                 for &fn_anc in &ancestors {
                     if tree.nodes[fn_anc as usize].kind == SyntaxKind::FN {
                         if let Some(rt) = tree.find_child(fn_anc, SyntaxKind::RET_TYPE) {
                             let raw_rt = tree.node_text(src, rt).trim_start_matches("->").trim();
-                            let head = extract_type_head_from_text(raw_rt);
-                            if !head.is_empty() {
-                                ctx.expected_ty_head = Some(head.to_owned());
-                            }
                             if let Some(te) = crate::sig::parse_type_expr(raw_rt) {
-                                ctx.expected_ty = Some(te);
+                                ctx.set_expected_ty(unwrap_wrapper_expected_ty(te, wrapper_ctor));
                             }
                         }
                         break;
@@ -1937,37 +2070,69 @@ pub(super) fn analyze_site_context(
                 let parent = tree.nodes[anc as usize].parent;
                 if parent != u32::MAX {
                     let pk = tree.nodes[parent as usize].kind;
-                    if matches!(pk, SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR) {
-                        let lparen = tree.nodes[anc as usize].children.iter().find_map(|c| {
-                            if let crate::syntax_tree::Child::Tok(tid) = *c {
-                                (tree.tokens[tid as usize].kind == SyntaxKind::L_PAREN)
-                                    .then_some(tree.tokens[tid as usize].byte_start)
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(lp) = lparen
-                            && prefix_start > lp
+                    if matches!(pk, SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR)
+                        && let Some((lp, _)) = find_node_tok_span(tree, anc, SyntaxKind::L_PAREN)
+                        && prefix_start > lp
+                    {
+                        let arg_idx = tree.nodes[anc as usize]
+                            .children
+                            .iter()
+                            .filter(|c| {
+                                matches!(**c, crate::syntax_tree::Child::Tok(tid)
+                                    if tree.tokens[tid as usize].kind == SyntaxKind::COMMA
+                                        && tree.tokens[tid as usize].byte_end <= prefix_start)
+                            })
+                            .count();
+                        if pk == SyntaxKind::CALL_EXPR
+                            && arg_idx == 0
+                            && wrapper_ctor.is_none()
+                            && let Some(callee_n) = tree.first_non_attr_child(parent)
+                            && tree.nodes[callee_n as usize].kind == SyntaxKind::PATH_EXPR
                         {
-                            let mut arg_idx = 0usize;
-                            for ch in &tree.nodes[anc as usize].children {
-                                if let crate::syntax_tree::Child::Tok(tid) = *ch
-                                    && tree.tokens[tid as usize].kind == SyntaxKind::COMMA
-                                    && tree.tokens[tid as usize].byte_end <= prefix_start
-                                {
-                                    arg_idx += 1;
-                                }
+                            let ct = tree.node_text(src, callee_n).trim();
+                            let last = ct.rsplit("::").next().unwrap_or(ct).trim();
+                            if matches!(last, "Some" | "Ok" | "Err") {
+                                wrapper_ctor = Some(match last {
+                                    "Some" => "Some",
+                                    "Ok" => "Ok",
+                                    _ => "Err",
+                                });
+                                continue;
                             }
-                            ctx.enclosing_call_arg = Some(EnclosingCallArgCtx {
-                                call_nid: Some(parent),
-                                is_method_call: pk == SyntaxKind::METHOD_CALL_EXPR,
-                                arg_idx,
-                                open_paren_byte: lp,
-                            });
-                            break;
                         }
+                        ctx.enclosing_call_arg = Some(EnclosingCallArgCtx {
+                            call_nid: Some(parent),
+                            is_method_call: pk == SyntaxKind::METHOD_CALL_EXPR,
+                            arg_idx,
+                            open_paren_byte: lp,
+                        });
+                        break;
                     }
                 }
+            }
+            if k == SyntaxKind::FN
+                && !ctx.is_stmt_expr
+                && !ctx.is_strict_type_pos
+                && !ctx.followed_by_dot_or_try
+                && !ctx.is_match_scrutinee
+                && !ctx.wants_bool
+                && !ctx.wants_iter
+                && ctx.pattern_ctx == PatternCtx::None
+                && !in_use
+            {
+                if let Some(rt) = tree.find_child(anc, SyntaxKind::RET_TYPE)
+                    && let Some(body) = tree.find_child(anc, SyntaxKind::BLOCK_EXPR)
+                    && let body_end = tree.nodes[body as usize].byte_end as usize
+                    && body_end <= src.len()
+                    && (byte_offset as usize) < body_end
+                    && !src[(byte_offset as usize)..body_end].contains(';')
+                {
+                    let raw_rt = tree.node_text(src, rt).trim_start_matches("->").trim();
+                    if let Some(te) = crate::sig::parse_type_expr(raw_rt) {
+                        ctx.set_expected_ty(unwrap_wrapper_expected_ty(te, wrapper_ctor));
+                    }
+                }
+                break;
             }
             if k == SyntaxKind::METHOD_CALL_EXPR {
                 // If cursor is in the RECEIVER of `.bar()` (strictly before `.bar`'s method name),
@@ -1989,14 +2154,24 @@ pub(super) fn analyze_site_context(
             if matches!(
                 k,
                 SyntaxKind::CLOSURE_EXPR
-                    | SyntaxKind::BLOCK_EXPR
                     | SyntaxKind::BIN_EXPR
                     | SyntaxKind::INDEX_EXPR
                     | SyntaxKind::TUPLE_EXPR
                     | SyntaxKind::ARRAY_EXPR
+                    | SyntaxKind::EXPR_STMT
             ) {
                 break;
             }
+        }
+        // Fallback for `let` assignment without explicit `: Ty` when RHS is a plain local assignment.
+        if ctx.expected_ty.is_none()
+            && !in_use
+            && let Some(ref lhs_local) = ctx.assign_lhs_local
+            && let Some(te) = extract_local_declared_types_in_tree(tree, src, prefix_start)
+                .get(lhs_local)
+                .cloned()
+        {
+            ctx.set_expected_ty(te);
         }
         // Fallback for unclosed call parens (`foo(a, <cursor>` or `x.bar(<cursor>`) where the
         // error-recovering parser did not form a complete `ARG_LIST` node.
@@ -2006,41 +2181,19 @@ pub(super) fn analyze_site_context(
             && let Some((lp, arg_idx)) =
                 find_enclosing_unclosed_call_paren(src, prefix_start as usize)
         {
-            let mut before_lp = lp;
-            while before_lp > 0 && bytes[before_lp - 1].is_ascii_whitespace() {
-                before_lp -= 1;
+            let mut s = lp;
+            skip_ws_back(bytes, &mut s);
+            if skip_delim_back(bytes, &mut s, b'<', b'>', usize::MAX) {
+                if s >= 2 && bytes[s - 1] == b':' && bytes[s - 2] == b':' {
+                    s -= 2;
+                }
+                skip_ws_back(bytes, &mut s);
             }
-            let is_method_call = before_lp > 0 && {
-                let mut s = before_lp;
-                if bytes[s - 1] == b'>' {
-                    let mut ang = 1i32;
-                    s -= 1;
-                    while s > 0 && ang > 0 {
-                        s -= 1;
-                        match bytes[s] {
-                            b'>' => ang += 1,
-                            b'<' => ang -= 1,
-                            _ => {}
-                        }
-                    }
-                    if s >= 2 && bytes[s - 1] == b':' && bytes[s - 2] == b':' {
-                        s -= 2;
-                    }
-                    while s > 0 && bytes[s - 1].is_ascii_whitespace() {
-                        s -= 1;
-                    }
-                }
-                while s > 0 && is_ident_byte(bytes[s - 1]) {
-                    s -= 1;
-                }
-                while s > 0 && bytes[s - 1].is_ascii_whitespace() {
-                    s -= 1;
-                }
-                s > 0 && bytes[s - 1] == b'.'
-            };
+            s = walk_back_rust_ident(src, s);
+            skip_ws_back(bytes, &mut s);
             ctx.enclosing_call_arg = Some(EnclosingCallArgCtx {
                 call_nid: None,
-                is_method_call,
+                is_method_call: s > 0 && bytes[s - 1] == b'.',
                 arg_idx,
                 open_paren_byte: lp as u32,
             });
@@ -2051,14 +2204,8 @@ pub(super) fn analyze_site_context(
         for &anc in &ancestors {
             let k = tree.nodes[anc as usize].kind;
             if k == SyntaxKind::MATCH_ARM && ctx.match_arm_pat_words.is_empty() {
-                let fat_arrow = tree.nodes[anc as usize].children.iter().find_map(|c| {
-                    if let crate::syntax_tree::Child::Tok(tid) = *c {
-                        (tree.tokens[tid as usize].kind == SyntaxKind::FAT_ARROW)
-                            .then_some(tree.tokens[tid as usize].byte_start)
-                    } else {
-                        None
-                    }
-                });
+                let fat_arrow =
+                    find_node_tok_span(tree, anc, SyntaxKind::FAT_ARROW).map(|(s, _)| s);
                 if let Some(arrow_pos) = fat_arrow
                     && byte_offset > arrow_pos
                 {
@@ -2075,11 +2222,121 @@ pub(super) fn analyze_site_context(
                                 while pi < pb.len() && is_ident_byte(pb[pi]) {
                                     pi += 1;
                                 }
-                                split_ident_words(&pat_txt[ps..pi], &mut ctx.match_arm_pat_words);
+                                let word = strip_raw_ident(&pat_txt[ps..pi]);
+                                split_ident_words(word, &mut ctx.match_arm_pat_words);
+                                // Capture exact `::Variant` on LHS pattern (including 3-char `Ref`/`Mut`/`Str`).
+                                if ctx.match_arm_exact_norm.is_none()
+                                    && ps >= 2
+                                    && pb[ps - 1] == b':'
+                                    && pb[ps - 2] == b':'
+                                    && word.len() >= 3
+                                    && word.as_bytes()[0].is_ascii_uppercase()
+                                    && pb.get(pi..pi + 2) != Some(b"::")
+                                {
+                                    let norm: String = word
+                                        .bytes()
+                                        .filter(|b| b.is_ascii_alphanumeric())
+                                        .map(|b| b.to_ascii_lowercase() as char)
+                                        .collect();
+                                    if norm.len() >= 3 {
+                                        ctx.match_arm_exact_norm = Some(norm);
+                                    }
+                                }
+                            } else if pb[pi] == b'"' {
+                                // Short string literal pattern (`"ident" => Self::|`,
+                                // `"commandwitharguments" => ValueHint::|`).
+                                pi += 1;
+                                let ss = pi;
+                                while pi < pb.len() && pb[pi] != b'"' {
+                                    if pb[pi] == b'\\' && pi + 1 < pb.len() {
+                                        pi += 2;
+                                    } else {
+                                        pi += 1;
+                                    }
+                                }
+                                let lit = &pat_txt[ss..pi];
+                                if lit.len() >= 3 && lit.len() <= 32 {
+                                    split_ident_words(lit, &mut ctx.match_arm_pat_words);
+                                    if ctx.match_arm_exact_norm.is_none()
+                                        && lit.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                                        })
+                                    {
+                                        let norm: String = lit
+                                            .bytes()
+                                            .filter(|b| b.is_ascii_alphanumeric())
+                                            .map(|b| (b as char).to_ascii_lowercase())
+                                            .collect();
+                                        if norm.len() >= 3 {
+                                            ctx.match_arm_exact_norm = Some(norm);
+                                        }
+                                    }
+                                }
+                                if pi < pb.len() {
+                                    pi += 1;
+                                }
                             } else {
                                 pi += 1;
                             }
                         }
+                    }
+                } else if !is_dot
+                    && !in_use
+                    && ctx.prior_match_arm_variants.is_empty()
+                    && fat_arrow.is_none_or(|a| byte_offset <= a)
+                {
+                    // Cursor sits in the PATTERN of a `MATCH_ARM` (strictly before `=>`):
+                    // collect already-exhausted variants from STRICTLY PRECEDING unguarded
+                    // sibling arms AND earlier OR-pattern branches (`A | B | Enum::|`) in the
+                    // current arm strictly before the cursor (zero lookahead!).
+                    let arm_start = tree.nodes[anc as usize].byte_start;
+                    let list_nid = tree.nodes[anc as usize].parent;
+                    if list_nid != u32::MAX
+                        && tree.nodes[list_nid as usize].kind == SyntaxKind::MATCH_ARM_LIST
+                    {
+                        collect_prior_match_arm_variants(
+                            tree,
+                            src,
+                            list_nid,
+                            arm_start,
+                            &mut ctx.prior_match_arm_variants,
+                            &mut ctx.last_prior_match_arm_variant,
+                        );
+                    }
+                    let arm_s = (arm_start as usize).min(src.len());
+                    let cur_e = (prefix_start as usize).min(src.len());
+                    if arm_s < cur_e && cur_e - arm_s <= 256 {
+                        let pre_pat = &src[arm_s..cur_e];
+                        if let Some(last_bar) = pre_pat.rfind('|') {
+                            let before_bar = &pre_pat[..last_bar];
+                            let mut same_arm_vars = Vec::new();
+                            collect_top_level_pat_variants(
+                                before_bar,
+                                &mut same_arm_vars,
+                                &mut ctx.last_prior_match_arm_variant,
+                            );
+                            for v in same_arm_vars {
+                                split_ident_words(&v, &mut ctx.match_arm_pat_words);
+                                if !ctx.prior_match_arm_variants.iter().any(|x| x == &v) {
+                                    ctx.prior_match_arm_variants.push(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if k == SyntaxKind::LET_STMT
+                && ctx.let_binding_name.is_none()
+                && ctx.expected_name.is_none()
+            {
+                if find_node_tok_span(tree, anc, SyntaxKind::EQ)
+                    .is_some_and(|(_, eq_end)| prefix_start >= eq_end)
+                    && let Some(pat_nid) = tree.find_child(anc, SyntaxKind::IDENT_PAT)
+                    && let Some(nn) = tree.find_child(pat_nid, SyntaxKind::NAME)
+                    && let Some(tid) = tree.first_ident_tok(nn)
+                {
+                    let bn = strip_raw_ident(tree.tok_text(src, tid));
+                    if bn.len() >= 3 && bn != "_" {
+                        ctx.let_binding_name = Some(bn.to_owned());
                     }
                 }
             } else if k == SyntaxKind::FN && ctx.enclosing_fn_name.is_none() {
@@ -2228,27 +2485,12 @@ pub(super) fn extract_call_arg_words(src: &str, open_paren: usize) -> Vec<String
     let ib = inner.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
     while i < ib.len() && out.len() < 8 {
-        let b = ib[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
+        if let Some(next) = crate::text_scan::skip_rust_comment_or_string_no_char(ib, i) {
+            i = next;
             continue;
         }
-        if b == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
+        if ib[i].is_ascii_alphabetic() || ib[i] == b'_' {
             let s = i;
             i += 1;
             while i < ib.len() && is_ident_byte(ib[i]) {
@@ -2519,45 +2761,73 @@ pub(super) fn extract_restricted_pub_use_names(
     out
 }
 
-/// Returns `true` when the first argument inside `(...)` at `open_paren` starts with a
-/// Rust closure (`|...` or `move |...`).
-pub(super) fn call_first_arg_starts_with_closure(src: &str, open_paren: usize) -> bool {
+/// Classify the first argument inside `(...)` at `open_paren` in O(1) bounded scan.
+pub(super) fn classify_first_call_arg(src: &str, open_paren: usize) -> FirstArgKind {
     let bytes = src.as_bytes();
     if bytes.get(open_paren) != Some(&b'(') {
-        return false;
+        return FirstArgKind::None;
     }
     let mut i = open_paren + 1;
     skip_ws_and_comments_bounded(bytes, &mut i, true, 64);
-    if i >= bytes.len() {
-        return false;
+    if i >= bytes.len() || bytes[i] == b')' {
+        return FirstArgKind::None;
     }
-    if bytes[i] == b'|' {
-        return true;
-    }
-    if bytes[i..].starts_with(b"move")
-        && bytes
-            .get(i + 4)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'|')
+    if bytes[i] == b'|'
+        || (bytes[i..].starts_with(b"move")
+            && bytes
+                .get(i + 4)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'|')
+            && {
+                let mut j = i + 4;
+                skip_ws_and_comments_bounded(bytes, &mut j, true, 32);
+                bytes.get(j) == Some(&b'|')
+            })
     {
-        let mut j = i + 4;
-        skip_ws_and_comments_bounded(bytes, &mut j, true, 32);
-        return bytes.get(j) == Some(&b'|');
+        return FirstArgKind::Closure;
     }
-    false
-}
-
-/// Returns `true` when the first argument inside `(...)` at `open_paren` contains a range
-/// operator (`..`, `..=`, `a..b`, `..b`) at top level (e.g. `vec.drain(..)`).
-pub(super) fn call_first_arg_has_range(src: &str, open_paren: usize) -> bool {
-    let bytes = src.as_bytes();
-    if bytes.get(open_paren) != Some(&b'(') {
-        return false;
+    let b = bytes[i];
+    let lim = (i + 96).min(bytes.len());
+    if bytes[i..].starts_with(b"async")
+        && bytes
+            .get(i + 5)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+    {
+        return FirstArgKind::AsyncBlock;
     }
-    let lim = (open_paren + 96).min(bytes.len());
-    let mut i = open_paren + 1;
+    // Check for function-path callback argument (`Option::transpose`, `Result::ok`, `str::trim`):
+    // a `::`-qualified path ending in a lowercase identifier without `(` or `{`.
+    if b.is_ascii_alphabetic() || b == b'_' || (b == b':' && bytes.get(i + 1) == Some(&b':')) {
+        let mut p = i;
+        let mut saw_colons = false;
+        let mut last_seg_start = i;
+        while p < lim {
+            let c = bytes[p];
+            if is_ident_byte(c) {
+                p += 1;
+            } else if c == b':' && p + 1 < lim && bytes[p + 1] == b':' {
+                saw_colons = true;
+                p += 2;
+                last_seg_start = p;
+            } else {
+                break;
+            }
+        }
+        let mut after_p = p;
+        skip_ws_and_comments_bounded(bytes, &mut after_p, false, 16);
+        let at_arg_end = after_p < bytes.len() && matches!(bytes[after_p], b')' | b',');
+        if saw_colons
+            && at_arg_end
+            && last_seg_start < p
+            && bytes[last_seg_start].is_ascii_lowercase()
+        {
+            return FirstArgKind::FnPath;
+        }
+    }
+    // Check top-level range `..` within the first argument.
+    let mut k = i;
     let mut depth = 0i32;
-    while i < lim {
-        match bytes[i] {
+    while k < lim {
+        match bytes[k] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => {
                 if depth == 0 {
@@ -2566,12 +2836,181 @@ pub(super) fn call_first_arg_has_range(src: &str, open_paren: usize) -> bool {
                 depth -= 1;
             }
             b',' if depth == 0 => break,
-            b'.' if depth == 0 && bytes.get(i + 1) == Some(&b'.') => return true,
+            b'.' if depth == 0 && bytes.get(k + 1) == Some(&b'.') => return FirstArgKind::Range,
             _ => {}
         }
-        i += 1;
+        k += 1;
     }
-    false
+    if b == b'"'
+        || (b == b'r'
+            && (bytes.get(i + 1) == Some(&b'"')
+                || (bytes.get(i + 1) == Some(&b'#') && bytes[i + 1..lim].contains(&b'"'))))
+    {
+        return FirstArgKind::StringLit;
+    }
+    if b == b'\'' {
+        // Char literal `'x'` or `'\n'` (not lifetime).
+        if bytes.get(i + 1) == Some(&b'\\') || bytes.get(i + 2) == Some(&b'\'') {
+            return FirstArgKind::CharLit;
+        }
+    }
+    if b.is_ascii_digit() {
+        return FirstArgKind::IntLit;
+    }
+    if (bytes[i..].starts_with(b"true") && !bytes.get(i + 4).copied().is_some_and(is_ident_byte))
+        || (bytes[i..].starts_with(b"false")
+            && !bytes.get(i + 5).copied().is_some_and(is_ident_byte))
+    {
+        return FirstArgKind::BoolLit;
+    }
+    if b == b'&' {
+        let mut j = i + 1;
+        skip_ws_and_comments_bounded(bytes, &mut j, false, 16);
+        if bytes.get(j..j + 3) == Some(b"mut")
+            && !bytes.get(j + 3).copied().is_some_and(is_ident_byte)
+        {
+            return FirstArgKind::RefMut;
+        }
+        return FirstArgKind::Ref;
+    }
+    FirstArgKind::OtherExpr
+}
+
+/// Unwrap outer `Option<T>` / `Result<T, E>` when cursor sits inside `Some(<cursor>)`,
+/// `Ok(<cursor>)`, or `Err(<cursor>)`.
+fn unwrap_wrapper_expected_ty(
+    mut outer: crate::sig::TypeExpr,
+    wrapper: Option<&'static str>,
+) -> crate::sig::TypeExpr {
+    match (wrapper, outer.head_name()) {
+        (Some("Some"), Some("Option")) | (Some("Ok"), Some("Result")) => {
+            if !outer.args.is_empty() {
+                outer.args.swap_remove(0)
+            } else {
+                outer
+            }
+        }
+        (Some("Err"), Some("Result")) => {
+            if outer.args.len() >= 2 {
+                outer.args.swap_remove(1)
+            } else {
+                outer
+            }
+        }
+        _ => outer,
+    }
+}
+
+/// Collect `::Variant` names already matched in strictly preceding unguarded sibling `MATCH_ARM`s
+/// of `list_nid` (100% left/above cursor, zero lookahead!).
+fn collect_prior_match_arm_variants(
+    tree: &crate::syntax_tree::SyntaxTree,
+    src: &str,
+    list_nid: u32,
+    cur_arm_start: u32,
+    out: &mut Vec<String>,
+    last_variant: &mut Option<String>,
+) {
+    use rsym_parser::SyntaxKind;
+    let mut arms_seen = 0usize;
+    for ch in tree.child_nodes(list_nid) {
+        if arms_seen >= 64 {
+            break;
+        }
+        let n = &tree.nodes[ch as usize];
+        if n.kind != SyntaxKind::MATCH_ARM {
+            continue;
+        }
+        if n.byte_start >= cur_arm_start {
+            break;
+        }
+        arms_seen += 1;
+        // Skip arms with an `if` guard — guarded arms do not exhaust the variant!
+        if tree.find_child(ch, SyntaxKind::MATCH_GUARD).is_some() {
+            continue;
+        }
+        let Some((arrow_pos, _)) = find_node_tok_span(tree, ch, SyntaxKind::FAT_ARROW) else {
+            continue;
+        };
+        let s = (n.byte_start as usize).min(src.len());
+        let e = (arrow_pos as usize).min(src.len());
+        if s >= e || e - s > 256 {
+            continue;
+        }
+        collect_top_level_pat_variants(&src[s..e], out, last_variant);
+    }
+}
+
+/// Extract top-level `::Variant` names from a match-arm pattern slice (depth 0 outside `()/{}/[]`).
+fn collect_top_level_pat_variants(
+    pat: &str,
+    out: &mut Vec<String>,
+    last_variant: &mut Option<String>,
+) {
+    let pb = pat.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i + 2 < pb.len() {
+        match pb[i] {
+            b'(' | b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b'}' | b']' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            b':' if depth == 0 && pb[i + 1] == b':' => {
+                let mut p = i + 2;
+                while p < pb.len() && pb[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                let id_s = p;
+                while p < pb.len() && is_ident_byte(pb[p]) {
+                    p += 1;
+                }
+                let mut after_id = p;
+                while after_id < pb.len() && pb[after_id].is_ascii_whitespace() {
+                    after_id += 1;
+                }
+                let followed_by_colons =
+                    after_id + 1 < pb.len() && pb[after_id] == b':' && pb[after_id + 1] == b':';
+                if p > id_s && !followed_by_colons {
+                    let v = strip_raw_ident(&pat[id_s..p]);
+                    if !v.is_empty() {
+                        *last_variant = Some(v.to_owned());
+                        if !out.iter().any(|x| x == v) {
+                            out.push(v.to_owned());
+                        }
+                    }
+                }
+                i = p;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Extract the self `TypeExpr` of the innermost `impl` block enclosing `offset`.
+pub(super) fn enclosing_impl_self_ty(
+    tree: &crate::syntax_tree::SyntaxTree,
+    src: &str,
+    offset: u32,
+) -> Option<crate::sig::TypeExpr> {
+    let mut best_impl: Option<u32> = None;
+    for (nid, node) in tree.nodes.iter().enumerate() {
+        if node.kind == rsym_parser::SyntaxKind::IMPL
+            && node.byte_start != u32::MAX
+            && node.byte_start <= offset
+            && offset <= node.byte_end
+            && best_impl.is_none_or(|b| node.byte_start >= tree.nodes[b as usize].byte_start)
+        {
+            best_impl = Some(nid as u32);
+        }
+    }
+    let impl_txt = tree.node_text(src, best_impl?);
+    let hdr = impl_txt.split_once('{').map_or(impl_txt, |(h, _)| h);
+    crate::sig::parse_full_impl(hdr).self_ty
 }
 
 /// Fast zero-I/O extraction of derive macro names from outer `#[derive(...)]` attributes
@@ -2888,27 +3327,8 @@ pub(super) fn is_type_position_for_path_completion(
         .min(bytes.len());
     // Walk back across `::`, path segments, and balanced `<...>`.
     let mut i = end;
-    let mut angle = 0i32;
-    while i > 0 {
-        let b = bytes[i - 1];
-        if b == b'>' {
-            if i >= 2 && bytes[i - 2] == b'-' {
-                break; // `->`
-            }
-            angle += 1;
-            i -= 1;
-        } else if b == b'<' && angle > 0 {
-            angle -= 1;
-            i -= 1;
-        } else if angle > 0 || is_ident_byte(b) || b == b':' || b == b'#' {
-            i -= 1;
-        } else {
-            break;
-        }
-    }
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
+    skip_path_with_generics_back(bytes, &mut i);
+    skip_ws_back(bytes, &mut i);
     if i == 0 {
         return false;
     }
@@ -2924,12 +3344,8 @@ pub(super) fn is_type_position_for_path_completion(
         // Only treat `:` as type position when NOT inside a struct literal `{ ... }` or when
         // preceded by `let` / `const` / `static` / `fn` params / `struct` field decl.
         let mut scan = i - 1;
-        while scan > 0 && bytes[scan - 1].is_ascii_whitespace() {
-            scan -= 1;
-        }
-        // Check enclosing unmatched `{` vs `(` or line-start `let`/`const`/`static`.
-        let mut curly = 0i32;
-        let mut paren = 0i32;
+        skip_ws_back(bytes, &mut scan);
+        let (mut curly, mut paren) = (0i32, 0i32);
         let floor = scan.saturating_sub(512);
         let mut j = scan;
         while j > floor {
@@ -2937,61 +3353,41 @@ pub(super) fn is_type_position_for_path_completion(
             match bytes[j] {
                 b'}' => curly += 1,
                 b'{' if curly == 0 && paren == 0 => {
-                    // Check if this `{` belongs to `struct Foo {` (type pos) vs `Foo { field: val }` (value pos).
                     let mut p = j;
-                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
+                    skip_ws_back(bytes, &mut p);
                     while p > 0 && (is_ident_byte(bytes[p - 1]) || bytes[p - 1] == b':') {
                         p -= 1;
                     }
-                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
+                    skip_ws_back(bytes, &mut p);
                     let we = p;
-                    while p > 0 && is_ident_byte(bytes[p - 1]) {
-                        p -= 1;
-                    }
+                    p = walk_back_rust_ident(src, we);
                     return matches!(&src[p..we], "struct" | "enum" | "union");
                 }
                 b'{' => curly -= 1,
                 b')' => paren += 1,
-                b'(' if paren == 0 && curly == 0 => return true, // `fn f(x: T::)`
+                b'(' if paren == 0 && curly == 0 => return true,
                 b'(' => paren -= 1,
-                b';' if curly == 0 && paren == 0 => return true, // `let x: T::`
+                b';' if curly == 0 && paren == 0 => return true,
                 _ => {}
             }
         }
         return true;
     }
     if matches!(prev, b'<' | b'&') {
-        return true; // `Vec<Point::Output>`, `&Point::Output`
+        return true;
     }
     if prev == b',' {
-        // Generic argument list comma (`Result<Self::Value, A::|>`, `HashMap<K, Self::V>`):
-        // scan back skipping balanced delimiters to check if the enclosing opener is `<`.
-        let mut ang = 0i32;
-        let mut par = 0i32;
-        let mut brk = 0i32;
-        let mut cur = 0i32;
+        let (mut ang, mut par, mut brk, mut cur) = (0i32, 0i32, 0i32, 0i32);
         let floor = i.saturating_sub(256);
         let mut j = i - 1;
         while j > floor {
             j -= 1;
             match bytes[j] {
-                b'>' => {
-                    if j > 0 && bytes[j - 1] == b'-' {
-                        j -= 1; // `->`
-                    } else {
-                        ang += 1;
-                    }
-                }
+                b'>' if j > 0 && bytes[j - 1] == b'-' => j -= 1,
+                b'>' => ang += 1,
                 b'<' if ang == 0 && par == 0 && brk == 0 && cur == 0 => {
-                    // Confirm `<` belongs to a type/generic arg list (not `a < b`).
                     let mut p = j;
-                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
+                    skip_ws_back(bytes, &mut p);
                     if p > 0 && (is_ident_byte(bytes[p - 1]) || bytes[p - 1] == b':') {
                         return true;
                     }
@@ -3223,11 +3619,9 @@ pub(super) fn extract_local_declared_types_in_tree(
             out.insert(vname.to_owned(), s);
         } else if init == "true" || init == "false" {
             out.insert(vname.to_owned(), crate::sig::TypeExpr::simple("bool"));
-        } else if let Some((head, _)) = init.split_once("::new(")
-            && let Some(te) = crate::sig::parse_type_expr(head.trim())
-        {
-            out.insert(vname.to_owned(), te);
-        } else if let Some((head, _)) = init.split_once("::from(")
+        } else if let Some((head, _)) = init
+            .split_once("::new(")
+            .or_else(|| init.split_once("::from("))
             && let Some(te) = crate::sig::parse_type_expr(head.trim())
         {
             out.insert(vname.to_owned(), te);
@@ -3237,6 +3631,64 @@ pub(super) fn extract_local_declared_types_in_tree(
 }
 
 impl NavEngine {
+    /// Zero-Tier-2 O(1) resolution of the expected field `TypeExpr` inside a struct/variant
+    /// record literal (`Config { invalid_input: s.| }`, `Node { kind: SyntaxKind::| }`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_record_field_expected_type(
+        &self,
+        crate_id: u16,
+        from_mod: u32,
+        inline_path: &[String],
+        enclosing_item: Option<u32>,
+        rec_field: &EnclosingRecordFieldCtx,
+        overlay: Option<&DirtyOverlay>,
+    ) -> Option<crate::sig::TypeExpr> {
+        let segs: Vec<&str> = rec_field
+            .struct_path_segs
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let resolved = self.resolver.resolve_path_with_overlay(
+            crate_id,
+            from_mod,
+            inline_path,
+            enclosing_item,
+            &segs,
+            rec_field.is_global,
+            0,
+            overlay,
+        );
+        for gid in resolved {
+            let ugid = self
+                .resolver
+                .unwrap_type_alias_with_overlay(gid, 0, overlay);
+            for child in
+                self.resolver
+                    .find_direct_child_by_name(ugid, &rec_field.field_name, false, overlay)
+            {
+                if let Some(fi) = self.resolver.def_info(child, overlay)
+                    && fi.kind == DefKind::Field
+                {
+                    let ty_str = fi
+                        .signature
+                        .split_once(':')
+                        .map_or(fi.signature.as_str(), |(_, rhs)| rhs)
+                        .trim();
+                    if let Some(te) = crate::sig::parse_type_expr(ty_str) {
+                        let unwrapped = unwrap_wrapper_expected_ty(te, rec_field.wrapper_ctor);
+                        if unwrapped
+                            .head_name()
+                            .is_some_and(|h| !h.is_empty() && h != "_")
+                        {
+                            return Some(unwrapped);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Resolve the expected parameter `(TypeExpr, Option<param_name>)` at `call_arg.arg_idx`
     /// for an enclosing function or method call (`foo(a, <cursor>)`, `x.bar(<cursor>)`),
     /// performing basic generic receiver/turbofish substitution when available.
@@ -3268,31 +3720,15 @@ impl NavEngine {
             } else {
                 let bytes = src.as_bytes();
                 let mut p = (call_arg.open_paren_byte as usize).min(bytes.len());
-                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                    p -= 1;
-                }
-                if p > 0 && bytes[p - 1] == b'>' {
-                    let mut ang = 1i32;
-                    p -= 1;
-                    while p > 0 && ang > 0 {
-                        p -= 1;
-                        match bytes[p] {
-                            b'>' => ang += 1,
-                            b'<' => ang -= 1,
-                            _ => {}
-                        }
-                    }
+                skip_ws_back(bytes, &mut p);
+                if skip_delim_back(bytes, &mut p, b'<', b'>', usize::MAX) {
                     if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
                         p -= 2;
                     }
-                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
+                    skip_ws_back(bytes, &mut p);
                 }
                 let end = p;
-                while p > 0 && is_ident_byte(bytes[p - 1]) {
-                    p -= 1;
-                }
+                p = walk_back_rust_ident(src, end);
                 if p == end {
                     return None;
                 }
@@ -3364,23 +3800,8 @@ impl NavEngine {
         } else {
             let lp = (call_arg.open_paren_byte as usize).min(src.len());
             let before = src[..lp].trim_end();
-            let bytes = before.as_bytes();
-            let mut p = bytes.len();
-            let mut ang = 0i32;
-            while p > 0 {
-                let b = bytes[p - 1];
-                if b == b'>' {
-                    ang += 1;
-                    p -= 1;
-                } else if b == b'<' && ang > 0 {
-                    ang -= 1;
-                    p -= 1;
-                } else if ang > 0 || is_ident_byte(b) || b == b':' || b == b'#' {
-                    p -= 1;
-                } else {
-                    break;
-                }
-            }
+            let mut p = before.len();
+            skip_path_with_generics_back(before.as_bytes(), &mut p);
             before[p..].trim()
         };
         if raw_callee.is_empty() {
@@ -3546,51 +3967,27 @@ impl NavEngine {
         arg_idx: usize,
         overlay: Option<&DirtyOverlay>,
     ) -> Option<(crate::sig::TypeExpr, Option<String>)> {
-        use rsym_parser::SyntaxKind;
         let bytes = src.as_bytes();
         let mut p = (method_tok_start as usize).min(bytes.len());
-        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-            p -= 1;
-        }
+        skip_ws_back(bytes, &mut p);
         if p == 0 || bytes[p - 1] != b'.' {
             return None;
         }
         p -= 1;
-        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-            p -= 1;
-        }
+        skip_ws_back(bytes, &mut p);
         let id_end = p;
-        while p > 0 && is_ident_byte(bytes[p - 1]) {
-            p -= 1;
-        }
+        p = walk_back_rust_ident(src, id_end);
         if p == id_end {
             return None;
         }
         let mut before_id = p;
-        while before_id > 0 && bytes[before_id - 1].is_ascii_whitespace() {
-            before_id -= 1;
-        }
+        skip_ws_back(bytes, &mut before_id);
         if before_id > 0 && matches!(bytes[before_id - 1], b'.' | b':') {
             return None;
         }
         let recv_ident = strip_raw_ident(&src[p..id_end]);
         let recv_ty = if recv_ident == "self" {
-            let mut best_impl: Option<u32> = None;
-            for (nid, node) in tree.nodes.iter().enumerate() {
-                if node.kind == SyntaxKind::IMPL
-                    && node.byte_start != u32::MAX
-                    && node.byte_start <= method_tok_start
-                    && method_tok_start <= node.byte_end
-                    && best_impl
-                        .is_none_or(|b| node.byte_start >= tree.nodes[b as usize].byte_start)
-                {
-                    best_impl = Some(nid as u32);
-                }
-            }
-            let impl_nid = best_impl?;
-            let impl_txt = tree.node_text(src, impl_nid);
-            let hdr = impl_txt.split_once('{').map_or(impl_txt, |(h, _)| h);
-            crate::sig::parse_full_impl(hdr).self_ty?
+            enclosing_impl_self_ty(tree, src, method_tok_start)?
         } else {
             let locals = extract_local_declared_types_in_tree(tree, src, method_tok_start);
             locals.get(recv_ident)?.clone()
