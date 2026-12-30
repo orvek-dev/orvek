@@ -3206,65 +3206,43 @@ pub(super) struct IdleGcReport {
     pub(super) orphan_degraded_removed: usize,
 }
 
-fn is_version_isolated_rsym_world_dir(dir: &Path) -> bool {
-    let parent_is_compat = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(rsym_index::is_compat_dir_name);
-    let grandparent_is_rsym = dir
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        == Some(".rsym");
-    parent_is_compat && grandparent_is_rsym
-}
-
-/// Strictly verify `world_path` resides inside a version-isolated `<ws>/.rsym/f<F>-s<S>/`
-/// directory so custom `--world /shared/dir/world.ridx` overrides NEVER trigger idle GC!
-pub(super) fn is_version_isolated_rsym_world_path(world_path: &Path) -> bool {
-    let Some(active_world_dir) = world_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-    else {
-        return false;
-    };
-    if !is_version_isolated_rsym_world_dir(active_world_dir) {
-        return false;
-    }
-    let canon_dir = canonicalize_clean(active_world_dir);
-    is_version_isolated_rsym_world_dir(&canon_dir)
+/// Strictly verify `world_path` is an existing, readable, current-version `world.ridx` owned
+/// by `ws_root` at its default `<ws_root>/.rsym/f<F>-s<S>/world.ridx` location so custom
+/// `--world` paths and shared/spoofed directories NEVER trigger idle GC!
+pub(super) fn is_owned_idle_gc_world_path(world_path: &Path, ws_root: &Path) -> bool {
+    rsym_index::is_owned_default_workspace_world(world_path, Some(ws_root))
 }
 
 /// Strictly workspace-local, version-dir-scoped orphan shard/lock cleanup executed on the LSP
 /// idle reclaim timer.
 ///
 /// Safety invariants:
-/// - Operates STRICTLY inside a version-isolated `<ws>/.rsym/f<F>-s<S>/` directory (parent
-///   matches `rsym_index::is_compat_dir_name` AND grandparent file_name == `".rsym"`). Custom
-///   `--world /shared/dir/world.ridx` paths outside `.rsym/f*-s*/` cleanly NO-OP!
+/// - Fails closed unless `world_path` passes `rsym_index::open_verified_owned_workspace_world`
+///   against `ws_root`: `world.ridx` MUST exist, open cleanly, match current `FORMAT_VERSION` /
+///   `SEMANTIC_VERSION`, record a matching `workspace_root()`, and reside at the exact default
+///   `<ws_root>/.rsym/f<F>-s<S>/world.ridx` path (custom `--world` paths and shared/spoofed dirs
+///   cleanly NO-OP!).
 /// - NEVER touches active `world.ridx`, Windows snapshot pointers (`world.*.snap.ridx`),
 ///   any shard referenced by `world.ridx`, `plan.json`/`plan.bin`, `world.ridx.stamp`,
 ///   `index.lock`, `config-state.json`, other version directories (`f*-s*`), or global CAS!
 /// - NEVER removes any file newer than `min_age_secs` (default 600s).
 /// - NEVER removes any held `.lock` file (verified via non-blocking exclusive `File::try_lock()`).
-/// - Fails closed (deletes nothing) if `world.ridx` cannot be opened/validated cleanly.
 pub(super) fn run_safe_idle_workspace_orphan_gc(
     world_path: &Path,
+    ws_root: &Path,
     active_degraded: Option<&Path>,
     min_age_secs: u64,
 ) -> IdleGcReport {
     let mut report = IdleGcReport::default();
-    if !is_version_isolated_rsym_world_path(world_path) {
+    let Some(world) = rsym_index::open_verified_owned_workspace_world(world_path, Some(ws_root))
+    else {
+        // Fail closed: missing/unreadable/unowned/custom world must never prune shards!
         return report;
-    }
+    };
     let Some(active_world_dir) = world_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
     else {
-        return report;
-    };
-    let Ok(world) = rsym_store::MmapWorld::open(world_path) else {
-        // Fail closed: if active world.ridx is missing or unreadable, never prune shards!
         return report;
     };
     let now = std::time::SystemTime::now();

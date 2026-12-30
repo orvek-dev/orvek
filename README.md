@@ -212,7 +212,7 @@ Evaluation spans three repository sets (plus `--all-features` runs on `tower`, `
 | Yardstick | Result | Denominator & Methodology Notes |
 | --- | :--- | :--- |
 | **RA `$0` Conformance** | **974/977** in-scope (`99.7%`) | `192` out-of-scope and `4` harness-skipped of `1,173` upstream tests (`bench/ra_conformance.py`) |
-| **SCIP Go-to-Def (Development corpus)** | **98.2%** exact (`2,455/2,500`) | `3/2,500` wrong targets (`0.12%`), `1.7%` honest-unresolved; max P95 `13.0 ms`, max `6.4 MiB` LSP phys (`7.8 MiB` across all Dev benchmarks) |
+| **SCIP Go-to-Def (Development corpus)** | **98.2%** exact (`2,455/2,500`) | `3/2,500` wrong targets (`0.12%`), `1.7%` honest-unresolved; max P95 `13.0 ms`, max `6.4 MiB` LSP phys (`7.8 MiB` across Dev SCIP/Completion; `8.16 MiB` under broken-syntax stress) |
 | **SCIP Go-to-Def (Extended regression corpus)** | **94.8%** exact (`1,211/1,277`) | **`16/1,277` (`1.25%`) raw wrong targets** (`0/1,277` excluding 16 dual workspace-vs-registry `Cargo.lock` SCIP collisions on `rust-analyzer`); max P95 `14.4 ms`, max `6.6 MiB` LSP phys (`7.0 MiB` on `rust-analyzer` across Extended benchmarks) |
 | **SCIP Go-to-Def (Application corpus)** | **98.9%** exact (`1,484/1,500`) | `2/1,500` wrong targets (`0.13%`), `0.9%` honest-unresolved (`axum`, `tonic`, `sqlx`); max P95 `6.6 ms`, max `6.0 MiB` Go-to-Def LSP phys (`7.03 MiB` across all App benchmarks) |
 | **SCIP Find-Refs (Development corpus)** | **98.4%** Micro F1 | Precision `97.8%`, **Recall `98.9%`**, Macro F1 `97.8%` across `500` symbols (`9,739` GT refs); `26` symbols flagged `incomplete`, **`0/500` silent misses** on Dev (`10/1,386` silent misses across all 14 corpus configs: `0/500` Dev, `4/286` extended, `2/300` application, `4/300` `--all-features`) |

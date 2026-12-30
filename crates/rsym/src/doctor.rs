@@ -844,6 +844,37 @@ impl Redactor {
         }
     }
 
+    pub fn redact_path_field(&self, val: &str) -> String {
+        let mut s = val.to_owned();
+        for (needle, repl) in &self.rules {
+            if !needle.is_empty() && s.contains(needle.as_str()) {
+                s = s.replace(needle.as_str(), repl);
+            }
+        }
+        // If the entire field is still an unredacted raw absolute path (including paths with
+        // arbitrary spaces in directory or file names), collapse the whole path cleanly.
+        let trimmed = s.trim();
+        let already_anchored = trimmed.starts_with("<WORKSPACE>")
+            || trimmed.starts_with("<HOME>")
+            || trimmed.starts_with("<TMPDIR>")
+            || trimmed.starts_with("<REDACTED_PATH>")
+            || trimmed.starts_with("file://<");
+        if !already_anchored
+            && !trimmed.contains('\n')
+            && (trimmed.starts_with('/')
+                || trimmed.starts_with("\\\\")
+                || has_windows_drive_prefix(trimmed)
+                || trimmed.starts_with("file://"))
+        {
+            return if trimmed.starts_with("file://") {
+                "file://<REDACTED_PATH>".to_owned()
+            } else {
+                "<REDACTED_PATH>".to_owned()
+            };
+        }
+        self.redact_str(&s)
+    }
+
     pub fn redact_value(&self, val: Value) -> Value {
         match val {
             Value::String(s) => Value::String(self.redact_str(&s)),
@@ -871,6 +902,11 @@ impl Redactor {
                                 ),
                                 other => self.redact_value(other),
                             }
+                        } else if is_path_json_key(&k) {
+                            match v {
+                                Value::String(s) => Value::String(self.redact_path_field(&s)),
+                                other => self.redact_value(other),
+                            }
                         } else {
                             self.redact_value(v)
                         };
@@ -881,6 +917,25 @@ impl Redactor {
             other => other,
         }
     }
+}
+
+fn is_path_json_key(key: &str) -> bool {
+    matches!(
+        key,
+        "workspace_root"
+            | "ws_root"
+            | "world_path"
+            | "active_world_path"
+            | "manifest_path"
+            | "rsym_root"
+            | "active_world_dir"
+            | "global_shards_dir"
+            | "pm_cache_dir"
+            | "target_dir"
+            | "sysroot_dir"
+            | "cwd"
+            | "path"
+    )
 }
 
 fn is_path_env_var(key: &str) -> bool {
@@ -932,6 +987,130 @@ fn is_path_start_boundary(prev: Option<char>) -> bool {
     }
 }
 
+fn is_prose_connector(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "is" | "was"
+            | "are"
+            | "were"
+            | "be"
+            | "been"
+            | "and"
+            | "or"
+            | "but"
+            | "for"
+            | "to"
+            | "in"
+            | "at"
+            | "on"
+            | "of"
+            | "by"
+            | "from"
+            | "with"
+            | "into"
+            | "not"
+            | "no"
+            | "has"
+            | "have"
+            | "missing"
+            | "failed"
+            | "error"
+            | "exists"
+            | "found"
+            | "vs"
+            | "via"
+            | "under"
+            | "over"
+            | "when"
+            | "if"
+            | "then"
+            | "else"
+            | "after"
+            | "before"
+            | "during"
+            | "does"
+            | "did"
+            | "can"
+            | "cannot"
+    )
+}
+
+fn has_known_file_ext(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    [
+        ".ridx", ".rs", ".toml", ".json", ".lock", ".stamp", ".bin", ".tmp", ".log", ".md", ".exe",
+        ".dylib", ".so", ".dll", ".txt", ".yml", ".yaml",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
+}
+
+/// Scan the end offset of a filesystem path starting at index 0 of `after`, allowing spaces inside
+/// directory/file names (e.g. `/srv/Team Alpha/ProjectX/world.ridx` or
+/// `C:\Program Files\My App\world.ridx`) without swallowing surrounding prose like ` and /c/d`.
+fn scan_path_token_end(after: &str, stop_at_colon: bool) -> usize {
+    let is_char_ok = |c: char| is_path_token_char(c) && (!stop_at_colon || c != ':');
+    let mut end = after.find(|c: char| !is_char_ok(c)).unwrap_or(after.len());
+    let bytes = after.as_bytes();
+
+    loop {
+        if end >= bytes.len() || bytes[end] != b' ' {
+            break;
+        }
+        // Look ahead up to 4 space-separated words to see if a path separator (`/` or `\`) or
+        // recognizable file extension continues this path after the space(s).
+        let mut probe = end;
+        let mut matched_end: Option<usize> = None;
+        for step in 0..4usize {
+            if probe >= bytes.len() || bytes[probe] != b' ' {
+                break;
+            }
+            let word_start = probe + 1;
+            if word_start >= bytes.len() {
+                break;
+            }
+            let word_rest = &after[word_start..];
+            let word_len = word_rest
+                .find(|c: char| !is_char_ok(c))
+                .unwrap_or(word_rest.len());
+            if word_len == 0 {
+                break;
+            }
+            let word = &word_rest[..word_len];
+            // A new absolute path, CLI flag, or redacted placeholder starts a distinct token.
+            if word.starts_with('/')
+                || word.starts_with('\\')
+                || word.starts_with('<')
+                || word.starts_with("--")
+                || word.starts_with("http://")
+                || word.starts_with("https://")
+                || word.starts_with("file://")
+                || has_windows_drive_prefix(word)
+            {
+                break;
+            }
+            if word.contains('/') || word.contains('\\') {
+                matched_end = Some(word_start + word_len);
+                break;
+            }
+            if is_prose_connector(word) {
+                break;
+            }
+            if step == 0 && has_known_file_ext(word) {
+                matched_end = Some(word_start + word_len);
+                break;
+            }
+            probe = word_start + word_len;
+        }
+        if let Some(next_end) = matched_end {
+            end = next_end;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 fn redact_remaining_raw_paths(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -950,9 +1129,7 @@ fn redact_remaining_raw_paths(input: &str) -> String {
         if input[i..].starts_with("file://") && is_path_start_boundary(prev) {
             let after = &input[i + "file://".len()..];
             if !after.starts_with('<') {
-                let end_rel = after
-                    .find(|c: char| !is_path_token_char(c))
-                    .unwrap_or(after.len());
+                let end_rel = scan_path_token_end(after, false);
                 if end_rel > 0 {
                     out.push_str("file://<REDACTED_PATH>");
                     i += "file://".len() + end_rel;
@@ -970,9 +1147,7 @@ fn redact_remaining_raw_paths(input: &str) -> String {
                     "/home/<USER>".len()
                 };
                 let rest = &input[i + prefix_len..];
-                let end_rel = rest
-                    .find(|c: char| !is_path_token_char(c))
-                    .unwrap_or(rest.len());
+                let end_rel = scan_path_token_end(rest, true);
                 out.push_str(&input[i..i + prefix_len + end_rel]);
                 i += prefix_len + end_rel;
                 continue;
@@ -981,9 +1156,7 @@ fn redact_remaining_raw_paths(input: &str) -> String {
             // Windows UNC path: `\\host\share...`
             if input[i..].starts_with("\\\\") {
                 let after = &input[i + 2..];
-                let end_rel = after
-                    .find(|c: char| !is_path_token_char(c))
-                    .unwrap_or(after.len());
+                let end_rel = scan_path_token_end(after, false);
                 if end_rel > 0 && after[..end_rel].contains('\\') {
                     out.push_str("<REDACTED_PATH>");
                     i += 2 + end_rel;
@@ -998,20 +1171,16 @@ fn redact_remaining_raw_paths(input: &str) -> String {
                 && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
             {
                 let after = &input[i..];
-                let end_rel = after
-                    .find(|c: char| !is_path_token_char(c))
-                    .unwrap_or(after.len());
+                let end_rel = scan_path_token_end(after, false);
                 out.push_str("<REDACTED_PATH>");
                 i += end_rel;
                 continue;
             }
 
-            // Absolute Unix path: `/seg1/seg2...` (e.g. `/srv/example-project/build`).
+            // Absolute Unix path: `/seg1/seg2...` (e.g. `/srv/Team Alpha/ProjectX/world.ridx`).
             if bytes[i] == b'/' && (i + 1 < len && bytes[i + 1] != b'/') {
                 let after = &input[i..];
-                let end_rel = after
-                    .find(|c: char| !is_path_token_char(c) || c == ':')
-                    .unwrap_or(after.len());
+                let end_rel = scan_path_token_end(after, true);
                 let token = &after[..end_rel];
                 if token.len() >= 3 && token[1..].contains('/') && !token.contains("://") {
                     out.push_str("<REDACTED_PATH>");
@@ -1338,5 +1507,33 @@ mod tests {
             scrubbed["checks"][0]["detail"],
             "missing <REDACTED_PATH> and <REDACTED_PATH>; see https://github.com/rsym-dev/rsym"
         );
+    }
+
+    #[test]
+    fn redactor_scrubs_paths_with_spaces_without_swallowing_prose() {
+        let redactor = Redactor::for_workspace(Path::new("/work/myrepo"));
+        assert_eq!(
+            redactor.redact_str("/srv/Team Alpha/ProjectX/world.ridx"),
+            "<REDACTED_PATH>"
+        );
+        assert_eq!(
+            redactor.redact_str("world /srv/Team Alpha/ProjectX/world.ridx is missing"),
+            "world <REDACTED_PATH> is missing"
+        );
+        assert_eq!(
+            redactor.redact_str("win C:\\Program Files\\My App\\world.ridx and /a/b"),
+            "win <REDACTED_PATH> and <REDACTED_PATH>"
+        );
+        assert_eq!(
+            redactor.redact_str("compare /a/b and /c/d"),
+            "compare <REDACTED_PATH> and <REDACTED_PATH>"
+        );
+        let obj = serde_json::json!({
+            "world_path": "/srv/Team Alpha/My Folder/custom world",
+            "detail": "opened /srv/Team Alpha/ProjectX/world.ridx"
+        });
+        let scrubbed = redactor.redact_value(obj);
+        assert_eq!(scrubbed["world_path"], "<REDACTED_PATH>");
+        assert_eq!(scrubbed["detail"], "opened <REDACTED_PATH>");
     }
 }

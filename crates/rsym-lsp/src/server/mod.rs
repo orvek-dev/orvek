@@ -580,6 +580,8 @@ struct ServerState {
     last_idle_gc_at: Option<Instant>,
     /// Whether safe workspace-local idle orphan GC is enabled (opt-out via `RSYM_IDLE_GC=0` / `idleGc: false`).
     idle_gc_enabled: bool,
+    /// True when the caller explicitly passed `--world <path>`; suppresses automatic idle GC.
+    explicit_world_override: bool,
     progress_seq: u64,
 }
 
@@ -1921,6 +1923,7 @@ fn init_workspace_root_state(
         last_fallback_sig_check: now,
         last_idle_gc_at: None,
         idle_gc_enabled: defaults.idle_gc_enabled,
+        explicit_world_override: explicit_world.is_some(),
         progress_seq: 0,
     };
     (state, initial_world_fresh)
@@ -2049,9 +2052,10 @@ fn route_root_idx_for_uri(roots: &[ServerState], uri: &str, fallback_idx: usize)
 /// Find a surviving workspace root that strictly covers `key` (by longest canonical root prefix,
 /// falling back to indexed world containment — never returning an unrelated sibling root).
 fn find_matching_surviving_root_idx(roots: &[ServerState], key: &Path) -> Option<usize> {
+    let canon_key = canonical_key_tolerant(key);
     let mut best: Option<(usize, usize)> = None;
     for (idx, root) in roots.iter().enumerate() {
-        if key.starts_with(&root.canon_ws_root) {
+        if canon_key.starts_with(&root.canon_ws_root) {
             let depth = root.canon_ws_root.components().count();
             if best.is_none_or(|(_, best_d)| depth > best_d) {
                 best = Some((idx, depth));
@@ -2065,7 +2069,7 @@ fn find_matching_surviving_root_idx(roots: &[ServerState], key: &Path) -> Option
         if root
             .engine
             .as_deref()
-            .is_some_and(|e| world_contains_source_path(e.world(), key))
+            .is_some_and(|e| world_contains_source_path(e.world(), &canon_key))
         {
             return Some(idx);
         }
@@ -3337,17 +3341,20 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             live_engines.push(Arc::clone(eng));
                         }
                         // Deliverable 5: Safe workspace-local orphan shard/lock cleanup strictly
-                        // inside the current version dir (never touching active snapshots, held
-                        // locks, other version dirs, or global CAS).
+                        // inside the workspace's own default version dir (never runs on explicit
+                        // `--world` overrides, unverified dirs, active snapshots, held locks,
+                        // other version dirs, or global CAS).
                         if r.idle_gc_enabled
+                            && !r.explicit_world_override
                             && r.engine_state == EngineState::Full
                             && !r.indexing_in_flight
-                            && is_version_isolated_rsym_world_path(&r.world_path)
+                            && is_owned_idle_gc_world_path(&r.world_path, &r.ws_root)
                             && r.last_idle_gc_at
                                 .is_none_or(|t| t.elapsed() >= IDLE_GC_COOLDOWN)
                         {
                             let _ = run_safe_idle_workspace_orphan_gc(
                                 &r.world_path,
+                                &r.ws_root,
                                 r.active_degraded_world.as_deref(),
                                 min_age,
                             );

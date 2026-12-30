@@ -596,12 +596,20 @@ def evaluate_guardrails(
                     "status": "PASS" if cons_pct >= GUARDRAIL_MIN_REPLAY_CONSISTENCY_PCT else "FAIL",
                 }
             )
+        has_split_schema = isinstance(git_replay.get("real_rs_only_didsave_ms"), dict)
+        legacy_blended = (not has_split_schema) and int(
+            git_replay.get("body_edit_replay_count", 0) or 0
+        ) > 0
         real_ds = git_replay.get("real_rs_only_didsave_ms") or {}
         soak_ds = git_replay.get("synthetic_body_edit_didsave_ms") or {}
         soak_n = int(soak_ds.get("count", git_replay.get("body_edit_replay_count", 0)) or 0)
         soak_p95_raw = soak_ds.get("p95", git_replay.get("body_edit_didsave_p95_ms"))
         real_n = int(real_ds.get("count", git_replay.get("rs_only_commits", 0)) or 0)
-        real_p95_raw = real_ds.get("p95", git_replay.get("rs_only_didsave_p95_ms"))
+        real_p95_raw = (
+            real_ds.get("p95")
+            if has_split_schema
+            else (None if legacy_blended else git_replay.get("rs_only_didsave_p95_ms"))
+        )
         if soak_n > 0 and soak_p95_raw is not None:
             soak_p95 = float(soak_p95_raw)
             real_note = (
@@ -617,6 +625,18 @@ def evaluate_guardrails(
                     "measured": f"{soak_p95:.1f} ms ({soak_n} synthetic body edits{real_note})",
                     "value": soak_p95,
                     "status": "PASS" if soak_p95 <= GUARDRAIL_MAX_REPLAY_DIDSAVE_P95_MS else "FAIL",
+                }
+            )
+        elif legacy_blended and git_replay.get("rs_only_didsave_p95_ms") is not None:
+            blended_p95 = float(git_replay["rs_only_didsave_p95_ms"])
+            guardrails.append(
+                {
+                    "id": "git_replay_didsave_p95",
+                    "name": "Incremental Blended `didSave` P95 Latency (Legacy Schema)",
+                    "threshold": f"<= {GUARDRAIL_MAX_REPLAY_DIDSAVE_P95_MS:.0f} ms",
+                    "measured": f"{blended_p95:.1f} ms (legacy blended: {real_n} real + {soak_n} synthetic edits)",
+                    "value": blended_p95,
+                    "status": "PASS" if blended_p95 <= GUARDRAIL_MAX_REPLAY_DIDSAVE_P95_MS else "FAIL",
                 }
             )
         elif real_p95_raw is None or real_n == 0:
@@ -1287,22 +1307,40 @@ def render_markdown(
     if gr:
         cons_pct_raw = gr.get("consistency_pct")
         cons_rate = (float(cons_pct_raw) / 100.0) if cons_pct_raw is not None else None
+        has_split_schema = isinstance(gr.get("real_rs_only_didsave_ms"), dict)
+        legacy_blended = (not has_split_schema) and int(gr.get("body_edit_replay_count", 0) or 0) > 0
         real_ds = gr.get("real_rs_only_didsave_ms") or {}
         soak_ds = gr.get("synthetic_body_edit_didsave_ms") or {}
         real_n = int(real_ds.get("count", gr.get("rs_only_commits", 0)) or 0)
-        real_p95_raw = real_ds.get("p95", gr.get("rs_only_didsave_p95_ms"))
+        real_p95_raw = (
+            real_ds.get("p95")
+            if has_split_schema
+            else (None if legacy_blended else gr.get("rs_only_didsave_p95_ms"))
+        )
         soak_n = int(soak_ds.get("count", gr.get("body_edit_replay_count", 0)) or 0)
         soak_p95_raw = soak_ds.get("p95", gr.get("body_edit_didsave_p95_ms"))
         ds_parts: list[str] = []
-        if real_p95_raw is not None and real_n > 0:
-            ds_parts.append(f"real rs-only P95 {float(real_p95_raw):.1f}ms ({real_n} commits)")
-        if soak_p95_raw is not None and soak_n > 0:
-            ds_parts.append(f"body-edit soak P95 {float(soak_p95_raw):.1f}ms ({soak_n} synthetic edits)")
+        if legacy_blended and gr.get("rs_only_didsave_p95_ms") is not None:
+            ds_parts.append(
+                f"legacy blended didSave P95 {float(gr['rs_only_didsave_p95_ms']):.1f}ms ({real_n} real + {soak_n} synthetic)"
+            )
+        else:
+            if real_p95_raw is not None and real_n > 0:
+                ds_parts.append(f"real rs-only P95 {float(real_p95_raw):.1f}ms ({real_n} commits)")
+            if soak_p95_raw is not None and soak_n > 0:
+                ds_parts.append(f"body-edit soak P95 {float(soak_p95_raw):.1f}ms ({soak_n} synthetic edits)")
         ds_p95_s = ", ".join(ds_parts) if ds_parts else "didSave P95 N/A"
         idle_s = f", idle {float(gr['idle_phys_mb']):.1f} MiB" if gr.get("idle_phys_mb") is not None else ""
         max_phys_s = f"{float(gr['max_phys_mb']):.1f} MiB" if gr.get("max_phys_mb") is not None else "N/A"
+        real_cc = gr.get("real_consistency_checked")
+        soak_cc = gr.get("body_edit_consistency_checked")
+        parity_split = (
+            f" ({gr.get('real_consistency_matched', 0)}/{real_cc} real + {gr.get('body_edit_consistency_matched', 0)}/{soak_cc} soak)"
+            if real_cc and soak_cc
+            else ""
+        )
         detail_gr = (
-            f"{gr.get('consistency_matched', 0)}/{gr.get('consistency_checked', 0)} cold parity across "
+            f"{gr.get('consistency_matched', 0)}/{gr.get('consistency_checked', 0)} cold parity{parity_split} across "
             f"{gr.get('commits_replayed', 0)} commits ({gr.get('crashes', 0)} crashes, "
             f"{ds_p95_s}, "
             f"max phys {max_phys_s}{idle_s})"
@@ -1733,16 +1771,24 @@ def render_markdown(
 
     # 8. Section 6: Incremental Git Replay Stability
     if gr:
+        has_split_schema = isinstance(gr.get("real_rs_only_didsave_ms"), dict)
+        legacy_blended = (not has_split_schema) and int(gr.get("body_edit_replay_count", 0) or 0) > 0
         real_ds = gr.get("real_rs_only_didsave_ms") or {}
         soak_ds = gr.get("synthetic_body_edit_didsave_ms") or {}
         soak_n = int(soak_ds.get("count", gr.get("body_edit_replay_count", 0)) or 0)
-        real_fp = real_ds.get("fast_path_count", gr.get("incremental_fast_path_count", 0))
-        real_fb = real_ds.get("full_fallback_count", gr.get("full_fallback_count", 0))
+        real_fp = real_ds.get("fast_path_count", gr.get("rs_only_fast_path_count", gr.get("incremental_fast_path_count", 0)))
+        real_fb = real_ds.get("full_fallback_count", gr.get("rs_only_full_fallback_count", gr.get("full_fallback_count", 0)))
+        struct_fb = gr.get("structural_full_fallback_count")
         soak_fp = soak_ds.get("fast_path_count", gr.get("body_edit_fast_path_count", 0))
         soak_fb = soak_ds.get("full_fallback_count", gr.get("body_edit_full_fallback_count", 0))
         soak_hdr = (
             f" | synthetic body-edit soak `{soak_n}` (`{soak_fp}` fast-path, `{soak_fb}` fallback)"
             if soak_n > 0
+            else ""
+        )
+        struct_hdr = (
+            f"; structural full-fallback `{struct_fb}`"
+            if struct_fb is not None
             else ""
         )
         lines.append("## 6. Incremental Editing Stability & Consistency (`bench/git_replay.py`)")
@@ -1752,7 +1798,7 @@ def render_markdown(
             f"(`{str(gr.get('base_commit', ''))[:8]}..{str(gr.get('head_commit', ''))[:8]}`): "
             f"**{gr.get('rs_body_only_commits', 0)}** body-only, **{gr.get('rs_sig_edit_commits', 0)}** sig-edit, "
             f"**{gr.get('structural_commits', 0)}** structural, **{gr.get('non_rs_commits', 0)}** non-`.rs` "
-            f"(real commits: fast-path `{real_fp}` vs fallback `{real_fb}`){soak_hdr}."
+            f"(real `.rs`-only commits: fast-path `{real_fp}`, fallback `{real_fb}`{struct_hdr}){soak_hdr}."
         )
         lines.append("")
         lines.append("| Metric | Value | Notes |")
@@ -1761,6 +1807,13 @@ def render_markdown(
             f"| **Crashes / LSP Errors / Failed Refreshes** | **{gr.get('crashes', 0)} / {gr.get('lsp_errors', 0)} / {gr.get('degraded_or_failed_refreshes', 0)}** | Zero-crash incremental soak |"
         )
         cons_pct_raw = gr.get("consistency_pct")
+        real_cc = gr.get("real_consistency_checked")
+        soak_cc = gr.get("body_edit_consistency_checked")
+        cons_split_note = (
+            f"; {gr.get('real_consistency_matched', 0)}/{real_cc} real commits + {gr.get('body_edit_consistency_matched', 0)}/{soak_cc} soak"
+            if real_cc and soak_cc
+            else ""
+        )
         if cons_pct_raw is None:
             lines.append(
                 f"| **Incremental vs Cold Parity** | `[░░░░░░░░░░]` **N/A** | "
@@ -1771,33 +1824,43 @@ def render_markdown(
             lines.append(
                 f"| **Incremental vs Cold Parity** | `{render_bar(cons_r)}` **{float(cons_pct_raw):.1f}%** | "
                 f"{gr.get('consistency_matched', 0)}/{gr.get('consistency_checked', 0)} matched across {gr.get('checkpoints_count', 0)} checkpoints "
-                f"(non-empty: {gr.get('consistency_non_empty_matched', 0)}/{gr.get('consistency_non_empty_checked', 0)}) |"
+                f"(non-empty: {gr.get('consistency_non_empty_matched', 0)}/{gr.get('consistency_non_empty_checked', 0)}{cons_split_note}) |"
             )
-        body_p95_raw = real_ds.get("body_only_p95", gr.get("rs_body_only_didsave_p95_ms"))
-        sig_p95_raw = real_ds.get("sig_edit_p95", gr.get("rs_sig_edit_didsave_p95_ms"))
+        body_p95_raw = real_ds.get("body_only_p95", None if legacy_blended else gr.get("rs_body_only_didsave_p95_ms"))
+        sig_p95_raw = real_ds.get("sig_edit_p95", None if legacy_blended else gr.get("rs_sig_edit_didsave_p95_ms"))
         body_p95_s = f"{float(body_p95_raw):.1f}ms" if body_p95_raw is not None else "N/A"
         sig_p95_s = f"{float(sig_p95_raw):.1f}ms" if sig_p95_raw is not None else "N/A"
         real_n = int(real_ds.get("count", gr.get("rs_only_commits", 0)) or 0)
-        rs_p50_raw = real_ds.get("p50", gr.get("rs_only_didsave_p50_ms"))
-        rs_p95_raw = real_ds.get("p95", gr.get("rs_only_didsave_p95_ms"))
-        rs_max_raw = real_ds.get("max", gr.get("rs_only_didsave_max_ms"))
-        if rs_p95_raw is None or real_n == 0:
-            rs_lat_s = "**N/A** (0 `.rs`-only commits)"
-        else:
-            rs_lat_s = f"**{fmt_opt_ms(rs_p50_raw)} / {fmt_opt_ms(rs_p95_raw)} / {fmt_opt_ms(rs_max_raw)}**"
-        lines.append(
-            f"| **Real-Commit `.rs`-Only `didSave` Latency (P50 / P95 / Max)** | {rs_lat_s} | "
-            f"{real_n} real commits (body-only P95 {body_p95_s}, sig-edit P95 {sig_p95_s}) |"
-        )
-        if soak_n > 0:
-            soak_p50_raw = soak_ds.get("p50", gr.get("body_edit_didsave_p50_ms"))
-            soak_p95_raw = soak_ds.get("p95", gr.get("body_edit_didsave_p95_ms"))
-            soak_max_raw = soak_ds.get("max", gr.get("body_edit_didsave_max_ms"))
+        if legacy_blended:
+            bl_p50 = gr.get("rs_only_didsave_p50_ms")
+            bl_p95 = gr.get("rs_only_didsave_p95_ms")
+            bl_max = gr.get("rs_only_didsave_max_ms")
             lines.append(
-                f"| **Synthetic Body-Edit Soak `didSave` Latency (P50 / P95 / Max)** | "
-                f"**{fmt_opt_ms(soak_p50_raw)} / {fmt_opt_ms(soak_p95_raw)} / {fmt_opt_ms(soak_max_raw)}** | "
-                f"{soak_n} synthetic body-only edits (fast-path {soak_fp}/{soak_n}) |"
+                f"| **Legacy Blended `didSave` Latency (P50 / P95 / Max)** | "
+                f"**{fmt_opt_ms(bl_p50)} / {fmt_opt_ms(bl_p95)} / {fmt_opt_ms(bl_max)}** | "
+                f"legacy blended schema ({real_n} real commits + {soak_n} synthetic edits) |"
             )
+        else:
+            rs_p50_raw = real_ds.get("p50", gr.get("rs_only_didsave_p50_ms"))
+            rs_p95_raw = real_ds.get("p95", gr.get("rs_only_didsave_p95_ms"))
+            rs_max_raw = real_ds.get("max", gr.get("rs_only_didsave_max_ms"))
+            if rs_p95_raw is None or real_n == 0:
+                rs_lat_s = "**N/A** (0 `.rs`-only commits)"
+            else:
+                rs_lat_s = f"**{fmt_opt_ms(rs_p50_raw)} / {fmt_opt_ms(rs_p95_raw)} / {fmt_opt_ms(rs_max_raw)}**"
+            lines.append(
+                f"| **Real-Commit `.rs`-Only `didSave` Latency (P50 / P95 / Max)** | {rs_lat_s} | "
+                f"{real_n} real commits (fast-path {real_fp}/{real_n}; body-only P95 {body_p95_s}, sig-edit P95 {sig_p95_s}) |"
+            )
+            if soak_n > 0:
+                soak_p50_raw = soak_ds.get("p50", gr.get("body_edit_didsave_p50_ms"))
+                soak_p95_raw = soak_ds.get("p95", gr.get("body_edit_didsave_p95_ms"))
+                soak_max_raw = soak_ds.get("max", gr.get("body_edit_didsave_max_ms"))
+                lines.append(
+                    f"| **Synthetic Body-Edit Soak `didSave` Latency (P50 / P95 / Max)** | "
+                    f"**{fmt_opt_ms(soak_p50_raw)} / {fmt_opt_ms(soak_p95_raw)} / {fmt_opt_ms(soak_max_raw)}** | "
+                    f"{soak_n} synthetic body-only edits (fast-path {soak_fp}/{soak_n}) |"
+                )
         q_p50_s = fmt_opt_ms(gr.get("query_p50_ms"))
         q_p95_s = fmt_opt_ms(gr.get("query_p95_ms"))
         do_p95_s = fmt_opt_ms(gr.get("dirty_overlay_p95_ms"))
@@ -3964,7 +4027,7 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
             : { val: 0, text: M.git_replay_consistency_pct != null ? "Measured" : "—", neutral: true },
           since0: null,
           detail: (M.git_replay_consistency_pct != null || latestDetail.git_replay != null)
-            ? num(M.git_replay_matched != null ? M.git_replay_matched : 0) + "/" + num(M.git_replay_checked != null ? M.git_replay_checked : 0) + " cold parity · " + num(M.git_replay_crashes != null ? M.git_replay_crashes : 0) + " crashes · didSave P95 " + (M.git_replay_didsave_p95_ms != null ? M.git_replay_didsave_p95_ms.toFixed(1) + "ms" : "N/A")
+            ? num(M.git_replay_matched != null ? M.git_replay_matched : 0) + "/" + num(M.git_replay_checked != null ? M.git_replay_checked : 0) + " cold parity · " + num(M.git_replay_crashes != null ? M.git_replay_crashes : 0) + " crashes · " + (M.git_replay_body_edit_soak_p95_ms != null ? ("soak P95 " + M.git_replay_body_edit_soak_p95_ms.toFixed(1) + "ms" + (M.git_replay_real_didsave_p95_ms != null ? " · real P95 " + M.git_replay_real_didsave_p95_ms.toFixed(1) + "ms" : "")) : ("real didSave P95 " + (M.git_replay_real_didsave_p95_ms != null ? M.git_replay_real_didsave_p95_ms.toFixed(1) + "ms" : (M.git_replay_didsave_p95_ms != null ? M.git_replay_didsave_p95_ms.toFixed(1) + "ms" : "N/A"))))
             : "Not measured in this run"
         },
         {
@@ -4537,13 +4600,14 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
       if (sub) {
         var realDsHdr = gr.real_rs_only_didsave_ms || {};
         var soakDsHdr = gr.synthetic_body_edit_didsave_ms || {};
-        var realFpHdr = realDsHdr.fast_path_count != null ? realDsHdr.fast_path_count : gr.incremental_fast_path_count;
-        var realFbHdr = realDsHdr.full_fallback_count != null ? realDsHdr.full_fallback_count : gr.full_fallback_count;
+        var realFpHdr = realDsHdr.fast_path_count != null ? realDsHdr.fast_path_count : (gr.rs_only_fast_path_count != null ? gr.rs_only_fast_path_count : gr.incremental_fast_path_count);
+        var realFbHdr = realDsHdr.full_fallback_count != null ? realDsHdr.full_fallback_count : (gr.rs_only_full_fallback_count != null ? gr.rs_only_full_fallback_count : gr.full_fallback_count);
         var soakNHdr = Number(soakDsHdr.count != null ? soakDsHdr.count : (gr.body_edit_replay_count || 0));
         var soakFpHdr = soakDsHdr.fast_path_count != null ? soakDsHdr.fast_path_count : (gr.body_edit_fast_path_count || 0);
         sub.textContent = "Replayed " + gr.commits_replayed + " sequential commits on " + (gr.repo || "rsym") +
           " (" + String(gr.base_commit || "").slice(0, 8) + ".." + String(gr.head_commit || "").slice(0, 8) +
-          ") · real commits: fast-path " + realFpHdr + " vs fallback " + realFbHdr +
+          ") · real .rs-only commits: fast-path " + realFpHdr + ", fallback " + realFbHdr +
+          (gr.structural_full_fallback_count != null ? " (structural fallback " + gr.structural_full_fallback_count + ")" : "") +
           (soakNHdr > 0 ? " · synthetic body-edit soak: " + soakFpHdr + "/" + soakNHdr + " fast-path" : "");
       }
       var byM = gr.consistency_by_method || {};

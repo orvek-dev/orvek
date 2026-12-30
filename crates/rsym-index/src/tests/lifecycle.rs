@@ -2028,20 +2028,81 @@ fn run_workspace_orphan_gc_refuses_custom_world_outside_rsym_compat_dir() {
         "legacy .rsym/shards/ outside f*-s*/ must not be swept by orphan gc"
     );
 
-    // Case 4: Valid version-isolated `<ws>/.rsym/f<F>-s<S>/world.ridx` IS swept cleanly
-    let valid_compat = tmp
+    // Case 4: Valid `.rsym/f<F>-s<S>/` naming shape WITHOUT an actual `world.ridx` MUST fail closed!
+    let missing_world_compat = tmp
         .path()
-        .join("valid_ws")
+        .join("missing_world_ws")
         .join(".rsym")
         .join(compat_dir_name());
-    let valid_shards = valid_compat.join("shards");
-    fs::create_dir_all(&valid_shards).unwrap();
-    let valid_world = valid_compat.join("world.ridx");
-    let orphan_ridx = valid_shards.join("orphan.ridx");
+    let missing_world_shards = missing_world_compat.join("shards");
+    fs::create_dir_all(&missing_world_shards).unwrap();
+    let missing_world_path = missing_world_compat.join("world.ridx");
+    let unverified_ridx = missing_world_shards.join("orphan.ridx");
+    fs::write(&unverified_ridx, b"orphan bytes").unwrap();
+
+    let rep4 = run_workspace_orphan_gc(&missing_world_path, 0).expect("missing world gc");
+    assert_eq!(rep4, GcReport::default());
+    assert!(
+        unverified_ridx.is_file(),
+        "orphan gc MUST fail closed when world.ridx does not exist"
+    );
+
+    // Case 5: Real workspace indexed to a custom `.rsym/f<F>-s<S>/world.ridx` OUTSIDE the workspace
+    // (same naming shape, different owner!) MUST fail closed!
+    let real_ws = tmp.path().join("real_ws");
+    fs::create_dir_all(real_ws.join("src")).unwrap();
+    fs::write(
+        real_ws.join("Cargo.toml"),
+        "[package]\nname = \"gc_owner_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(real_ws.join("src/lib.rs"), "pub fn owned() -> u32 { 42 }\n").unwrap();
+    let global_shards = tmp.path().join("global_shards");
+    let spoofed_compat = tmp
+        .path()
+        .join("shared_spoof")
+        .join(".rsym")
+        .join(compat_dir_name());
+    let spoofed_world = spoofed_compat.join("world.ridx");
+    crate::index_workspace(&crate::IndexOptions {
+        manifest_path: real_ws.join("Cargo.toml"),
+        world_path: spoofed_world.clone(),
+        shards_dir: global_shards.clone(),
+        include_std: false,
+        threads: 2,
+        allow_proc_macros: false,
+        cargo_cfg: crate::CargoConfig::default(),
+    })
+    .unwrap();
+    let spoofed_orphan = spoofed_compat.join("shards").join("other.ridx");
+    fs::write(&spoofed_orphan, b"shared sibling shard").unwrap();
+    let rep5 = run_workspace_orphan_gc(&spoofed_world, 0).expect("spoofed compat gc");
+    assert_eq!(rep5, GcReport::default());
+    assert!(
+        spoofed_orphan.is_file(),
+        "shared dir mimicking .rsym/f*-s*/ with mismatched workspace_root must NEVER be swept"
+    );
+
+    // Case 6: Genuine owned `<ws>/.rsym/f<F>-s<S>/world.ridx` sweeps ONLY unreferenced orphans
+    // while keeping active referenced shards untouched.
+    let owned_world = crate::default_world_path(&real_ws);
+    crate::index_workspace(&crate::IndexOptions {
+        manifest_path: real_ws.join("Cargo.toml"),
+        world_path: owned_world.clone(),
+        shards_dir: global_shards,
+        include_std: false,
+        threads: 2,
+        allow_proc_macros: false,
+        cargo_cfg: crate::CargoConfig::default(),
+    })
+    .unwrap();
+    let owned_shards = owned_world.parent().unwrap().join("shards");
+    let orphan_ridx = owned_shards.join("orphan.ridx");
     fs::write(&orphan_ridx, b"orphan bytes").unwrap();
 
-    let rep4 = run_workspace_orphan_gc(&valid_world, 0).expect("valid compat dir gc");
-    assert_eq!(rep4.ws_shards_removed, 1);
-    assert_eq!(rep4.ws_shards_bytes_freed, 12);
+    let rep6 = run_workspace_orphan_gc(&owned_world, 0).expect("owned compat dir gc");
+    assert_eq!(rep6.ws_shards_removed, 1);
+    assert_eq!(rep6.ws_shards_bytes_freed, 12);
+    assert!(rep6.protected_active_shards >= 1);
     assert!(!orphan_ridx.exists());
 }

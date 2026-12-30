@@ -603,6 +603,7 @@ fn build_query_snapshot_shares_unchanged_dirty_files_and_handles_close_reopen() 
         last_fallback_sig_check: now,
         last_idle_gc_at: None,
         idle_gc_enabled: true,
+        explicit_world_override: false,
         progress_seq: 0,
     };
 
@@ -873,6 +874,7 @@ fn make_test_server_state(
         last_fallback_sig_check: now,
         last_idle_gc_at: None,
         idle_gc_enabled: true,
+        explicit_world_override: false,
         progress_seq: 0,
     }
 }
@@ -3333,7 +3335,7 @@ fn safe_idle_workspace_orphan_gc_respects_all_safety_invariants() {
         "expected at least one active workspace shard"
     );
 
-    let report = run_safe_idle_workspace_orphan_gc(&world_path, Some(&active_deg), 600);
+    let report = run_safe_idle_workspace_orphan_gc(&world_path, &ws, Some(&active_deg), 600);
     drop(held_handle);
 
     assert_eq!(
@@ -3514,14 +3516,22 @@ fn safe_idle_workspace_orphan_gc_skips_custom_world_outside_version_isolated_rsy
             .unwrap();
     };
 
-    // Test three non-version-isolated custom `--world` locations:
+    // Test four non-owned custom `--world` locations:
     // 1. `/shared/dir/world.ridx` (arbitrary shared directory)
     // 2. `/shared/f1-s1/world.ridx` (compat dir name, but grandparent is NOT `.rsym`)
     // 3. `<ws>/.rsym/world.ridx` (inside `.rsym`, but NOT inside a version-isolated `f*-s*` subdir)
+    // 4. `/shared_spoof/.rsym/f<F>-s<S>/world.ridx` (EXACT `.rsym/f*-s*/` naming shape, but NOT
+    //    owned by `ws` — e.g. a shared cache directory mimicking `.rsym/f1-s1/`)
     let custom_worlds = [
         dir.join("shared").join("world.ridx"),
-        dir.join("shared_compat").join("f1-s1").join("world.ridx"),
+        dir.join("shared_compat")
+            .join(rsym_index::compat_dir_name())
+            .join("world.ridx"),
         ws.join(".rsym").join("world.ridx"),
+        dir.join("shared_spoof")
+            .join(".rsym")
+            .join(rsym_index::compat_dir_name())
+            .join("world.ridx"),
     ];
 
     for world_path in &custom_worlds {
@@ -3552,10 +3562,10 @@ fn safe_idle_workspace_orphan_gc_skips_custom_world_outside_version_isolated_rsy
         write_aged(&sibling_deg, b"other-deg");
 
         assert!(
-            !is_version_isolated_rsym_world_path(world_path),
-            "custom world path {world_path:?} must NOT qualify as version-isolated .rsym/f*-s*/"
+            !is_owned_idle_gc_world_path(world_path, &ws),
+            "custom/spoofed world path {world_path:?} must NOT pass real workspace ownership verification"
         );
-        let report = run_safe_idle_workspace_orphan_gc(world_path, None, 600);
+        let report = run_safe_idle_workspace_orphan_gc(world_path, &ws, None, 600);
         assert_eq!(
             report,
             IdleGcReport::default(),

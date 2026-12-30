@@ -1659,6 +1659,10 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
         dirty_overlay_errors = 0
         incremental_fast_path_count = 0
         full_fallback_count = 0
+        rs_only_fast_path_count = 0
+        rs_only_full_fallback_count = 0
+        structural_fast_path_count = 0
+        structural_full_fallback_count = 0
         rs_only_full_fallback_macro_heuristic = 0
 
         cat_counts: dict[str, int] = defaultdict(int)
@@ -1810,9 +1814,11 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
                     rs_sig_latencies.append(refresh_ms)
                 if refresh_mode == "incremental":
                     incremental_fast_path_count += 1
+                    rs_only_fast_path_count += 1
                     incremental_fast_path_latencies.append(refresh_ms)
                 elif refresh_mode == "full":
                     full_fallback_count += 1
+                    rs_only_full_fallback_count += 1
                     # Detect whether any modified .rs file tripped `plan.rs`'s substring heuristic
                     # (`src.contains("macro_export") && src.contains("macro_rules!")`).
                     for rel in rs_mod:
@@ -1852,8 +1858,10 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
                 structural_latencies.append(refresh_ms)
                 if refresh_mode == "incremental":
                     incremental_fast_path_count += 1
+                    structural_fast_path_count += 1
                 elif refresh_mode == "full":
                     full_fallback_count += 1
+                    structural_full_fallback_count += 1
                 if not ok_end or refresh_mode in ("degraded", "error"):
                     degraded_or_failed += 1
 
@@ -2107,8 +2115,8 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             "sig_edit_count": len(rs_sig_latencies),
             "sig_edit_p50": real_sig_p50,
             "sig_edit_p95": real_sig_p95,
-            "fast_path_count": incremental_fast_path_count,
-            "full_fallback_count": full_fallback_count,
+            "fast_path_count": rs_only_fast_path_count,
+            "full_fallback_count": rs_only_full_fallback_count,
         }
         synthetic_body_edit_didsave_ms = {
             "count": len(body_edit_latencies),
@@ -2119,6 +2127,16 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             "full_fallback_count": body_edit_res["full_fallback_count"],
         }
 
+        real_rs_p95_pass = (
+            None
+            if real_rs_p95 is None
+            else (real_rs_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
+        )
+        soak_p95_pass = (
+            None
+            if soak_p95 is None
+            else (soak_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
+        )
         guardrails = {
             "zero_crashes": crashes == 0,
             "zero_lsp_errors": lsp_errors == 0,
@@ -2127,27 +2145,11 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
                 if consistency_pct is None
                 else (consistency_pct >= GUARDRAIL_MIN_CONSISTENCY_PCT)
             ),
-            "real_rs_only_didsave_p95_pass": (
-                None
-                if real_rs_p95 is None
-                else (real_rs_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
-            ),
-            "synthetic_body_edit_didsave_p95_pass": (
-                None
-                if soak_p95 is None
-                else (soak_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
-            ),
-            # When `--body-edits > 0`, the <=40ms fast-path guardrail evaluates the dedicated
-            # body-edit soak explicitly; otherwise it evaluates real `.rs`-only commits directly.
-            "rs_only_didsave_p95_pass": (
-                (soak_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
-                if soak_p95 is not None
-                else (
-                    None
-                    if real_rs_p95 is None
-                    else (real_rs_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
-                )
-            ),
+            "real_rs_only_didsave_p95_pass": real_rs_p95_pass,
+            "synthetic_body_edit_didsave_p95_pass": soak_p95_pass,
+            # Legacy compatibility alias: strictly reflects real `.rs`-only commits (never
+            # overridden by synthetic body-edit soak pass status).
+            "rs_only_didsave_p95_pass": real_rs_p95_pass,
             "idle_phys_pass": (
                 None if idle_phys_mb is None else (idle_phys_mb <= GUARDRAIL_MAX_IDLE_PHYS_MB)
             ),
@@ -2188,9 +2190,13 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             "structural_commits": (
                 cat_counts["file_structural"] + cat_counts["manifest_structural"]
             ),
+            "structural_fast_path_count": structural_fast_path_count,
+            "structural_full_fallback_count": structural_full_fallback_count,
             "non_rs_commits": cat_counts["non_rs"],
             "incremental_fast_path_count": incremental_fast_path_count,
             "full_fallback_count": full_fallback_count,
+            "rs_only_fast_path_count": rs_only_fast_path_count,
+            "rs_only_full_fallback_count": rs_only_full_fallback_count,
             "rs_only_full_fallback_macro_heuristic_count": rs_only_full_fallback_macro_heuristic,
             "rs_only_didsave_p50_ms": real_rs_p50,
             "rs_only_didsave_p95_ms": real_rs_p95,

@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::compat::{IndexCompatibilityReport, check_index_compatibility};
 use crate::config_state::{ConfigIntentSource, load_workspace_config_state};
 use crate::discovery::{CargoConfig, load_workspace_cache_config};
-use crate::{compat_dir_name, is_compat_dir_name, rsym_root_dir_for, world_dir_for};
+use crate::{
+    compat_dir_name, default_world_path, is_compat_dir_name, rsym_root_dir_for, world_dir_for,
+};
 
 /// Default minimum age (seconds) before unreferenced shards, locks, or inactive version dirs
 /// become eligible for garbage collection (protects concurrent in-flight indexing).
@@ -942,34 +944,115 @@ pub fn run_cache_gc(
 }
 
 /// Safe, strictly workspace-local orphan shard/lock cleanup confined exclusively to the active
+fn is_strict_current_compat_world_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name == compat_dir_name() && is_compat_dir_name(name))
+        && dir
+            .parent()
+            .is_some_and(|gp| gp.file_name() == Some(OsStr::new(".rsym")))
+}
+
+/// Strictly verify that `world_path` is an existing, readable, current-version `world.ridx`
+/// owned by a real workspace at its default version-isolated `<ws>/.rsym/f<F>-s<S>/world.ridx`
+/// location (and, when `expected_ws_root` is provided, matches that workspace).
+///
+/// Rejects:
+/// - Missing or unreadable `world.ridx` (fail-closed: never prune shards without live index)
+/// - Custom `--world` paths outside `<ws>/.rsym/f<F>-s<S>/`
+/// - Shared or copied directories that merely mimic the `.rsym/f<F>-s<S>/` naming shape whose
+///   recorded `world.workspace_root()` does not own that directory
+/// - Symlinked `.rsym/f<F>-s<S>` directories pointing into a shared directory outside `.rsym`
+pub fn open_verified_owned_workspace_world(
+    world_path: &Path,
+    expected_ws_root: Option<&Path>,
+) -> Option<MmapWorld> {
+    if !world_path.is_file() {
+        return None;
+    }
+    let active_world_dir = world_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())?;
+    if !is_strict_current_compat_world_dir(active_world_dir) {
+        return None;
+    }
+    let canon_world = canonicalize_clean(world_path);
+    let canon_dir = canon_world.parent()?;
+    if !is_strict_current_compat_world_dir(canon_dir) {
+        return None;
+    }
+    let world = MmapWorld::open(world_path).ok()?;
+    if world.format_version() != FORMAT_VERSION || world.semantic_version() != SEMANTIC_VERSION {
+        return None;
+    }
+    let indexed_raw = world.workspace_root();
+    if indexed_raw.is_empty() {
+        return None;
+    }
+    let indexed_root = Path::new(indexed_raw);
+    if !indexed_root.is_dir() {
+        return None;
+    }
+    if let Some(ws_root) = expected_ws_root {
+        if crate::compat::workspace_root_matches(&world, ws_root, Some(ws_root)).is_err() {
+            return None;
+        }
+        let expected_default = canonicalize_clean(&default_world_path(ws_root));
+        if canon_world != expected_default {
+            return None;
+        }
+    } else {
+        let owns_root = canon_world == canonicalize_clean(&default_world_path(indexed_root));
+        let owns_member = !owns_root
+            && world.crates().iter().any(|c| {
+                if c.is_workspace == 0 {
+                    return false;
+                }
+                let cp = world.str_at(c.root_path_off);
+                !cp.is_empty()
+                    && canon_world == canonicalize_clean(&default_world_path(Path::new(cp)))
+            });
+        if !owns_root && !owns_member {
+            return None;
+        }
+    }
+    Some(world)
+}
+
+/// Returns `true` iff `world_path` passes full real-workspace ownership verification via
+/// [`open_verified_owned_workspace_world`].
+pub fn is_owned_default_workspace_world(
+    world_path: &Path,
+    expected_ws_root: Option<&Path>,
+) -> bool {
+    open_verified_owned_workspace_world(world_path, expected_ws_root).is_some()
+}
+
+/// Safe, workspace-local orphan shard/lock cleanup restricted strictly to the active
 /// version directory (`<ws>/.rsym/f<F>-s<S>/shards/`).
 ///
 /// Designed for idle background maintenance (e.g. `rsym-lsp` idle timer):
-/// - NEVER runs on custom `--world` paths outside `<ws>/.rsym/f<F>-s<S>/` (returns empty report)
+/// - Fails closed unless `world_path` passes [`open_verified_owned_workspace_world`] (exists,
+///   opens cleanly, and is owned by its recorded workspace's default `<ws>/.rsym/f<F>-s<S>/world.ridx`)
+/// - NEVER runs on custom `--world` paths, missing `world.ridx`, or unrelated shared dirs
 /// - NEVER touches active shards referenced by `world.ridx`
 /// - NEVER touches held `.lock` files or anything newer than `min_age_secs`
 /// - NEVER touches other version directories (`f*-s*`), legacy root files, or global CAS / `pm-cache`
 pub fn run_workspace_orphan_gc(world_path: &Path, min_age_secs: u64) -> io::Result<GcReport> {
-    let active_world_dir = world_dir_for(world_path);
-    let is_isolated_compat_dir = active_world_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(is_compat_dir_name)
-        && active_world_dir
-            .parent()
-            .is_some_and(|gp| gp.file_name() == Some(OsStr::new(".rsym")));
-    if !is_isolated_compat_dir {
+    let Some(world) = open_verified_owned_workspace_world(world_path, None) else {
         return Ok(GcReport::default());
-    }
-
+    };
+    let active_world_dir = world_dir_for(world_path);
     let now = SystemTime::now();
-    let active_shards = load_active_world_shards(world_path);
+    let mut protected: FxHashSet<String> =
+        FxHashSet::with_capacity_and_hasher(world.crates().len(), Default::default());
+    for c in world.crates() {
+        let hex = blake3::Hash::from(c.crate_blake3).to_hex();
+        protected.insert(format!("{hex}.ridx"));
+    }
     let mut report = GcReport {
         dry_run: false,
-        protected_active_shards: match &active_shards {
-            ActiveWorldShards::Known(set) => set.len(),
-            ActiveWorldShards::Absent | ActiveWorldShards::Unreadable => 0,
-        },
+        protected_active_shards: protected.len(),
         ..Default::default()
     };
 
@@ -988,12 +1071,8 @@ pub fn run_workspace_orphan_gc(world_path: &Path, min_age_secs: u64) -> io::Resu
             if !is_ridx && !is_tmp {
                 continue;
             }
-            if is_ridx {
-                match &active_shards {
-                    ActiveWorldShards::Known(set) if set.contains(name) => continue,
-                    ActiveWorldShards::Unreadable => continue,
-                    ActiveWorldShards::Known(_) | ActiveWorldShards::Absent => {}
-                }
+            if is_ridx && protected.contains(name) {
+                continue;
             }
             let path = entry.path();
             let Ok(md) = fs::symlink_metadata(&path) else {

@@ -1267,12 +1267,19 @@ pub fn compute_diff_impact(
             // relative to `ws_root` without double-prefixing `services/api/services/api/...`
             // and without pulling unrelated sibling directories into `changed_files`.
             let out = Command::new("git")
-                .args(["-c", "diff.noprefix=false"])
+                .args([
+                    "-c",
+                    "diff.noprefix=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                ])
                 .arg("-C")
                 .arg(git_dir)
                 .args([
                     "diff",
                     "--relative",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
                     "--unified=0",
                     "--no-color",
                     "--no-ext-diff",
@@ -1506,6 +1513,12 @@ pub fn compute_diff_impact(
             {
                 pub_apis_map
                     .entry(key.clone())
+                    .and_modify(|e| {
+                        if 1 < e.hop {
+                            e.hop = 1;
+                            e.via = "caller".to_owned();
+                        }
+                    })
                     .or_insert_with(|| AffectedPublicApi {
                         id: c.id.clone(),
                         path: c.path.clone(),

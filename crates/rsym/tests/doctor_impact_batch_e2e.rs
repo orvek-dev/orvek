@@ -887,3 +887,139 @@ fn bugreport_redact_scrubs_cargo_target_dir_env_in_markdown_and_json_e2e() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn impact_diff_nested_git_repo_with_mnemonic_prefix_e2e() {
+    let root = fresh_temp_dir("impact-diff-mnemonic");
+    let git_root = root.join("monorepo");
+    let subpkg = git_root.join("services/api");
+    let shards = root.join("global_shards");
+    fs::create_dir_all(subpkg.join("src")).unwrap();
+    fs::create_dir_all(&shards).unwrap();
+    let shards_s = shards.to_string_lossy().into_owned();
+
+    fs::write(
+        subpkg.join("Cargo.toml"),
+        "[package]\nname = \"mnemonic_api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        subpkg.join("src/lib.rs"),
+        "fn helper(v: u32) -> u32 {\n    v + 1\n}\n\npub fn endpoint(x: u32) -> u32 {\n    helper(x) * 2\n}\n",
+    )
+    .unwrap();
+
+    run_git(&git_root, &["init", "-q"]);
+    run_git(&git_root, &["config", "user.email", "test@example.com"]);
+    run_git(&git_root, &["config", "user.name", "Test User"]);
+    // Enable mnemonic prefixes (`i/`, `w/`, `c/` instead of `a/`, `b/`) — rsym MUST still parse cleanly.
+    run_git(&git_root, &["config", "diff.mnemonicPrefix", "true"]);
+    run_git(&git_root, &["add", "."]);
+    run_git(&git_root, &["commit", "-q", "-m", "init"]);
+
+    fs::write(
+        subpkg.join("src/lib.rs"),
+        "fn helper(v: u32) -> u32 {\n    v + 9\n}\n\npub fn endpoint(x: u32) -> u32 {\n    helper(x) * 2\n}\n",
+    )
+    .unwrap();
+
+    let (rci, _, erri) = run_rsym(&subpkg, &["index", "--no-std", "--cache-dir", &shards_s]);
+    assert_eq!(rci, 0, "index failed: {erri}");
+
+    let (rc, out, err) = run_rsym(
+        &subpkg,
+        &[
+            "--format",
+            "agent",
+            "--max-bytes",
+            "0",
+            "--cache-dir",
+            &shards_s,
+            "impact",
+            "--diff",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc, 0, "mnemonicPrefix impact --diff failed: {err}");
+    let v: Value = serde_json::from_str(out.trim()).expect("valid agent JSON");
+    assert_eq!(v["changed_files"], serde_json::json!(["src/lib.rs"]), "{v}");
+    assert!(
+        v["modified_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["path"] == "mnemonic_api::helper"),
+        "expected mnemonic_api::helper in modified_symbols: {v}"
+    );
+    assert!(
+        v["affected_public_apis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["path"] == "mnemonic_api::endpoint"),
+        "expected mnemonic_api::endpoint in affected_public_apis: {v}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bugreport_redact_scrubs_paths_with_spaces_in_markdown_and_json_e2e() {
+    let root = fresh_temp_dir("bugreport-redact-spaces");
+    let (ws, shards) = build_two_crate_workspace(&root);
+    let shards_s = shards.to_string_lossy().into_owned();
+    let spaced_world = "/srv/Team Alpha/ProjectX/world.ridx";
+
+    let out_md = Command::new(rsym_bin())
+        .current_dir(&ws)
+        .args([
+            "--world",
+            spaced_world,
+            "--cache-dir",
+            &shards_s,
+            "bugreport",
+            "--redact",
+        ])
+        .output()
+        .expect("spawn bugreport markdown with spaced world");
+    assert!(
+        out_md.status.success(),
+        "bugreport markdown failed: {}",
+        String::from_utf8_lossy(&out_md.stderr)
+    );
+    let md_str = String::from_utf8_lossy(&out_md.stdout);
+    assert!(
+        !md_str.contains("Team Alpha")
+            && !md_str.contains("Alpha/ProjectX")
+            && !md_str.contains("ProjectX"),
+        "redacted markdown leaked spaced path:\n{md_str}"
+    );
+
+    let out_json = Command::new(rsym_bin())
+        .current_dir(&ws)
+        .args([
+            "--world",
+            spaced_world,
+            "--cache-dir",
+            &shards_s,
+            "--json",
+            "bugreport",
+            "--redact",
+        ])
+        .output()
+        .expect("spawn bugreport json with spaced world");
+    assert!(
+        out_json.status.success(),
+        "bugreport json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let json_str = String::from_utf8_lossy(&out_json.stdout);
+    assert!(
+        !json_str.contains("Team Alpha")
+            && !json_str.contains("Alpha/ProjectX")
+            && !json_str.contains("ProjectX"),
+        "redacted JSON leaked spaced path:\n{json_str}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1366,20 +1366,37 @@ pub(super) fn parse_params<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) fn canonical_key(path: &Path) -> PathBuf {
-    canonicalize_clean(path)
+    canonical_key_tolerant(path)
 }
 
+/// Canonicalize `path`, walking up to the deepest existing ancestor when `path` itself does not
+/// yet exist on disk (e.g. unsaved new files opened under a symlinked root such as `/tmp` vs
+/// `/private/tmp` on macOS). Ensures `didOpen`/`didChange`/root-migration keys always align with
+/// canonical workspace roots before and after saving!
 pub(super) fn canonical_key_tolerant(path: &Path) -> PathBuf {
-    let c = canonicalize_clean(path);
-    if c.exists() {
-        return c;
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canonicalize_clean(&canon);
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && !parent.as_os_str().is_empty()
-    {
-        return canonicalize_clean(parent).join(name);
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut resolved = canonicalize_clean(&canon_parent);
+            for comp in missing.into_iter().rev() {
+                resolved.push(comp);
+            }
+            return resolved;
+        }
+        cur = parent;
     }
-    c
+    canonicalize_clean(path)
 }
 
 pub(super) fn resolve_doc_pos(

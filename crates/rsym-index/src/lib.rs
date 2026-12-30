@@ -29,7 +29,8 @@ use rsym_store::{
 pub use crate::cache_gc::{
     CacheInfo, DEFAULT_GC_MIN_AGE_SECS, DEFAULT_GLOBAL_CACHE_WARN_MB, DEFAULT_WS_CACHE_WARN_MB,
     GcOptions, GcReport, InactiveVersionDirInfo, IndexStatusInfo, inspect_cache_info,
-    inspect_index_status, run_cache_gc, run_workspace_orphan_gc,
+    inspect_index_status, is_owned_default_workspace_world, open_verified_owned_workspace_world,
+    run_cache_gc, run_workspace_orphan_gc,
 };
 pub use crate::compat::{
     IncompatibleReason, IncompleteReason, IndexCompatibility, IndexCompatibilityReport,

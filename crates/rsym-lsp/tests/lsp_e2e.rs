@@ -12526,3 +12526,182 @@ fn empty_workspace_folders_no_underflow_panic_and_dynamic_add_e2e() {
         .unwrap();
     srv.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_nested_workspace_root_removal_preserves_unsaved_nonexistent_doc_e2e() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("symlink-nested-unsaved-doc");
+    let real_parent = tmp.0.join("real_parent");
+    let real_child = real_parent.join("sub");
+    fs::create_dir_all(real_parent.join("src")).unwrap();
+    fs::create_dir_all(real_child.join("src")).unwrap();
+    fs::write(
+        real_parent.join("Cargo.toml"),
+        "[package]\nname = \"sym_parent\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(real_parent.join("src/lib.rs"), "pub fn parent_fn() {}\n").unwrap();
+    fs::write(
+        real_child.join("Cargo.toml"),
+        "[package]\nname = \"sym_child\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(real_child.join("src/lib.rs"), "pub fn child_fn() {}\n").unwrap();
+
+    // Access the workspace through a symlinked alias directory (mirroring macOS `/tmp` -> `/private/tmp`).
+    let link_parent = tmp.0.join("link_parent");
+    symlink(&real_parent, &link_parent).unwrap();
+    let link_child = link_parent.join("sub");
+    let unsaved_via_link = link_child.join("src/unsaved_new.rs");
+    assert!(
+        !unsaved_via_link.exists(),
+        "unsaved buffer must not exist on disk"
+    );
+
+    let parent_uri = Url::from_file_path(&link_parent).unwrap().to_string();
+    let child_uri = Url::from_file_path(&link_child).unwrap().to_string();
+    let unsaved_uri = Url::from_file_path(&unsaved_via_link).unwrap().to_string();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: None,
+        world_path: None,
+        shards_dir: Some(tmp.0.join("shards")),
+        include_std: false,
+        diagnostics: false,
+        syntax_diagnostics: false,
+        threads: 2,
+        isolate_indexer: false,
+        ..LspConfig::default()
+    };
+    let srv = std::thread::spawn(move || {
+        run_with_connection(&srv_conn, cfg).expect("symlink nested unsaved doc lsp server");
+    });
+
+    let _ = send_req(
+        &cli_conn,
+        1,
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": parent_uri,
+            "workspaceFolders": [
+                { "uri": parent_uri, "name": "parent" },
+                { "uri": child_uri, "name": "child" }
+            ],
+            "capabilities": { "window": { "workDoneProgress": true } }
+        }),
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+    wait_index_done(&cli_conn);
+    wait_index_done(&cli_conn);
+
+    // Open an unsaved non-existent file through the symlinked alias path.
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({
+                "textDocument": {
+                    "uri": unsaved_uri,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": "pub fn before() {}\n"
+                }
+            }),
+        )))
+        .unwrap();
+
+    let syms_before = send_req(
+        &cli_conn,
+        2,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": unsaved_uri } }),
+    );
+    assert!(
+        syms_before
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["name"] == json!("before"))),
+        "expected `before` before child root removal: {syms_before:?}"
+    );
+
+    // Remove nested child root; buffer MUST migrate cleanly to surviving parent root despite symlink alias.
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeWorkspaceFolders".to_owned(),
+            json!({
+                "event": {
+                    "added": [],
+                    "removed": [{ "uri": child_uri, "name": "child" }]
+                }
+            }),
+        )))
+        .unwrap();
+
+    let syms_after_remove = send_req(
+        &cli_conn,
+        3,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": unsaved_uri } }),
+    );
+    assert!(
+        syms_after_remove
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["name"] == json!("before"))),
+        "unsaved buffer through symlink alias must survive nested root removal: {syms_after_remove:?}"
+    );
+
+    // Apply incremental edit inserting `after()` on line 1; BOTH `before` and `after` must be present.
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": unsaved_uri, "version": 2 },
+                "contentChanges": [{
+                    "range": {
+                        "start": { "line": 1, "character": 0 },
+                        "end": { "line": 1, "character": 0 }
+                    },
+                    "text": "pub fn after() {}\n"
+                }]
+            }),
+        )))
+        .unwrap();
+
+    let syms_after_edit = send_req(
+        &cli_conn,
+        4,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": unsaved_uri } }),
+    );
+    let names: Vec<&str> = syms_after_edit
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"before") && names.contains(&"after"),
+        "incremental edit after symlinked root removal must preserve both `before` and `after`, got: {names:?}"
+    );
+
+    let _ = send_req(&cli_conn, 99, "shutdown", Value::Null);
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    srv.join().unwrap();
+}
