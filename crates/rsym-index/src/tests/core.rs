@@ -1941,3 +1941,71 @@ fn rsym_dir_auto_creates_gitignore_and_cachedir_tag_without_clobbering() {
     assert!(!custom_dir.join(".gitignore").exists());
     assert!(!custom_dir.join("CACHEDIR.TAG").exists());
 }
+
+#[test]
+fn classic_out_dir_prefix_sibling_packages_do_not_cross_contaminate() {
+    let tmp = TempDirGuard::new("out-dir-sibling-iso");
+    let ws = tmp.path().join("ws");
+
+    write_test_file(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"demo\", \"demo-support\"]\nresolver = \"2\"\n",
+    );
+    write_test_file(
+        &ws.join("demo/Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_test_file(
+        &ws.join("demo/src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+    );
+    write_test_file(
+        &ws.join("demo-support/Cargo.toml"),
+        "[package]\nname = \"demo-support\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_test_file(
+        &ws.join("demo-support/src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+    );
+
+    // Classic Cargo OUT_DIR layout where `demo-support` is newer than `demo`.
+    write_test_file(
+        &ws.join("target/debug/build/demo-11111111/out/generated.rs"),
+        "pub fn demo_only_generated() -> u32 { 1 }\n",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_test_file(
+        &ws.join("target/debug/build/demo-support-22222222/out/generated.rs"),
+        "pub fn support_only_generated() -> u32 { 2 }\n",
+    );
+
+    let world_path = ws.join(".rsym/world.ridx");
+    let opts = IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: tmp.path().join("shards"),
+        include_std: false,
+        threads: 2,
+        allow_proc_macros: false,
+        ..Default::default()
+    };
+    index_workspace(&opts).expect("index sibling OUT_DIR workspace");
+
+    let world = MmapWorld::open(&world_path).expect("open world");
+    let demo_hits = world.lookup_exact_symbol("demo_only_generated");
+    let support_hits = world.lookup_exact_symbol("support_only_generated");
+    assert_eq!(
+        demo_hits.len(),
+        1,
+        "demo must index its own OUT_DIR symbol exactly once (got {demo_hits:?})"
+    );
+    assert_eq!(
+        support_hits.len(),
+        1,
+        "demo-support must index its own OUT_DIR symbol exactly once (got {support_hits:?})"
+    );
+    let demo_crate = world.crate_name(demo_hits[0].0);
+    let support_crate = world.crate_name(support_hits[0].0);
+    assert_eq!(demo_crate, "demo");
+    assert_eq!(support_crate, "demo_support");
+}

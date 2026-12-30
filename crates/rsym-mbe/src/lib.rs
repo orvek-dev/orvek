@@ -184,6 +184,62 @@ mod tests {
     }
 
     #[test]
+    fn out_dir_matches_exact_package_name_across_siblings_mtime_and_mixed_separators() {
+        let target = std::env::temp_dir().join(format!("rsym-mbe-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&target);
+
+        // 1. Only longer sibling built: `demo` must never pick up `demo-support`.
+        let sibling = target.join("debug/build/demo-support-deadbeef/out");
+        fs::create_dir_all(&sibling).unwrap();
+        assert_eq!(
+            discover_out_dir_in(&target, "demo_support"),
+            Some(sibling.clone())
+        );
+        assert_eq!(discover_out_dir_in(&target, "demo"), None);
+
+        // 2. Hex-suffix sibling & short-hex / non-hex directories must never match `demo`.
+        let hex_sibling = target.join("debug/build/demo-cafe-1234abcd/out");
+        let short_hex = target.join("debug/build/demo-cafe/out");
+        let non_hex = target.join("debug/build/demo-support/out");
+        fs::create_dir_all(&hex_sibling).unwrap();
+        fs::create_dir_all(&short_hex).unwrap();
+        fs::create_dir_all(&non_hex).unwrap();
+        assert_eq!(discover_out_dir_in(&target, "demo"), None);
+        assert_eq!(discover_out_dir_in(&target, "demo_cafe"), Some(hex_sibling));
+
+        // 3. Dual-directory mtime race: older `demo` vs newer `demo-support`.
+        let demo_out = target.join("debug/build/demo-11111111/out");
+        fs::create_dir_all(&demo_out).unwrap();
+        // Touch `demo-support` strictly later so a buggy prefix match would hijack `demo`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let newer_sibling = target.join("debug/build/demo-support-22222222/out");
+        fs::create_dir_all(&newer_sibling).unwrap();
+        assert_eq!(discover_out_dir_in(&target, "demo"), Some(demo_out));
+        assert_eq!(
+            discover_out_dir_in(&target, "demo_support"),
+            Some(newer_sibling)
+        );
+
+        // 4. Mixed `-` and `_` package names work in both classic and Cargo 1.100+ v2 layouts.
+        let mixed_classic = target.join("debug/build/foo-bar_baz-abcdef01/out");
+        fs::create_dir_all(&mixed_classic).unwrap();
+        assert_eq!(
+            discover_out_dir_in(&target, "foo_bar_baz"),
+            Some(mixed_classic)
+        );
+        let mixed_v2_root = target.join("release/build/qux-quux_corge/abcdef0123456789");
+        let mixed_v2_out = mixed_v2_root.join("out");
+        fs::create_dir_all(&mixed_v2_out).unwrap();
+        fs::create_dir_all(mixed_v2_root.join("run")).unwrap();
+        assert_eq!(
+            discover_out_dir_in(&target, "qux_quux_corge"),
+            Some(mixed_v2_out)
+        );
+
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
     fn include_concat_out_dir_resolution() {
         let dir = std::env::temp_dir().join(format!("rsym-mbe-inc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

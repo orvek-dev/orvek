@@ -6,10 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Match the full normalized package name (with `>= 8`-char hex hash validation) when locating generated files in Cargo's `build/<pkg>-<hash>/out` layout, and bump `SEMANTIC_VERSION` to `14` so stale indexes rebuild cleanly instead of importing sibling packages' `OUT_DIR` files (e.g. `demo` picking up `demo-support`).
+
 ### Added
-- **Immutable Memory-Mapped Index Storage (`rsym-store`, Format v4 / Semantics v13)**:
+- **Immutable Memory-Mapped Index Storage (`rsym-store`, Format v4 / Semantics v14)**:
   - Zero-copy `#[repr(C)]` `bytemuck::Pod` per-crate CAS shards (`*.ridx`) and merged routing super-index (`.rsym/world.ridx`) with trailing BLAKE3 checksums (`verify_checksum()`), structural validation on `open()` / `parse()`, and automatic `.rsym/.gitignore` + `CACHEDIR.TAG` generation.
-  - Separated `SEMANTIC_VERSION` (`13`) from `FORMAT_VERSION` (`4`) across CAS hashes, world stamps, and incremental plans so semantic upgrades automatically invalidate stale caches without changing binary layout.
+  - Separated `SEMANTIC_VERSION` (`14`) from `FORMAT_VERSION` (`4`) across CAS hashes, world stamps, and incremental plans so semantic upgrades automatically invalidate stale caches without changing binary layout.
   - Private per-workspace shards (`<ws>/.rsym/shards/`) isolated from the shared per-user external/sysroot CAS (`$XDG_CACHE_HOME/rsym/shards/`, `~/.cache/rsym/shards/`, or `%LOCALAPPDATA%\rsym\shards` on Windows), with cross-platform `CasFileLock` (`File::lock()`), Windows immutable-snapshot pointer publishing for lock-free concurrent readers, and OS memory telemetry/trimming (`madvise(MADV_DONTNEED)` on Unix, `K32GetProcessMemoryInfo` / `K32EmptyWorkingSet` on Windows) + `mimalloc v2` purging.
 - **Streaming Indexer & Incremental Publisher (`rsym-parser`, `rsym-cfg`, `rsym-mbe`, `rsym-index`)**:
   - Single-pass `SkeletonOnly` body-skipping Rust parser (`rsym-parser`, adapted from `rust-analyzer`), `#[cfg]` expression evaluator (`rsym-cfg`), and declarative macro/include expander (`rsym-mbe`: `macro_rules!`, `cfg_if!`, `cfg_select!`, `thread_local!`, `task_local!`, `decl_derive!`, pure-static `#[pin_project]` synthesis, `include!(OUT_DIR)`, and opt-in `rust-analyzer-proc-macro-srv` IPC client with disk skeleton cache).

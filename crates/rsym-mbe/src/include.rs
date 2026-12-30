@@ -56,7 +56,6 @@ pub fn discover_out_dir_in(target_dir: &Path, pkg_name: &str) -> Option<PathBuf>
         }
     }
 
-    let normalized_dash = pkg_name.replace('_', "-");
     let normalized_under = pkg_name.replace('-', "_");
     let search_roots = [
         target_dir.join("debug").join("build"),
@@ -75,8 +74,13 @@ pub fn discover_out_dir_in(target_dir: &Path, pkg_name: &str) -> Option<PathBuf>
                 continue;
             };
             // Classic Cargo layout: `target/<profile>/build/<pkg>-<hash>/out`
-            let is_classic = name.starts_with(&format!("{normalized_dash}-"))
-                || name.starts_with(&format!("{normalized_under}-"));
+            // Compare the whole normalized package name so `demo` never matches
+            // `demo-support-<hash>` while mixed `-`/`_` package names still match.
+            let is_classic = name.rsplit_once('-').is_some_and(|(pkg, hash)| {
+                pkg.replace('-', "_") == normalized_under
+                    && hash.len() >= 8
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            });
             if is_classic {
                 let out = entry.path().join("out");
                 if out.is_dir() {
@@ -92,7 +96,7 @@ pub fn discover_out_dir_in(target_dir: &Path, pkg_name: &str) -> Option<PathBuf>
             // Note: Cargo 1.100+ stores build-script binary, compiled `.rmeta`, and build-script
             // run output (`OUT_DIR`) in separate `<hash>/` dirs under `build/<pkg>/`. Only the
             // actual build-script execution directory has a sibling `run/` directory!
-            let is_v2 = name == normalized_dash || name == normalized_under;
+            let is_v2 = name.replace('-', "_") == normalized_under;
             if is_v2 && let Ok(sub_entries) = fs::read_dir(entry.path()) {
                 for sub in sub_entries.flatten() {
                     let sub_path = sub.path();

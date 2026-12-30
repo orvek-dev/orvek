@@ -14,11 +14,12 @@ pub const FORMAT_VERSION: u32 = 4;
 /// `MACRO_CALL` / `ATTR` / `use`-segment `ident_postings` via `CTX_ITEM_MACRO`,
 /// multi-token joint punctuation separators in `rsym-mbe`, file-scoped `macro_rules!`
 /// precedence, outer-delimiter stripping in `expand_pin_project`, 128 KiB MBE tables,
-/// pure-static `#[pin_project]` attribute synthesis, and full Rust literal unescaping for
-/// `#[path]` attributes + whitespace-tolerant `macro_rules !` export prefiltering) without
+/// pure-static `#[pin_project]` attribute synthesis, full Rust literal unescaping for
+/// `#[path]` attributes + whitespace-tolerant `macro_rules !` export prefiltering, and
+/// exact normalized package-name matching for Cargo `OUT_DIR` discovery) without
 /// altering the binary mmap layout, automatically invalidating stale CAS shards,
 /// `.rsym/plan.json`, and `world.ridx.stamp`.
-pub const SEMANTIC_VERSION: u32 = 13;
+pub const SEMANTIC_VERSION: u32 = 14;
 
 /// Sentinel stored in `sig_pool` `param_count` byte when a function has unknown/variadic/`#[cfg]`
 /// parameters or when the item is not a function.
@@ -711,6 +712,6 @@ mod tests {
     #[test]
     fn semantic_v9_keeps_binary_format_v4() {
         assert_eq!(FORMAT_VERSION, 4);
-        assert_eq!(SEMANTIC_VERSION, 13);
+        assert_eq!(SEMANTIC_VERSION, 14);
     }
 }

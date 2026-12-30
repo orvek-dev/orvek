@@ -9494,7 +9494,7 @@ fn warm_degrade_invalidates_changed_external_deps_and_lib_root_without_dual_targ
 }
 
 #[test]
-fn semantic_v5_to_v7_cache_and_stamp_invalidated_and_rebuilt_to_v8_e2e() {
+fn legacy_semantic_cache_and_stamp_invalidated_and_rebuilt_e2e() {
     use rsym_index::{
         IndexOptions, WorldIdentityCheck, check_world_identity, index_workspace,
         is_world_fresh_for_config,
@@ -9502,9 +9502,10 @@ fn semantic_v5_to_v7_cache_and_stamp_invalidated_and_rebuilt_to_v8_e2e() {
     use rsym_store::{FORMAT_VERSION, SEMANTIC_VERSION};
 
     assert_eq!(FORMAT_VERSION, 4);
-    assert_eq!(SEMANTIC_VERSION, 13);
+    let current = u64::from(SEMANTIC_VERSION);
+    let prefix = format!("RSYM_STAMP_V4 {FORMAT_VERSION} {SEMANTIC_VERSION} ");
 
-    let tmp = TempDir::new("sem-v5-v10-v11");
+    let tmp = TempDir::new("sem-upgrade");
     let ws = tmp.0.join("ws");
     let shards_dir = tmp.0.join("shards");
     let world_path = ws.join(".rsym").join("world.ridx");
@@ -9512,7 +9513,7 @@ fn semantic_v5_to_v7_cache_and_stamp_invalidated_and_rebuilt_to_v8_e2e() {
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(
         &manifest,
-        "[package]\nname = \"sem_v11_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[package]\nname = \"sem_upgrade_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
     let lib_path = ws.join("src/lib.rs");
@@ -9520,7 +9521,7 @@ fn semantic_v5_to_v7_cache_and_stamp_invalidated_and_rebuilt_to_v8_e2e() {
         "pub struct Widget { pub count: u32 }\npub fn make() -> Widget { Widget { count: 1 } }\n";
     fs::write(&lib_path, lib_src).unwrap();
 
-    // 1. Initial index builds a fresh v11 world, stamp, and plan.json.
+    // 1. Initial index builds a fresh world, stamp, and plan.json.
     let opts = IndexOptions {
         manifest_path: manifest.clone(),
         world_path: world_path.clone(),
@@ -9530,49 +9531,47 @@ fn semantic_v5_to_v7_cache_and_stamp_invalidated_and_rebuilt_to_v8_e2e() {
         threads: 2,
         cargo_cfg: Default::default(),
     };
-    let report = index_workspace(&opts).expect("initial v11 index");
+    let report = index_workspace(&opts).expect("initial index");
     assert_eq!(report.ws_crates, 1);
 
     let stamp_path = world_path.with_extension("ridx.stamp");
     let plan_path = world_path.parent().unwrap().join("plan.json");
-    let v11_stamp = fs::read_to_string(&stamp_path).expect("v11 stamp written");
-    let v11_header = v11_stamp.lines().next().unwrap();
+    let stamp = fs::read_to_string(&stamp_path).expect("stamp written");
+    let header = stamp.lines().next().unwrap();
     assert!(
-        v11_header.starts_with(&format!("RSYM_STAMP_V4 {FORMAT_VERSION} 13 ")),
-        "expected v13 stamp header, got: {v11_header}"
+        header.starts_with(&prefix),
+        "expected v{current} stamp header, got: {header}"
     );
-    let v11_plan = fs::read_to_string(&plan_path).expect("v13 plan.json written");
-    let v11_plan_json: Value = serde_json::from_str(&v11_plan).unwrap();
-    assert_eq!(v11_plan_json["semantic_version"].as_u64(), Some(13));
+    let plan = fs::read_to_string(&plan_path).expect("plan.json written");
+    let plan_json: Value = serde_json::from_str(&plan).unwrap();
+    assert_eq!(plan_json["semantic_version"].as_u64(), Some(current));
 
-    // 2. Downgrade on-disk stamp & plan.json to legacy SEMANTIC_VERSION=5..=12;
-    //    all must be rejected as stale/Incompatible under SEMANTIC_VERSION=13.
-    for old_sem in [5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64] {
-        let old_stamp = v11_stamp.replacen(
-            &format!("RSYM_STAMP_V4 {FORMAT_VERSION} 13 "),
+    // 2. Reject earlier semantic versions even though the binary layout is unchanged.
+    for old_sem in 5..current {
+        let old_stamp = stamp.replacen(
+            &prefix,
             &format!("RSYM_STAMP_V4 {FORMAT_VERSION} {old_sem} "),
             1,
         );
         fs::write(&stamp_path, &old_stamp).unwrap();
-        let mut old_plan_json = v11_plan_json.clone();
+        let mut old_plan_json = plan_json.clone();
         old_plan_json["semantic_version"] = json!(old_sem);
         fs::write(&plan_path, serde_json::to_vec(&old_plan_json).unwrap()).unwrap();
 
         assert!(
             !is_world_fresh_for_config(&world_path, &manifest, false, false, &opts.cargo_cfg),
-            "v{old_sem} stamp must be rejected as stale under SEMANTIC_VERSION=13"
+            "v{old_sem} stamp must be rejected as stale under SEMANTIC_VERSION={current}"
         );
         assert!(
             matches!(
                 check_world_identity(&world_path, &manifest, false, false, &opts.cargo_cfg),
                 WorldIdentityCheck::Incompatible { .. }
             ),
-            "v{old_sem} plan.json + stamp must be flagged Incompatible under SEMANTIC_VERSION=13"
+            "v{old_sem} plan.json + stamp must be flagged Incompatible under SEMANTIC_VERSION={current}"
         );
     }
 
-    // 3. Boot real `rsym-lsp` on the downgraded v10 snapshot: it must reject it, automatically
-    //    rebuild to v11, overwrite stamp & plan.json with SEMANTIC_VERSION=11, and answer F12 cleanly.
+    // 3. The LSP must rebuild the previous version's snapshot and answer F12.
     let (srv_conn, cli_conn) = Connection::memory();
     let cfg = LspConfig {
         manifest_path: Some(manifest.clone()),
@@ -9607,22 +9606,22 @@ fn semantic_v5_to_v7_cache_and_stamp_invalidated_and_rebuilt_to_v8_e2e() {
         .unwrap();
     wait_index_done(&cli_conn);
 
-    // Verify stamp & plan.json were automatically rebuilt to v13!
+    // Verify that both files now carry the current semantic version.
     let rebuilt_stamp = fs::read_to_string(&stamp_path).unwrap();
     let rebuilt_hdr = rebuilt_stamp.lines().next().unwrap();
     assert!(
-        rebuilt_hdr.starts_with(&format!("RSYM_STAMP_V4 {FORMAT_VERSION} 13 ")),
-        "LSP must rebuild stale v12 stamp to v13, got: {rebuilt_hdr}"
+        rebuilt_hdr.starts_with(&prefix),
+        "LSP must rebuild stale stamp to v{current}, got: {rebuilt_hdr}"
     );
     let rebuilt_plan: Value =
         serde_json::from_str(&fs::read_to_string(&plan_path).unwrap()).unwrap();
     assert_eq!(
         rebuilt_plan["semantic_version"].as_u64(),
-        Some(13),
-        "LSP must rebuild stale v12 plan.json to v13"
+        Some(current),
+        "LSP must rebuild stale plan.json to v{current}"
     );
 
-    // Verify navigation works cleanly against the rebuilt v8 world.
+    // Verify navigation works cleanly against the rebuilt world.
     let lib_uri = Url::from_file_path(&lib_path).unwrap().to_string();
     cli_conn
         .sender

@@ -1,4 +1,4 @@
-# rsym Architecture (v0.1 / Format v4, Semantics v13)
+# rsym Architecture (v0.1 / Format v4, Semantics v14)
 
 rsym is designed around three hard constraints:
 
@@ -26,7 +26,7 @@ rsym is designed around three hard constraints:
 
 ## 2. Binary Format v4 (`shard.ridx` and `world.ridx`)
 
-Every `.ridx` file is strictly immutable, 8-byte aligned for all typed `#[repr(C)]` `bytemuck::Pod` sections, structurally validated on `open()` / `parse()` (magic/version, section bounds, pointer alignment, and element-size divisibility; `world.ridx` additionally validates crate/file cross-table bounds and `SymbolFST` header/footer metadata via `fst::Map::new`), and terminated by a trailing 32-byte BLAKE3 checksum (verified on demand via `verify_checksum()`). `FORMAT_VERSION` (`4`, binary layout) is separated from `SEMANTIC_VERSION` (`13`, extractor/index semantics) in CAS hashes, stamps, and `.rsym/plan.bin` / `.rsym/plan.json` so semantic upgrades invalidate stale shards without altering binary framing.
+Every `.ridx` file is strictly immutable, 8-byte aligned for all typed `#[repr(C)]` `bytemuck::Pod` sections, structurally validated on `open()` / `parse()` (magic/version, section bounds, pointer alignment, and element-size divisibility; `world.ridx` additionally validates crate/file cross-table bounds and `SymbolFST` header/footer metadata via `fst::Map::new`), and terminated by a trailing 32-byte BLAKE3 checksum (verified on demand via `verify_checksum()`). `FORMAT_VERSION` (`4`, binary layout) is separated from `SEMANTIC_VERSION` (`14`, extractor/index semantics) in CAS hashes, stamps, and `.rsym/plan.bin` / `.rsym/plan.json` so semantic upgrades invalidate stale shards without altering binary framing.
 
 ### Per-Crate CAS Shard (`<blake3>.ridx`)
 
