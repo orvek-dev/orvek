@@ -1262,10 +1262,22 @@ pub fn compute_diff_impact(
             } else {
                 Path::new(ws_root)
             };
+            // Pass `--relative` and `-c diff.noprefix=false` so workspaces nested inside a
+            // subdirectory of a parent git repository (e.g. `repo/services/api/`) emit paths
+            // relative to `ws_root` without double-prefixing `services/api/services/api/...`
+            // and without pulling unrelated sibling directories into `changed_files`.
             let out = Command::new("git")
+                .args(["-c", "diff.noprefix=false"])
                 .arg("-C")
                 .arg(git_dir)
-                .args(["diff", "--unified=0", "--no-color", "--no-ext-diff", rev])
+                .args([
+                    "diff",
+                    "--relative",
+                    "--unified=0",
+                    "--no-color",
+                    "--no-ext-diff",
+                    rev,
+                ])
                 .output()
                 .map_err(|e| {
                     io::Error::other(format!("failed to execute `git diff {rev}`: {e}"))
@@ -1378,9 +1390,12 @@ pub fn compute_diff_impact(
 
     // 3. Aggregate per-symbol semantic impact respecting the shared compute budget.
     let mut modified_symbols: Vec<ModifiedSymbol> = Vec::new();
-    let mut pub_apis_map: BTreeMap<(String, String, u32), AffectedPublicApi> = BTreeMap::new();
-    let mut direct_map: BTreeMap<(String, String, u32), ImpactCaller> = BTreeMap::new();
-    let mut transitive_map: BTreeMap<(String, String, u32), ImpactCaller> = BTreeMap::new();
+    let mut pub_apis_map: BTreeMap<(String, String, u32, Option<String>), AffectedPublicApi> =
+        BTreeMap::new();
+    let mut direct_map: BTreeMap<(String, String, u32, Option<String>), ImpactCaller> =
+        BTreeMap::new();
+    let mut transitive_map: BTreeMap<(String, String, u32, Option<String>), ImpactCaller> =
+        BTreeMap::new();
     let mut refs_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut tests_map: BTreeMap<(String, u32, String), ImpactedTest> = BTreeMap::new();
     let mut source_crates: BTreeSet<String> = BTreeSet::new();
@@ -1401,7 +1416,7 @@ pub fn compute_diff_impact(
         });
         if def.visibility == "pub" {
             pub_apis_map.insert(
-                (path.clone(), rf.clone(), def.location.line),
+                (path.clone(), rf.clone(), def.location.line, id.clone()),
                 AffectedPublicApi {
                     id,
                     path,
@@ -1416,7 +1431,16 @@ pub fn compute_diff_impact(
         }
     }
 
-    let seed_paths: BTreeSet<String> = modified_symbols.iter().map(|m| m.path.clone()).collect();
+    // Track modified seed definitions strictly by `GlobalDefId` (never by string `def_full_path`,
+    // which omits impl receiver types and would falsely exclude same-module callers like `B::new`
+    // calling `A::new`!).
+    let seed_ids: BTreeSet<GlobalDefId> = seed_defs
+        .iter()
+        .map(|d| GlobalDefId {
+            crate_id: d.crate_id,
+            local_def: d.local_def,
+        })
+        .collect();
 
     for def in &seed_defs {
         if tracker.time_exceeded() || tracker.exhausted() {
@@ -1466,17 +1490,22 @@ pub fn compute_diff_impact(
             .record_verified(sym_rep.direct_callers.len() + sym_rep.transitive_callers.len() + 1);
 
         for c in sym_rep.direct_callers {
-            if seed_paths.contains(&c.path) {
+            let caller_gid =
+                c.id.as_deref()
+                    .and_then(|hid| match crate::agent::parse_target_spec(hid) {
+                        Ok(TargetSpec::Handle { id: gid, .. }) => Some(gid),
+                        _ => None,
+                    });
+            if caller_gid.is_some_and(|gid| seed_ids.contains(&gid)) {
                 continue;
             }
-            if let Some(ref hid) = c.id
-                && let Ok(TargetSpec::Handle { id: gid, .. }) = crate::agent::parse_target_spec(hid)
+            let key = (c.path.clone(), c.file.clone(), c.line, c.id.clone());
+            if let Some(gid) = caller_gid
                 && let Some(cdef) = engine.resolve_def_by_id(gid)
                 && cdef.visibility == "pub"
             {
-                let key = (c.path.clone(), c.file.clone(), c.line);
                 pub_apis_map
-                    .entry(key)
+                    .entry(key.clone())
                     .or_insert_with(|| AffectedPublicApi {
                         id: c.id.clone(),
                         path: c.path.clone(),
@@ -1488,7 +1517,7 @@ pub fn compute_diff_impact(
                         hop: 1,
                     });
             }
-            let key = (c.path.clone(), c.file.clone(), c.line);
+            transitive_map.remove(&key);
             direct_map
                 .entry(key)
                 .and_modify(|e| e.sites = e.sites.saturating_add(c.sites))
@@ -1496,15 +1525,20 @@ pub fn compute_diff_impact(
         }
 
         for c in sym_rep.transitive_callers {
-            if seed_paths.contains(&c.path) {
+            let caller_gid =
+                c.id.as_deref()
+                    .and_then(|hid| match crate::agent::parse_target_spec(hid) {
+                        Ok(TargetSpec::Handle { id: gid, .. }) => Some(gid),
+                        _ => None,
+                    });
+            if caller_gid.is_some_and(|gid| seed_ids.contains(&gid)) {
                 continue;
             }
-            let key = (c.path.clone(), c.file.clone(), c.line);
+            let key = (c.path.clone(), c.file.clone(), c.line, c.id.clone());
             if direct_map.contains_key(&key) {
                 continue;
             }
-            if let Some(ref hid) = c.id
-                && let Ok(TargetSpec::Handle { id: gid, .. }) = crate::agent::parse_target_spec(hid)
+            if let Some(gid) = caller_gid
                 && let Some(cdef) = engine.resolve_def_by_id(gid)
                 && cdef.visibility == "pub"
             {

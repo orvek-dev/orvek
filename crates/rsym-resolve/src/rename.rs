@@ -933,7 +933,7 @@ impl NavEngine {
             if wf.crate_id != target_crate && !self.world.crate_reaches(target_crate, wf.crate_id) {
                 continue;
             }
-            let path_str = self.world.ws_file_path(ws_idx as u16);
+            let path_str = self.world.ws_file_path_u32(ws_idx as u32);
             let path = Path::new(path_str);
             let mut canon_opt: Option<PathBuf> = None;
             if has_overlay {

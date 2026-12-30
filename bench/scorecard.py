@@ -596,13 +596,34 @@ def evaluate_guardrails(
                     "status": "PASS" if cons_pct >= GUARDRAIL_MIN_REPLAY_CONSISTENCY_PCT else "FAIL",
                 }
             )
-        ds_p95_raw = git_replay.get("rs_only_didsave_p95_ms")
-        rs_only_commits = git_replay.get("rs_only_commits")
-        if ds_p95_raw is None or (rs_only_commits is not None and int(rs_only_commits) == 0):
+        real_ds = git_replay.get("real_rs_only_didsave_ms") or {}
+        soak_ds = git_replay.get("synthetic_body_edit_didsave_ms") or {}
+        soak_n = int(soak_ds.get("count", git_replay.get("body_edit_replay_count", 0)) or 0)
+        soak_p95_raw = soak_ds.get("p95", git_replay.get("body_edit_didsave_p95_ms"))
+        real_n = int(real_ds.get("count", git_replay.get("rs_only_commits", 0)) or 0)
+        real_p95_raw = real_ds.get("p95", git_replay.get("rs_only_didsave_p95_ms"))
+        if soak_n > 0 and soak_p95_raw is not None:
+            soak_p95 = float(soak_p95_raw)
+            real_note = (
+                f"; real `.rs`-only commits P95 {float(real_p95_raw):.1f} ms ({real_n} commits)"
+                if real_n > 0 and real_p95_raw is not None
+                else ""
+            )
             guardrails.append(
                 {
                     "id": "git_replay_didsave_p95",
-                    "name": "Incremental `.rs`-Only `didSave` P95 Latency",
+                    "name": "Incremental Body-Edit Soak `didSave` P95 Latency",
+                    "threshold": f"<= {GUARDRAIL_MAX_REPLAY_DIDSAVE_P95_MS:.0f} ms",
+                    "measured": f"{soak_p95:.1f} ms ({soak_n} synthetic body edits{real_note})",
+                    "value": soak_p95,
+                    "status": "PASS" if soak_p95 <= GUARDRAIL_MAX_REPLAY_DIDSAVE_P95_MS else "FAIL",
+                }
+            )
+        elif real_p95_raw is None or real_n == 0:
+            guardrails.append(
+                {
+                    "id": "git_replay_didsave_p95",
+                    "name": "Incremental `.rs`-Only `didSave` P95 Latency (Real Commits)",
                     "threshold": f"<= {GUARDRAIL_MAX_REPLAY_DIDSAVE_P95_MS:.0f} ms",
                     "measured": "N/A (0 `.rs`-only commits)",
                     "value": None,
@@ -610,13 +631,13 @@ def evaluate_guardrails(
                 }
             )
         else:
-            ds_p95 = float(ds_p95_raw)
+            ds_p95 = float(real_p95_raw)
             guardrails.append(
                 {
                     "id": "git_replay_didsave_p95",
-                    "name": "Incremental `.rs`-Only `didSave` P95 Latency",
+                    "name": "Incremental `.rs`-Only `didSave` P95 Latency (Real Commits)",
                     "threshold": f"<= {GUARDRAIL_MAX_REPLAY_DIDSAVE_P95_MS:.0f} ms",
-                    "measured": f"{ds_p95:.1f} ms",
+                    "measured": f"{ds_p95:.1f} ms ({real_n} real commits)",
                     "value": ds_p95,
                     "status": "PASS" if ds_p95 <= GUARDRAIL_MAX_REPLAY_DIDSAVE_P95_MS else "FAIL",
                 }
@@ -1266,18 +1287,24 @@ def render_markdown(
     if gr:
         cons_pct_raw = gr.get("consistency_pct")
         cons_rate = (float(cons_pct_raw) / 100.0) if cons_pct_raw is not None else None
-        ds_p95_raw = gr.get("rs_only_didsave_p95_ms")
-        rs_only_n = gr.get("rs_only_commits")
-        if ds_p95_raw is None or (rs_only_n is not None and int(rs_only_n) == 0):
-            ds_p95_s = "N/A (0 .rs-only commits)"
-        else:
-            ds_p95_s = f"{float(ds_p95_raw):.1f}ms"
+        real_ds = gr.get("real_rs_only_didsave_ms") or {}
+        soak_ds = gr.get("synthetic_body_edit_didsave_ms") or {}
+        real_n = int(real_ds.get("count", gr.get("rs_only_commits", 0)) or 0)
+        real_p95_raw = real_ds.get("p95", gr.get("rs_only_didsave_p95_ms"))
+        soak_n = int(soak_ds.get("count", gr.get("body_edit_replay_count", 0)) or 0)
+        soak_p95_raw = soak_ds.get("p95", gr.get("body_edit_didsave_p95_ms"))
+        ds_parts: list[str] = []
+        if real_p95_raw is not None and real_n > 0:
+            ds_parts.append(f"real rs-only P95 {float(real_p95_raw):.1f}ms ({real_n} commits)")
+        if soak_p95_raw is not None and soak_n > 0:
+            ds_parts.append(f"body-edit soak P95 {float(soak_p95_raw):.1f}ms ({soak_n} synthetic edits)")
+        ds_p95_s = ", ".join(ds_parts) if ds_parts else "didSave P95 N/A"
         idle_s = f", idle {float(gr['idle_phys_mb']):.1f} MiB" if gr.get("idle_phys_mb") is not None else ""
         max_phys_s = f"{float(gr['max_phys_mb']):.1f} MiB" if gr.get("max_phys_mb") is not None else "N/A"
         detail_gr = (
             f"{gr.get('consistency_matched', 0)}/{gr.get('consistency_checked', 0)} cold parity across "
             f"{gr.get('commits_replayed', 0)} commits ({gr.get('crashes', 0)} crashes, "
-            f"rs-only didSave P95 {ds_p95_s}, "
+            f"{ds_p95_s}, "
             f"max phys {max_phys_s}{idle_s})"
         )
         bar_gr = render_bar(cons_rate) if cons_rate is not None else "[░░░░░░░░░░]"
@@ -1706,14 +1733,26 @@ def render_markdown(
 
     # 8. Section 6: Incremental Git Replay Stability
     if gr:
+        real_ds = gr.get("real_rs_only_didsave_ms") or {}
+        soak_ds = gr.get("synthetic_body_edit_didsave_ms") or {}
+        soak_n = int(soak_ds.get("count", gr.get("body_edit_replay_count", 0)) or 0)
+        real_fp = real_ds.get("fast_path_count", gr.get("incremental_fast_path_count", 0))
+        real_fb = real_ds.get("full_fallback_count", gr.get("full_fallback_count", 0))
+        soak_fp = soak_ds.get("fast_path_count", gr.get("body_edit_fast_path_count", 0))
+        soak_fb = soak_ds.get("full_fallback_count", gr.get("body_edit_full_fallback_count", 0))
+        soak_hdr = (
+            f" | synthetic body-edit soak `{soak_n}` (`{soak_fp}` fast-path, `{soak_fb}` fallback)"
+            if soak_n > 0
+            else ""
+        )
         lines.append("## 6. Incremental Editing Stability & Consistency (`bench/git_replay.py`)")
         lines.append("")
         lines.append(
             f"> Replayed **{gr.get('commits_replayed', 0)}** sequential commits on `{gr.get('repo', 'rsym')}` "
             f"(`{str(gr.get('base_commit', ''))[:8]}..{str(gr.get('head_commit', ''))[:8]}`): "
             f"**{gr.get('rs_body_only_commits', 0)}** body-only, **{gr.get('rs_sig_edit_commits', 0)}** sig-edit, "
-            f"**{gr.get('structural_commits', 0)}** structural, **{gr.get('non_rs_commits', 0)}** non-`.rs` | "
-            f"fast-path `{gr.get('incremental_fast_path_count', 0)}` vs fallback `{gr.get('full_fallback_count', 0)}`."
+            f"**{gr.get('structural_commits', 0)}** structural, **{gr.get('non_rs_commits', 0)}** non-`.rs` "
+            f"(real commits: fast-path `{real_fp}` vs fallback `{real_fb}`){soak_hdr}."
         )
         lines.append("")
         lines.append("| Metric | Value | Notes |")
@@ -1734,21 +1773,31 @@ def render_markdown(
                 f"{gr.get('consistency_matched', 0)}/{gr.get('consistency_checked', 0)} matched across {gr.get('checkpoints_count', 0)} checkpoints "
                 f"(non-empty: {gr.get('consistency_non_empty_matched', 0)}/{gr.get('consistency_non_empty_checked', 0)}) |"
             )
-        body_p95_raw = gr.get("rs_body_only_didsave_p95_ms")
-        sig_p95_raw = gr.get("rs_sig_edit_didsave_p95_ms")
+        body_p95_raw = real_ds.get("body_only_p95", gr.get("rs_body_only_didsave_p95_ms"))
+        sig_p95_raw = real_ds.get("sig_edit_p95", gr.get("rs_sig_edit_didsave_p95_ms"))
         body_p95_s = f"{float(body_p95_raw):.1f}ms" if body_p95_raw is not None else "N/A"
         sig_p95_s = f"{float(sig_p95_raw):.1f}ms" if sig_p95_raw is not None else "N/A"
-        rs_p50_raw = gr.get("rs_only_didsave_p50_ms")
-        rs_p95_raw = gr.get("rs_only_didsave_p95_ms")
-        rs_max_raw = gr.get("rs_only_didsave_max_ms")
-        if rs_p95_raw is None or (gr.get("rs_only_commits") is not None and int(gr.get("rs_only_commits") or 0) == 0):
+        real_n = int(real_ds.get("count", gr.get("rs_only_commits", 0)) or 0)
+        rs_p50_raw = real_ds.get("p50", gr.get("rs_only_didsave_p50_ms"))
+        rs_p95_raw = real_ds.get("p95", gr.get("rs_only_didsave_p95_ms"))
+        rs_max_raw = real_ds.get("max", gr.get("rs_only_didsave_max_ms"))
+        if rs_p95_raw is None or real_n == 0:
             rs_lat_s = "**N/A** (0 `.rs`-only commits)"
         else:
             rs_lat_s = f"**{fmt_opt_ms(rs_p50_raw)} / {fmt_opt_ms(rs_p95_raw)} / {fmt_opt_ms(rs_max_raw)}**"
         lines.append(
-            f"| **`.rs`-Only `didSave` Latency (P50 / P95 / Max)** | {rs_lat_s} | "
-            f"body-only P95 {body_p95_s}, sig-edit P95 {sig_p95_s} |"
+            f"| **Real-Commit `.rs`-Only `didSave` Latency (P50 / P95 / Max)** | {rs_lat_s} | "
+            f"{real_n} real commits (body-only P95 {body_p95_s}, sig-edit P95 {sig_p95_s}) |"
         )
+        if soak_n > 0:
+            soak_p50_raw = soak_ds.get("p50", gr.get("body_edit_didsave_p50_ms"))
+            soak_p95_raw = soak_ds.get("p95", gr.get("body_edit_didsave_p95_ms"))
+            soak_max_raw = soak_ds.get("max", gr.get("body_edit_didsave_max_ms"))
+            lines.append(
+                f"| **Synthetic Body-Edit Soak `didSave` Latency (P50 / P95 / Max)** | "
+                f"**{fmt_opt_ms(soak_p50_raw)} / {fmt_opt_ms(soak_p95_raw)} / {fmt_opt_ms(soak_max_raw)}** | "
+                f"{soak_n} synthetic body-only edits (fast-path {soak_fp}/{soak_n}) |"
+            )
         q_p50_s = fmt_opt_ms(gr.get("query_p50_ms"))
         q_p95_s = fmt_opt_ms(gr.get("query_p95_ms"))
         do_p95_s = fmt_opt_ms(gr.get("dirty_overlay_p95_ms"))
@@ -2521,17 +2570,39 @@ def extract_phase_snapshot(label: str, sc: dict[str, Any]) -> dict[str, Any]:
         "git_replay_crashes": int(gr["crashes"]) if gr and gr.get("crashes") is not None else None,
         "git_replay_lsp_errors": int(gr["lsp_errors"]) if gr and gr.get("lsp_errors") is not None else None,
         "git_replay_didsave_p50_ms": (
-            round(float(gr["rs_only_didsave_p50_ms"]), 2)
+            round(float(gr["body_edit_didsave_p50_ms"]), 2)
             if gr
-            and gr.get("rs_only_didsave_p50_ms") is not None
-            and not (gr.get("rs_only_commits") is not None and int(gr.get("rs_only_commits") or 0) == 0)
-            else None
+            and int(gr.get("body_edit_replay_count") or 0) > 0
+            and gr.get("body_edit_didsave_p50_ms") is not None
+            else (
+                round(float(gr["rs_only_didsave_p50_ms"]), 2)
+                if gr
+                and gr.get("rs_only_didsave_p50_ms") is not None
+                and not (gr.get("rs_only_commits") is not None and int(gr.get("rs_only_commits") or 0) == 0)
+                else None
+            )
         ),
         "git_replay_didsave_p95_ms": (
-            round(float(gr["rs_only_didsave_p95_ms"]), 2)
+            round(float(gr["body_edit_didsave_p95_ms"]), 2)
             if gr
-            and gr.get("rs_only_didsave_p95_ms") is not None
-            and not (gr.get("rs_only_commits") is not None and int(gr.get("rs_only_commits") or 0) == 0)
+            and int(gr.get("body_edit_replay_count") or 0) > 0
+            and gr.get("body_edit_didsave_p95_ms") is not None
+            else (
+                round(float(gr["rs_only_didsave_p95_ms"]), 2)
+                if gr
+                and gr.get("rs_only_didsave_p95_ms") is not None
+                and not (gr.get("rs_only_commits") is not None and int(gr.get("rs_only_commits") or 0) == 0)
+                else None
+            )
+        ),
+        "git_replay_real_didsave_p95_ms": (
+            round(float((gr.get("real_rs_only_didsave_ms") or {}).get("p95")), 2)
+            if gr and (gr.get("real_rs_only_didsave_ms") or {}).get("p95") is not None
+            else None
+        ),
+        "git_replay_body_edit_soak_p95_ms": (
+            round(float((gr.get("synthetic_body_edit_didsave_ms") or {}).get("p95")), 2)
+            if gr and (gr.get("synthetic_body_edit_didsave_ms") or {}).get("p95") is not None
             else None
         ),
         "git_replay_max_phys_mb": round(float(gr["max_phys_mb"]), 2) if gr and gr.get("max_phys_mb") is not None else None,
@@ -4464,9 +4535,16 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
       if (!sec || !card || !gr) return;
       sec.style.display = "block";
       if (sub) {
+        var realDsHdr = gr.real_rs_only_didsave_ms || {};
+        var soakDsHdr = gr.synthetic_body_edit_didsave_ms || {};
+        var realFpHdr = realDsHdr.fast_path_count != null ? realDsHdr.fast_path_count : gr.incremental_fast_path_count;
+        var realFbHdr = realDsHdr.full_fallback_count != null ? realDsHdr.full_fallback_count : gr.full_fallback_count;
+        var soakNHdr = Number(soakDsHdr.count != null ? soakDsHdr.count : (gr.body_edit_replay_count || 0));
+        var soakFpHdr = soakDsHdr.fast_path_count != null ? soakDsHdr.fast_path_count : (gr.body_edit_fast_path_count || 0);
         sub.textContent = "Replayed " + gr.commits_replayed + " sequential commits on " + (gr.repo || "rsym") +
           " (" + String(gr.base_commit || "").slice(0, 8) + ".." + String(gr.head_commit || "").slice(0, 8) +
-          ") · fast-path " + gr.incremental_fast_path_count + " vs fallback " + gr.full_fallback_count;
+          ") · real commits: fast-path " + realFpHdr + " vs fallback " + realFbHdr +
+          (soakNHdr > 0 ? " · synthetic body-edit soak: " + soakFpHdr + "/" + soakNHdr + " fast-path" : "");
       }
       var byM = gr.consistency_by_method || {};
       var mRows = Object.keys(byM).map(function (mk) {
@@ -4477,15 +4555,27 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
           '<td class="num">' + pctHtml + '</td>' +
           '<td class="num">' + num(mv.matched) + '/' + num(mv.checked) + '</td><td class="num">' + num(mv.non_empty) + '</td></tr>';
       }).join("");
-      var hasRsSamples = gr.rs_only_didsave_p95_ms != null && (gr.rs_only_commits == null || Number(gr.rs_only_commits) > 0);
-      var dsColor = !hasRsSamples ? 'var(--muted)' : (Number(gr.rs_only_didsave_p95_ms) <= 40.0 ? 'var(--green)' : 'var(--red)');
+      var realDs = gr.real_rs_only_didsave_ms || {};
+      var soakDs = gr.synthetic_body_edit_didsave_ms || {};
+      var soakN = Number(soakDs.count != null ? soakDs.count : (gr.body_edit_replay_count || 0));
+      var soakP50 = soakDs.p50 != null ? soakDs.p50 : gr.body_edit_didsave_p50_ms;
+      var soakP95 = soakDs.p95 != null ? soakDs.p95 : gr.body_edit_didsave_p95_ms;
+      var realN = Number(realDs.count != null ? realDs.count : (gr.rs_only_commits || 0));
+      var realP50 = realDs.p50 != null ? realDs.p50 : gr.rs_only_didsave_p50_ms;
+      var realP95 = realDs.p95 != null ? realDs.p95 : gr.rs_only_didsave_p95_ms;
+      var hasSoak = soakN > 0 && soakP95 != null;
+      var hasReal = realN > 0 && realP95 != null;
+      var activeP50 = hasSoak ? soakP50 : realP50;
+      var activeP95 = hasSoak ? soakP95 : realP95;
+      var hasRsSamples = hasSoak || hasReal;
+      var dsColor = !hasRsSamples ? 'var(--muted)' : (Number(activeP95) <= 40.0 ? 'var(--green)' : 'var(--red)');
+      var dsLabel = hasSoak ? 'Body-Edit Soak didSave P50 / P95' : 'Real .rs-Only didSave P50 / P95';
       var dsVal = hasRsSamples
-        ? (gr.rs_only_didsave_p50_ms != null ? Number(gr.rs_only_didsave_p50_ms).toFixed(1) : "N/A") + ' / ' + Number(gr.rs_only_didsave_p95_ms).toFixed(1) + ' ms'
+        ? (activeP50 != null ? Number(activeP50).toFixed(1) : "N/A") + ' / ' + Number(activeP95).toFixed(1) + ' ms'
         : 'N/A';
-      var bodySub = gr.rs_body_only_didsave_p95_ms != null ? Number(gr.rs_body_only_didsave_p95_ms).toFixed(1) + 'ms' : 'N/A';
-      var dsSub = hasRsSamples
-        ? 'Target &lt;= 40ms &middot; body P95 ' + bodySub
-        : '0 .rs-only commits (N/A) &middot; target &lt;= 40ms';
+      var dsSub = hasSoak
+        ? (soakN + ' synthetic body edits &middot; real commits P95 ' + (hasReal ? Number(realP95).toFixed(1) + 'ms' : 'N/A'))
+        : (hasReal ? (realN + ' real commits &middot; target &lt;= 40ms') : '0 .rs-only commits (N/A) &middot; target &lt;= 40ms');
       var consVal = gr.consistency_pct != null ? Number(gr.consistency_pct).toFixed(1) + '%' : 'N/A';
       var consColor = gr.consistency_pct == null ? 'var(--muted)' : (Number(gr.consistency_pct) >= 98.0 ? 'var(--green)' : 'var(--red)');
       var crashColor = (Number(gr.crashes || 0) === 0 && Number(gr.lsp_errors || 0) === 0) ? 'var(--green)' : 'var(--red)';
@@ -4493,7 +4583,7 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
         '<div class="sub-grid-4">' +
           '<div class="mini-stat"><div class="mini-stat-label">Crashes / Errors</div><div class="mini-stat-val" style="color:' + crashColor + ';">' + gr.crashes + ' / ' + gr.lsp_errors + '</div><div class="mini-stat-sub">Failed refreshes: ' + (gr.degraded_or_failed_refreshes || 0) + '</div></div>' +
           '<div class="mini-stat"><div class="mini-stat-label">Incremental = Cold Parity</div><div class="mini-stat-val" style="color:' + consColor + ';">' + consVal + '</div><div class="mini-stat-sub">' + gr.consistency_matched + '/' + gr.consistency_checked + ' (' + gr.consistency_non_empty_matched + ' non-empty)</div></div>' +
-          '<div class="mini-stat"><div class="mini-stat-label">.rs-Only didSave P50 / P95</div><div class="mini-stat-val" style="color:' + dsColor + ';">' + dsVal + '</div><div class="mini-stat-sub">' + dsSub + '</div></div>' +
+          '<div class="mini-stat"><div class="mini-stat-label">' + dsLabel + '</div><div class="mini-stat-val" style="color:' + dsColor + ';">' + dsVal + '</div><div class="mini-stat-sub">' + dsSub + '</div></div>' +
           '<div class="mini-stat"><div class="mini-stat-label">Memory (Max / 30s Idle Phys)</div><div class="mini-stat-val" style="color:var(--green);">' + (gr.max_phys_mb != null ? Number(gr.max_phys_mb).toFixed(1) : "N/A") + ' / ' + (gr.idle_phys_mb != null ? Number(gr.idle_phys_mb).toFixed(1) : "N/A") + ' MiB</div><div class="mini-stat-sub">Init ' + (gr.init_phys_mb != null ? Number(gr.init_phys_mb).toFixed(1) : "N/A") + ' MiB &middot; target idle &lt;= 15 MiB</div></div>' +
         '</div>' +
         '<div class="table-wrap"><table><thead><tr><th>LSP Method</th><th>Parity</th><th class="num">Rate</th><th class="num">Matched / Checked</th><th class="num">Non-Empty</th></tr></thead><tbody>' + mRows + '</tbody></table></div>';

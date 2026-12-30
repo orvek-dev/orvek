@@ -1996,7 +1996,9 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
 
             prev_sha = sha
 
-        # --- Phase E: Real `.rs`-only body-edit replay (ensures body-only didSave P95 is measured!) ---
+        # --- Phase E: Synthetic `.rs`-only body-edit soak (tracked strictly separately from real commits!) ---
+        real_cons_checked = total_cons_checked
+        real_cons_matched = total_cons_matched
         body_edit_res = run_rs_body_edit_replay(
             ws_real=ws_real,
             inc_client=inc_client,
@@ -2011,17 +2013,18 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             verbose=args.verbose,
         )
         body_edit_latencies: list[float] = body_edit_res["latencies"]
+        body_edit_cons_checked = 0
+        body_edit_cons_matched = 0
         if body_edit_latencies:
-            rs_body_latencies.extend(body_edit_latencies)
-            rs_only_latencies.extend(body_edit_latencies)
-            incremental_fast_path_latencies.extend(body_edit_latencies)
-            incremental_fast_path_count += body_edit_res["fast_path_count"]
-            full_fallback_count += body_edit_res["full_fallback_count"]
+            # Never blend synthetic `--body-edits` into real-commit `rs_only_latencies`,
+            # `rs_body_latencies`, or real-commit fast-path/fallback counters!
             degraded_or_failed += body_edit_res["degraded_or_failed"]
             lsp_errors += body_edit_res["lsp_errors"]
             if body_edit_res["checkpoint"] is not None:
                 cp = body_edit_res["checkpoint"]
                 checkpoints.append(cp)
+                body_edit_cons_checked = cp["checked"]
+                body_edit_cons_matched = cp["matched"]
                 total_cons_checked += cp["checked"]
                 total_cons_matched += cp["matched"]
                 total_cons_ne_checked += cp["non_empty_checked"]
@@ -2064,6 +2067,11 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             if total_cons_checked
             else None
         )
+        real_consistency_pct = (
+            round(100.0 * real_cons_matched / real_cons_checked, 2)
+            if real_cons_checked
+            else None
+        )
         consistency_by_method = {
             m: {
                 "checked": d["checked"],
@@ -2074,9 +2082,42 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             for m, d in sorted(agg_by_method.items())
         }
 
-        rs_p50 = percentile(rs_only_latencies, 50)
-        rs_p95 = percentile(rs_only_latencies, 95)
-        rs_max = round(max(rs_only_latencies), 2) if rs_only_latencies else None
+        # Strictly real-commit `.rs`-only `didSave` latency (never blended with synthetic edits)
+        real_rs_p50 = percentile(rs_only_latencies, 50)
+        real_rs_p95 = percentile(rs_only_latencies, 95)
+        real_rs_max = round(max(rs_only_latencies), 2) if rs_only_latencies else None
+        real_body_p50 = percentile(rs_body_latencies, 50)
+        real_body_p95 = percentile(rs_body_latencies, 95)
+        real_sig_p50 = percentile(rs_sig_latencies, 50)
+        real_sig_p95 = percentile(rs_sig_latencies, 95)
+
+        # Strictly synthetic `--body-edits` soak `didSave` latency
+        soak_p50 = percentile(body_edit_latencies, 50)
+        soak_p95 = percentile(body_edit_latencies, 95)
+        soak_max = round(max(body_edit_latencies), 2) if body_edit_latencies else None
+
+        real_rs_only_didsave_ms = {
+            "count": len(rs_only_latencies),
+            "p50": real_rs_p50,
+            "p95": real_rs_p95,
+            "max": real_rs_max,
+            "body_only_count": len(rs_body_latencies),
+            "body_only_p50": real_body_p50,
+            "body_only_p95": real_body_p95,
+            "sig_edit_count": len(rs_sig_latencies),
+            "sig_edit_p50": real_sig_p50,
+            "sig_edit_p95": real_sig_p95,
+            "fast_path_count": incremental_fast_path_count,
+            "full_fallback_count": full_fallback_count,
+        }
+        synthetic_body_edit_didsave_ms = {
+            "count": len(body_edit_latencies),
+            "p50": soak_p50,
+            "p95": soak_p95,
+            "max": soak_max,
+            "fast_path_count": body_edit_res["fast_path_count"],
+            "full_fallback_count": body_edit_res["full_fallback_count"],
+        }
 
         guardrails = {
             "zero_crashes": crashes == 0,
@@ -2086,8 +2127,26 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
                 if consistency_pct is None
                 else (consistency_pct >= GUARDRAIL_MIN_CONSISTENCY_PCT)
             ),
+            "real_rs_only_didsave_p95_pass": (
+                None
+                if real_rs_p95 is None
+                else (real_rs_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
+            ),
+            "synthetic_body_edit_didsave_p95_pass": (
+                None
+                if soak_p95 is None
+                else (soak_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
+            ),
+            # When `--body-edits > 0`, the <=40ms fast-path guardrail evaluates the dedicated
+            # body-edit soak explicitly; otherwise it evaluates real `.rs`-only commits directly.
             "rs_only_didsave_p95_pass": (
-                None if rs_p95 is None else (rs_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
+                (soak_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
+                if soak_p95 is not None
+                else (
+                    None
+                    if real_rs_p95 is None
+                    else (real_rs_p95 <= GUARDRAIL_MAX_RS_DIDSAVE_P95_MS)
+                )
             ),
             "idle_phys_pass": (
                 None if idle_phys_mb is None else (idle_phys_mb <= GUARDRAIL_MAX_IDLE_PHYS_MB)
@@ -2117,13 +2176,15 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             "rs_only_commits": cat_counts["rs_body_only"] + cat_counts["rs_sig_edit"],
             "rs_body_only_commits": cat_counts["rs_body_only"],
             "rs_sig_edit_commits": cat_counts["rs_sig_edit"],
+            "real_rs_only_didsave_ms": real_rs_only_didsave_ms,
+            "synthetic_body_edit_didsave_ms": synthetic_body_edit_didsave_ms,
+            "rs_only_didsave_source": "real_commits_only",
             "body_edit_replay_count": body_edit_res["count"],
             "body_edit_fast_path_count": body_edit_res["fast_path_count"],
-            "body_edit_didsave_p50_ms": percentile(body_edit_latencies, 50),
-            "body_edit_didsave_p95_ms": percentile(body_edit_latencies, 95),
-            "body_edit_didsave_max_ms": (
-                round(max(body_edit_latencies), 2) if body_edit_latencies else None
-            ),
+            "body_edit_full_fallback_count": body_edit_res["full_fallback_count"],
+            "body_edit_didsave_p50_ms": soak_p50,
+            "body_edit_didsave_p95_ms": soak_p95,
+            "body_edit_didsave_max_ms": soak_max,
             "structural_commits": (
                 cat_counts["file_structural"] + cat_counts["manifest_structural"]
             ),
@@ -2131,15 +2192,15 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             "incremental_fast_path_count": incremental_fast_path_count,
             "full_fallback_count": full_fallback_count,
             "rs_only_full_fallback_macro_heuristic_count": rs_only_full_fallback_macro_heuristic,
-            "rs_only_didsave_p50_ms": rs_p50,
-            "rs_only_didsave_p95_ms": rs_p95,
-            "rs_only_didsave_max_ms": rs_max,
+            "rs_only_didsave_p50_ms": real_rs_p50,
+            "rs_only_didsave_p95_ms": real_rs_p95,
+            "rs_only_didsave_max_ms": real_rs_max,
             "incremental_fast_path_p50_ms": percentile(incremental_fast_path_latencies, 50),
             "incremental_fast_path_p95_ms": percentile(incremental_fast_path_latencies, 95),
-            "rs_body_only_didsave_p50_ms": percentile(rs_body_latencies, 50),
-            "rs_body_only_didsave_p95_ms": percentile(rs_body_latencies, 95),
-            "rs_sig_edit_didsave_p50_ms": percentile(rs_sig_latencies, 50),
-            "rs_sig_edit_didsave_p95_ms": percentile(rs_sig_latencies, 95),
+            "rs_body_only_didsave_p50_ms": real_body_p50,
+            "rs_body_only_didsave_p95_ms": real_body_p95,
+            "rs_sig_edit_didsave_p50_ms": real_sig_p50,
+            "rs_sig_edit_didsave_p95_ms": real_sig_p95,
             "structural_refresh_p50_ms": percentile(structural_latencies, 50),
             "structural_refresh_p95_ms": percentile(structural_latencies, 95),
             "query_count": len(query_latencies),
@@ -2150,6 +2211,11 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             "dirty_overlay_p50_ms": percentile(dirty_overlay_latencies, 50),
             "dirty_overlay_p95_ms": percentile(dirty_overlay_latencies, 95),
             "checkpoints_count": len(checkpoints),
+            "real_consistency_checked": real_cons_checked,
+            "real_consistency_matched": real_cons_matched,
+            "real_consistency_pct": real_consistency_pct,
+            "body_edit_consistency_checked": body_edit_cons_checked,
+            "body_edit_consistency_matched": body_edit_cons_matched,
             "consistency_checked": total_cons_checked,
             "consistency_matched": total_cons_matched,
             "consistency_pct": consistency_pct,
@@ -2270,11 +2336,22 @@ def main() -> None:
         f"  Stability        : crashes={result['crashes']}, lsp_errors={result['lsp_errors']}, "
         f"degraded/failed={result['degraded_or_failed_refreshes']}"
     )
+    real_ds = result["real_rs_only_didsave_ms"]
+    soak_ds = result["synthetic_body_edit_didsave_ms"]
     print(
-        f"  didSave (.rs)    : P50={_fmt_opt(result['rs_only_didsave_p50_ms'], ' ms')} | "
-        f"P95={_fmt_opt(result['rs_only_didsave_p95_ms'], ' ms')} | "
-        f"max={_fmt_opt(result['rs_only_didsave_max_ms'], ' ms')} "
-        f"(fast_path={result['incremental_fast_path_count']}, full_fallback={result['full_fallback_count']})"
+        f"  didSave (real)   : P50={_fmt_opt(real_ds['p50'], ' ms')} | "
+        f"P95={_fmt_opt(real_ds['p95'], ' ms')} | "
+        f"max={_fmt_opt(real_ds['max'], ' ms')} "
+        f"(n={real_ds['count']}, body_p95={_fmt_opt(real_ds['body_only_p95'], ' ms')}, "
+        f"sig_p95={_fmt_opt(real_ds['sig_edit_p95'], ' ms')}, "
+        f"fast_path={real_ds['fast_path_count']}, full_fallback={real_ds['full_fallback_count']})"
+    )
+    print(
+        f"  didSave (soak)   : P50={_fmt_opt(soak_ds['p50'], ' ms')} | "
+        f"P95={_fmt_opt(soak_ds['p95'], ' ms')} | "
+        f"max={_fmt_opt(soak_ds['max'], ' ms')} "
+        f"(n={soak_ds['count']} synthetic body edits, "
+        f"fast_path={soak_ds['fast_path_count']}, full_fallback={soak_ds['full_fallback_count']})"
     )
     print(
         f"  Parity (Inc=Cold): {result['consistency_matched']}/{result['consistency_checked']} "

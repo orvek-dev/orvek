@@ -599,3 +599,291 @@ pub fn new_gen_fn() -> u32 {
     assert!(child.wait().unwrap().success());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn impact_diff_same_module_impl_methods_by_global_def_id_e2e() {
+    let root = fresh_temp_dir("impact-diff-same-mod-new");
+    let ws = root.join("same_mod_ws");
+    let shards = root.join("global_shards");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(&shards).unwrap();
+    let shards_s = shards.to_string_lossy().into_owned();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        r#"[package]
+name = "same_mod_demo"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/lib.rs"),
+        r#"pub struct A(pub u32);
+
+impl A {
+    pub fn new() -> Self {
+        Self(1)
+    }
+}
+
+pub struct B(pub A);
+
+impl B {
+    pub fn new() -> Self {
+        Self(A::new())
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    run_git(&ws, &["init", "-q"]);
+    run_git(&ws, &["config", "user.email", "test@example.com"]);
+    run_git(&ws, &["config", "user.name", "Test User"]);
+    run_git(&ws, &["add", "."]);
+    run_git(&ws, &["commit", "-q", "-m", "initial"]);
+
+    // Modify ONLY `A::new` (same module & same method name as `B::new`).
+    fs::write(
+        ws.join("src/lib.rs"),
+        r#"pub struct A(pub u32);
+
+impl A {
+    pub fn new() -> Self {
+        Self(2)
+    }
+}
+
+pub struct B(pub A);
+
+impl B {
+    pub fn new() -> Self {
+        Self(A::new())
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let (rci, _, erri) = run_rsym(&ws, &["index", "--no-std", "--cache-dir", &shards_s]);
+    assert_eq!(rci, 0, "index failed: {erri}");
+
+    let (rc, out, err) = run_rsym(
+        &ws,
+        &[
+            "--format",
+            "agent",
+            "--max-bytes",
+            "0",
+            "--cache-dir",
+            &shards_s,
+            "impact",
+            "--diff",
+            "HEAD",
+            "--depth",
+            "2",
+        ],
+    );
+    assert_eq!(rc, 0, "impact --diff failed: {err}");
+    let v: Value = serde_json::from_str(out.trim()).expect("valid agent JSON");
+
+    // Only `A::new` (line 4) is modified.
+    let mod_syms = v["modified_symbols"].as_array().unwrap();
+    assert_eq!(
+        mod_syms.len(),
+        1,
+        "only A::new should be modified, got: {v}"
+    );
+    assert_eq!(mod_syms[0]["line"], 4, "{v}");
+
+    // `B::new` (line 12) MUST NOT be excluded by string path collision; it MUST appear as both
+    // a direct caller and an affected public API!
+    let direct = v["direct_callers"].as_array().unwrap();
+    assert!(
+        direct.iter().any(|c| c["line"] == 12),
+        "expected B::new (line 12) in direct_callers: {v}"
+    );
+    let pub_apis = v["affected_public_apis"].as_array().unwrap();
+    assert!(
+        pub_apis
+            .iter()
+            .any(|a| a["line"] == 4 && a["via"] == "modified"),
+        "expected A::new (line 4) as modified public API: {v}"
+    );
+    assert!(
+        pub_apis
+            .iter()
+            .any(|a| a["line"] == 12 && a["via"] == "caller"),
+        "expected B::new (line 12) as affected caller public API: {v}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn impact_diff_nested_git_repo_subdirectory_e2e() {
+    let root = fresh_temp_dir("impact-diff-nested-git");
+    let git_root = root.join("monorepo");
+    let subpkg = git_root.join("services/api");
+    let other_pkg = git_root.join("services/unrelated");
+    let shards = root.join("global_shards");
+    fs::create_dir_all(subpkg.join("src")).unwrap();
+    fs::create_dir_all(other_pkg.join("src")).unwrap();
+    fs::create_dir_all(&shards).unwrap();
+    let shards_s = shards.to_string_lossy().into_owned();
+
+    fs::write(git_root.join("README.md"), "# Monorepo\n").unwrap();
+    fs::write(other_pkg.join("src/lib.rs"), "pub fn unrelated() {}\n").unwrap();
+    fs::write(
+        subpkg.join("Cargo.toml"),
+        r#"[package]
+name = "nested_api"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        subpkg.join("src/lib.rs"),
+        r#"fn inner_calc(v: u32) -> u32 {
+    v + 1
+}
+
+pub fn api_handler(x: u32) -> u32 {
+    inner_calc(x) * 3
+}
+"#,
+    )
+    .unwrap();
+
+    // Git repo lives at `git_root`, while the Cargo workspace lives in `git_root/services/api`.
+    run_git(&git_root, &["init", "-q"]);
+    run_git(&git_root, &["config", "user.email", "test@example.com"]);
+    run_git(&git_root, &["config", "user.name", "Test User"]);
+    run_git(&git_root, &["add", "."]);
+    run_git(&git_root, &["commit", "-q", "-m", "initial monorepo"]);
+
+    // Edit both the nested Cargo package and an unrelated file at the git root.
+    fs::write(git_root.join("README.md"), "# Monorepo updated\n").unwrap();
+    fs::write(
+        subpkg.join("src/lib.rs"),
+        r#"fn inner_calc(v: u32) -> u32 {
+    v + 5
+}
+
+pub fn api_handler(x: u32) -> u32 {
+    inner_calc(x) * 3
+}
+"#,
+    )
+    .unwrap();
+
+    let (rci, _, erri) = run_rsym(&subpkg, &["index", "--no-std", "--cache-dir", &shards_s]);
+    assert_eq!(rci, 0, "index nested subpkg failed: {erri}");
+
+    let (rc, out, err) = run_rsym(
+        &subpkg,
+        &[
+            "--format",
+            "agent",
+            "--max-bytes",
+            "0",
+            "--cache-dir",
+            &shards_s,
+            "impact",
+            "--diff",
+            "HEAD",
+            "--depth",
+            "2",
+        ],
+    );
+    assert_eq!(rc, 0, "nested impact --diff failed: {err}");
+    let v: Value = serde_json::from_str(out.trim()).expect("valid agent JSON");
+    assert_eq!(v["changed_files"], serde_json::json!(["src/lib.rs"]), "{v}");
+    let incomplete: Vec<&str> = v["incomplete"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !incomplete.contains(&"changed_file_missing_on_disk"),
+        "must not double-prefix nested repo paths: {v}"
+    );
+    assert!(
+        v["modified_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["path"] == "nested_api::inner_calc"),
+        "expected nested_api::inner_calc in modified_symbols: {v}"
+    );
+    assert!(
+        v["affected_public_apis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["path"] == "nested_api::api_handler"),
+        "expected nested_api::api_handler in affected_public_apis: {v}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bugreport_redact_scrubs_cargo_target_dir_env_in_markdown_and_json_e2e() {
+    let root = fresh_temp_dir("bugreport-redact-env");
+    let (ws, shards) = build_two_crate_workspace(&root);
+    let shards_s = shards.to_string_lossy().into_owned();
+    let secret_target_dir = "/srv/example-project/build";
+
+    let (rci, _, erri) = run_rsym(&ws, &["index", "--no-std", "--cache-dir", &shards_s]);
+    assert_eq!(rci, 0, "index failed: {erri}");
+
+    let out_md = Command::new(rsym_bin())
+        .current_dir(&ws)
+        .env("CARGO_TARGET_DIR", secret_target_dir)
+        .args(["--cache-dir", &shards_s, "bugreport", "--redact"])
+        .output()
+        .expect("spawn bugreport markdown");
+    assert!(
+        out_md.status.success(),
+        "bugreport markdown failed: {}",
+        String::from_utf8_lossy(&out_md.stderr)
+    );
+    let md_str = String::from_utf8_lossy(&out_md.stdout);
+    assert!(
+        !md_str.contains(secret_target_dir) && !md_str.contains("example-project"),
+        "redacted markdown leaked CARGO_TARGET_DIR:\n{md_str}"
+    );
+    assert!(
+        md_str.contains("<REDACTED_PATH>"),
+        "expected <REDACTED_PATH> placeholder in redacted markdown:\n{md_str}"
+    );
+
+    let out_json = Command::new(rsym_bin())
+        .current_dir(&ws)
+        .env("CARGO_TARGET_DIR", secret_target_dir)
+        .args(["--cache-dir", &shards_s, "--json", "bugreport", "--redact"])
+        .output()
+        .expect("spawn bugreport json");
+    assert!(
+        out_json.status.success(),
+        "bugreport json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let json_str = String::from_utf8_lossy(&out_json.stdout);
+    assert!(
+        !json_str.contains(secret_target_dir) && !json_str.contains("example-project"),
+        "redacted JSON leaked CARGO_TARGET_DIR:\n{json_str}"
+    );
+    let v: Value = serde_json::from_str(&json_str).expect("valid bugreport JSON");
+    assert_eq!(
+        v["data"]["doctor"]["editor_lsp"]["relevant_env"]["CARGO_TARGET_DIR"], "<REDACTED_PATH>",
+        "{v}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

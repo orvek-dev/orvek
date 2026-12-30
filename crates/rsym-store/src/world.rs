@@ -544,11 +544,16 @@ impl MmapWorld {
     }
 
     #[inline]
-    pub fn ws_file_path(&self, ws_file_idx: u16) -> &str {
+    pub fn ws_file_path_u32(&self, ws_file_id: u32) -> &str {
         self.ws_files()
-            .get(ws_file_idx as usize)
+            .get(ws_file_id as usize)
             .map(|f| self.str_at(f.path_off))
             .unwrap_or("")
+    }
+
+    #[inline]
+    pub fn ws_file_path(&self, ws_file_idx: u16) -> &str {
+        self.ws_file_path_u32(u32::from(ws_file_idx))
     }
 
     #[inline]
@@ -1512,6 +1517,114 @@ mod tests {
             vec![(0, 1, CTX_PATH_SEG), (65_535, 3, CTX_METHOD_CALL)],
             "legacy u16 decoder must skip >u16::MAX entries instead of wrapping"
         );
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ws_file_path_u32_resolves_ids_above_65535_without_wraparound() {
+        let empty_fst = fst::MapBuilder::memory().into_inner().unwrap();
+        let mut str_pool = crate::format::StringPoolBuilder::new();
+        let p0 = str_pool.intern("crates/first/src/lib.rs");
+        let p_pad = str_pool.intern("crates/pad/src/filler.rs");
+        let p_65535 = str_pool.intern("crates/edge/src/f65535.rs");
+        let p_65536 = str_pool.intern("crates/wide/src/f65536.rs");
+        let p_65539 = str_pool.intern("crates/wide/src/f65539.rs");
+        let str_pool_bytes = str_pool.into_bytes();
+
+        let total_files: usize = 65_540;
+        let mut ws_files = Vec::with_capacity(total_files);
+        for i in 0..total_files {
+            let path_off = match i {
+                0 => p0,
+                65_535 => p_65535,
+                65_536 => p_65536,
+                65_539 => p_65539,
+                _ => p_pad,
+            };
+            ws_files.push(WsFileEntry {
+                path_off,
+                fn_base: 0,
+                crate_id: 0,
+                fn_count: 0,
+                byte_len: 16,
+            });
+        }
+
+        let hdr_sz = std::mem::size_of::<WorldHeader>();
+        let align8 = |n: usize| (n + 7) & !7;
+        let ws_files_off = align8(hdr_sz);
+        let ws_files_bytes: &[u8] = bytemuck::cast_slice(&ws_files);
+        let str_pool_off = align8(ws_files_off + ws_files_bytes.len());
+        let fst_off = align8(str_pool_off + str_pool_bytes.len());
+        let ident_offs_off = align8(fst_off + empty_fst.len());
+
+        let header = WorldHeader {
+            magic: WORLD_MAGIC,
+            version: FORMAT_VERSION,
+            flags: 0,
+            num_crates: 0,
+            num_ws_crates: 0,
+            num_ws_files: total_files as u32,
+            num_ws_fns: 0,
+            num_global_impls: 0,
+            num_ident_keys: 0,
+            num_crate_deps: 0,
+            semantic_version: crate::format::SEMANTIC_VERSION,
+            ws_root_off: 0,
+            shards_dir_off: 0,
+            crates_off: hdr_sz as u32,
+            crates_len: 0,
+            crate_deps_off: hdr_sz as u32,
+            crate_deps_len: 0,
+            rev_deps_off: hdr_sz as u32,
+            rev_deps_len: 0,
+            cfg_bits_off: hdr_sz as u32,
+            cfg_bits_len: 0,
+            ws_files_off: ws_files_off as u32,
+            ws_files_len: ws_files_bytes.len() as u32,
+            ws_fn_spans_off: ws_files_off as u32,
+            ws_fn_spans_len: 0,
+            ws_str_pool_off: str_pool_off as u32,
+            ws_str_pool_len: str_pool_bytes.len() as u32,
+            impls_off: str_pool_off as u32,
+            impls_len: 0,
+            impls_by_self_off: str_pool_off as u32,
+            impls_by_self_len: 0,
+            sym_fst_off: fst_off as u32,
+            sym_fst_len: empty_fst.len() as u32,
+            sym_multi_off: ident_offs_off as u32,
+            sym_multi_len: 0,
+            ident_hashes_off: ident_offs_off as u32,
+            ident_hashes_len: 0,
+            ident_offs_off: ident_offs_off as u32,
+            ident_offs_len: 4,
+            ident_postings_off: (ident_offs_off + 4) as u32,
+            ident_postings_len: 0,
+        };
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(bytemuck::bytes_of(&header));
+        buf.resize(ws_files_off, 0);
+        buf.extend_from_slice(ws_files_bytes);
+        buf.resize(str_pool_off, 0);
+        buf.extend_from_slice(&str_pool_bytes);
+        buf.resize(fst_off, 0);
+        buf.extend_from_slice(&empty_fst);
+        buf.resize(ident_offs_off, 0);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let digest = blake3::hash(&buf);
+        buf.extend_from_slice(digest.as_bytes());
+
+        let p = write_tmp("wide-ws-files", &buf);
+        let world = MmapWorld::open(&p).expect("open wide-ws-files world");
+        assert_eq!(world.ws_files().len(), total_files);
+        assert_eq!(world.ws_file_path(0), "crates/first/src/lib.rs");
+        assert_eq!(world.ws_file_path_u32(0), "crates/first/src/lib.rs");
+        assert_eq!(world.ws_file_path(65_535), "crates/edge/src/f65535.rs");
+        assert_eq!(world.ws_file_path_u32(65_535), "crates/edge/src/f65535.rs");
+        assert_eq!(world.ws_file_path_u32(65_536), "crates/wide/src/f65536.rs");
+        assert_eq!(world.ws_file_path_u32(65_539), "crates/wide/src/f65539.rs");
+        assert_eq!(world.ws_file_path_u32(65_540), "");
         let _ = fs::remove_file(&p);
     }
 }

@@ -1186,3 +1186,196 @@ fn site_context_extracts_match_arms_first_arg_and_record_field_without_leakage()
     assert_eq!(counts.container.get("beta").copied(), None);
     assert_eq!(counts.general.get("beta").copied(), None);
 }
+
+#[test]
+fn rank_popularity_and_ws_file_locator_support_ws_file_ids_above_65535() {
+    use rsym_store::{
+        CTX_PATH_SEG, FORMAT_VERSION, MmapWorld, SEMANTIC_VERSION, StringPoolBuilder, WORLD_MAGIC,
+        WorldHeader, WsFileEntry, WsFnSpan, encode_varint, hash64_str,
+    };
+    use std::path::Path;
+
+    let empty_fst = fst::MapBuilder::memory().into_inner().unwrap();
+    let mut str_pool = StringPoolBuilder::new();
+    let p_zero = str_pool.intern("crates/pad/src/zero.rs");
+    let p_65536 = str_pool.intern("crates/wide/src/f65536.rs");
+    let p_65537 = str_pool.intern("crates/wide/src/f65537.rs");
+    let str_pool_bytes = str_pool.into_bytes();
+
+    let ws_fn_spans = vec![
+        WsFnSpan {
+            body_start: 10,
+            body_len: 40,
+        },
+        WsFnSpan {
+            body_start: 60,
+            body_len: 40,
+        },
+        WsFnSpan {
+            body_start: 5,
+            body_len: 30,
+        },
+    ];
+
+    let total_files: usize = 65_538;
+    let mut ws_files = Vec::with_capacity(total_files);
+    for i in 0..total_files {
+        let entry = match i {
+            65_536 => WsFileEntry {
+                path_off: p_65536,
+                fn_base: 0,
+                crate_id: 0,
+                fn_count: 2,
+                byte_len: 120,
+            },
+            65_537 => WsFileEntry {
+                path_off: p_65537,
+                fn_base: 2,
+                crate_id: 0,
+                fn_count: 1,
+                byte_len: 60,
+            },
+            _ => WsFileEntry {
+                path_off: p_zero,
+                fn_base: 0,
+                crate_id: 0,
+                fn_count: 0,
+                byte_len: 10,
+            },
+        };
+        ws_files.push(entry);
+    }
+
+    // Encode postings for `WideRankSym` at `(65_536, 0)`, `(65_536, 1)`, and `(65_537, 0)`.
+    let ident_hash = hash64_str("WideRankSym");
+    let entries: [(u32, u16, u8); 3] = [
+        (65_536, 0, CTX_PATH_SEG),
+        (65_536, 1, CTX_PATH_SEG),
+        (65_537, 0, CTX_PATH_SEG),
+    ];
+    let mut postings = Vec::new();
+    let mut prev = 0u64;
+    for &(gfile, fn_idx, ctx) in &entries {
+        let key = (u64::from(gfile) << 16) | u64::from(fn_idx);
+        encode_varint(key - prev, &mut postings);
+        postings.push(ctx);
+        prev = key;
+    }
+
+    let hdr_sz = std::mem::size_of::<WorldHeader>();
+    let align8 = |n: usize| (n + 7) & !7;
+    let ws_files_off = align8(hdr_sz);
+    let ws_files_bytes: &[u8] = bytemuck::cast_slice(&ws_files);
+    let ws_fn_spans_off = align8(ws_files_off + ws_files_bytes.len());
+    let ws_fn_spans_bytes: &[u8] = bytemuck::cast_slice(&ws_fn_spans);
+    let str_pool_off = align8(ws_fn_spans_off + ws_fn_spans_bytes.len());
+    let fst_off = align8(str_pool_off + str_pool_bytes.len());
+    let ident_hashes_off = align8(fst_off + empty_fst.len());
+    let ident_offs_off = align8(ident_hashes_off + 8);
+    let ident_postings_off = ident_offs_off + 8;
+
+    let header = WorldHeader {
+        magic: WORLD_MAGIC,
+        version: FORMAT_VERSION,
+        flags: 0,
+        num_crates: 0,
+        num_ws_crates: 0,
+        num_ws_files: total_files as u32,
+        num_ws_fns: ws_fn_spans.len() as u32,
+        num_global_impls: 0,
+        num_ident_keys: 1,
+        num_crate_deps: 0,
+        semantic_version: SEMANTIC_VERSION,
+        ws_root_off: 0,
+        shards_dir_off: 0,
+        crates_off: hdr_sz as u32,
+        crates_len: 0,
+        crate_deps_off: hdr_sz as u32,
+        crate_deps_len: 0,
+        rev_deps_off: hdr_sz as u32,
+        rev_deps_len: 0,
+        cfg_bits_off: hdr_sz as u32,
+        cfg_bits_len: 0,
+        ws_files_off: ws_files_off as u32,
+        ws_files_len: ws_files_bytes.len() as u32,
+        ws_fn_spans_off: ws_fn_spans_off as u32,
+        ws_fn_spans_len: ws_fn_spans_bytes.len() as u32,
+        ws_str_pool_off: str_pool_off as u32,
+        ws_str_pool_len: str_pool_bytes.len() as u32,
+        impls_off: str_pool_off as u32,
+        impls_len: 0,
+        impls_by_self_off: str_pool_off as u32,
+        impls_by_self_len: 0,
+        sym_fst_off: fst_off as u32,
+        sym_fst_len: empty_fst.len() as u32,
+        sym_multi_off: ident_hashes_off as u32,
+        sym_multi_len: 0,
+        ident_hashes_off: ident_hashes_off as u32,
+        ident_hashes_len: 8,
+        ident_offs_off: ident_offs_off as u32,
+        ident_offs_len: 8,
+        ident_postings_off: ident_postings_off as u32,
+        ident_postings_len: postings.len() as u32,
+    };
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(bytemuck::bytes_of(&header));
+    buf.resize(ws_files_off, 0);
+    buf.extend_from_slice(ws_files_bytes);
+    buf.resize(ws_fn_spans_off, 0);
+    buf.extend_from_slice(ws_fn_spans_bytes);
+    buf.resize(str_pool_off, 0);
+    buf.extend_from_slice(&str_pool_bytes);
+    buf.resize(fst_off, 0);
+    buf.extend_from_slice(&empty_fst);
+    buf.resize(ident_hashes_off, 0);
+    buf.extend_from_slice(&ident_hash.to_le_bytes());
+    buf.resize(ident_offs_off, 0);
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(postings.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&postings);
+    let digest = blake3::hash(&buf);
+    buf.extend_from_slice(digest.as_bytes());
+
+    let tmp_path =
+        std::env::temp_dir().join(format!("rsym-rank-wide-65536-{}.ridx", std::process::id()));
+    std::fs::write(&tmp_path, &buf).unwrap();
+    let world = MmapWorld::open(&tmp_path).expect("open wide rank world");
+
+    let (wfi, fni) = super::rank::locate_current_ws_file_and_fn(
+        &world,
+        Path::new("crates/wide/src/f65536.rs"),
+        25,
+    );
+    assert_eq!(wfi, Some(65_536));
+    assert_eq!(fni, Some(0));
+
+    let mut postings_buf = Vec::new();
+    let (other_fns, same_file_other_fns) = super::rank::workspace_popularity_counts(
+        &world,
+        "WideRankSym",
+        CTX_PATH_SEG,
+        wfi,
+        fni,
+        &mut postings_buf,
+    );
+    assert_eq!(
+        other_fns, 2,
+        "must count (65_536, 1) and (65_537, 0) while excluding current (65_536, 0)"
+    );
+    assert_eq!(same_file_other_fns, 1);
+
+    // Also verify excluding file 0 does NOT falsely exclude file 65_536!
+    let (other_from_zero, same_from_zero) = super::rank::workspace_popularity_counts(
+        &world,
+        "WideRankSym",
+        CTX_PATH_SEG,
+        Some(0),
+        Some(0),
+        &mut postings_buf,
+    );
+    assert_eq!(other_from_zero, 3);
+    assert_eq!(same_from_zero, 0);
+
+    let _ = std::fs::remove_file(&tmp_path);
+}

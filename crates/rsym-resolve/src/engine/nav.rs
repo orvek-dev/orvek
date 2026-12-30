@@ -2197,8 +2197,8 @@ impl NavEngine {
             let mut posting_ws_crates: FxHashSet<u16> = FxHashSet::default();
             let mut posting_ws_paths: FxHashSet<&str> = FxHashSet::default();
             if use_postings_filter {
-                let mut postings_buf: Vec<(u16, u16, u8)> = Vec::new();
-                world.decode_ident_postings(hash64_str(&query_name), &mut postings_buf);
+                let mut postings_buf: Vec<(u32, u16, u8)> = Vec::new();
+                world.decode_ident_postings_u32(hash64_str(&query_name), &mut postings_buf);
                 let ws_files = world.ws_files();
                 for &(wf_idx, fn_idx, _) in &postings_buf {
                     if fn_idx != u16::MAX {
@@ -2206,7 +2206,7 @@ impl NavEngine {
                     }
                     if let Some(wf) = ws_files.get(wf_idx as usize) {
                         posting_ws_crates.insert(wf.crate_id);
-                        posting_ws_paths.insert(world.ws_file_path(wf_idx));
+                        posting_ws_paths.insert(world.ws_file_path_u32(wf_idx));
                     }
                 }
             }

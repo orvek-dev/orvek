@@ -1974,3 +1974,74 @@ fn compat_concurrent_writer_churn_never_false_reports_corrupt_or_missing_shard()
     writer.join().unwrap();
     assert!(saw_any > 0);
 }
+
+#[test]
+fn run_workspace_orphan_gc_refuses_custom_world_outside_rsym_compat_dir() {
+    let tmp = TempDirGuard::new("orphan_gc_custom_world_guard");
+
+    // Case 1: Custom `--world /shared/dir/world.ridx` outside `.rsym/f*-s*/`
+    let shared_dir = tmp.path().join("shared_dir");
+    let shared_shards = shared_dir.join("shards");
+    let shared_locks = shared_shards.join(".locks");
+    fs::create_dir_all(&shared_locks).unwrap();
+    let custom_world = shared_dir.join("world.ridx");
+    let sibling_ridx = shared_shards.join("other_project_shard.ridx");
+    let sibling_tmp = shared_shards.join("inflight.tmp");
+    let sibling_lock = shared_locks.join("stale.lock");
+    fs::write(&sibling_ridx, b"shared shard data").unwrap();
+    fs::write(&sibling_tmp, b"temp data").unwrap();
+    fs::write(&sibling_lock, b"").unwrap();
+
+    let rep1 = run_workspace_orphan_gc(&custom_world, 0).expect("custom world orphan gc");
+    assert_eq!(rep1, GcReport::default());
+    assert!(sibling_ridx.is_file(), "shared shard must not be deleted");
+    assert!(sibling_tmp.is_file(), "shared tmp must not be deleted");
+    assert!(sibling_lock.is_file(), "shared lock must not be deleted");
+
+    // Case 2: Parent matches `f1-s1` but grandparent is NOT `.rsym`
+    let fake_compat = tmp.path().join("not_rsym").join(compat_dir_name());
+    let fake_shards = fake_compat.join("shards");
+    fs::create_dir_all(&fake_shards).unwrap();
+    let fake_world = fake_compat.join("world.ridx");
+    let fake_ridx = fake_shards.join("keep_me.ridx");
+    fs::write(&fake_ridx, b"keep").unwrap();
+
+    let rep2 = run_workspace_orphan_gc(&fake_world, 0).expect("non-.rsym compat dir gc");
+    assert_eq!(rep2, GcReport::default());
+    assert!(
+        fake_ridx.is_file(),
+        "shard outside .rsym/f*-s*/ must not be deleted"
+    );
+
+    // Case 3: Legacy `<ws>/.rsym/world.ridx` without version-isolated `f*-s*` parent
+    let legacy_rsym = tmp.path().join("legacy_ws").join(".rsym");
+    let legacy_shards = legacy_rsym.join("shards");
+    fs::create_dir_all(&legacy_shards).unwrap();
+    let legacy_world = legacy_rsym.join("world.ridx");
+    let legacy_ridx = legacy_shards.join("legacy.ridx");
+    fs::write(&legacy_ridx, b"legacy").unwrap();
+
+    let rep3 = run_workspace_orphan_gc(&legacy_world, 0).expect("legacy .rsym root gc");
+    assert_eq!(rep3, GcReport::default());
+    assert!(
+        legacy_ridx.is_file(),
+        "legacy .rsym/shards/ outside f*-s*/ must not be swept by orphan gc"
+    );
+
+    // Case 4: Valid version-isolated `<ws>/.rsym/f<F>-s<S>/world.ridx` IS swept cleanly
+    let valid_compat = tmp
+        .path()
+        .join("valid_ws")
+        .join(".rsym")
+        .join(compat_dir_name());
+    let valid_shards = valid_compat.join("shards");
+    fs::create_dir_all(&valid_shards).unwrap();
+    let valid_world = valid_compat.join("world.ridx");
+    let orphan_ridx = valid_shards.join("orphan.ridx");
+    fs::write(&orphan_ridx, b"orphan bytes").unwrap();
+
+    let rep4 = run_workspace_orphan_gc(&valid_world, 0).expect("valid compat dir gc");
+    assert_eq!(rep4.ws_shards_removed, 1);
+    assert_eq!(rep4.ws_shards_bytes_freed, 12);
+    assert!(!orphan_ridx.exists());
+}

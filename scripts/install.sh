@@ -98,17 +98,16 @@ sha256_file() {
 download_and_extract() {
   CUR_TARGET="$1"
   ARCHIVE="rsym-${CUR_TARGET}.tar.gz"
-  STAGE_SUB="${TMPDIR_WORK}/extract-${CUR_TARGET}"
-  rm -rf "${STAGE_SUB}"
-  mkdir -p "${STAGE_SUB}"
+  EXTRACTED_DIR=""
+  STAGE_SUB="$(mktemp -d "${TMPDIR_WORK}/extract-${CUR_TARGET}.XXXXXX")" || return 1
 
   if [ -n "${RSYM_VERSION:-}" ]; then
     echo "Downloading rsym ${RSYM_VERSION} (${CUR_TARGET}) from GitHub Releases..."
   else
     echo "Downloading rsym (${CUR_TARGET}) from GitHub Releases..."
   fi
-  curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR_WORK}/${ARCHIVE}"
-  curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR_WORK}/SHA256SUMS.txt"
+  curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR_WORK}/${ARCHIVE}" || return 1
+  curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR_WORK}/SHA256SUMS.txt" || return 1
 
   EXPECTED="$(awk -v f="${ARCHIVE}" '$2 == f { print $1; exit }' "${TMPDIR_WORK}/SHA256SUMS.txt")"
   if [ -z "${EXPECTED}" ]; then
@@ -116,7 +115,7 @@ download_and_extract() {
     return 1
   fi
 
-  ACTUAL="$(sha256_file "${TMPDIR_WORK}/${ARCHIVE}")"
+  ACTUAL="$(sha256_file "${TMPDIR_WORK}/${ARCHIVE}")" || return 1
   if [ "${EXPECTED}" != "${ACTUAL}" ]; then
     echo "Checksum mismatch for ${ARCHIVE}!" >&2
     echo "  expected: ${EXPECTED}" >&2
@@ -124,10 +123,16 @@ download_and_extract() {
     return 1
   fi
 
-  tar -xzf "${TMPDIR_WORK}/${ARCHIVE}" -C "${STAGE_SUB}"
+  if ! tar -xzf "${TMPDIR_WORK}/${ARCHIVE}" -C "${STAGE_SUB}"; then
+    echo "Failed to extract ${ARCHIVE}." >&2
+    rm -rf "${STAGE_SUB}"
+    return 1
+  fi
   EXTRACTED_DIR="$(find "${STAGE_SUB}" -mindepth 1 -maxdepth 1 -type d -name 'rsym-*' | head -n 1)"
-  if [ -z "${EXTRACTED_DIR}" ]; then
-    echo "Failed to locate extracted rsym directory for ${CUR_TARGET}." >&2
+  if [ -z "${EXTRACTED_DIR}" ] || [ ! -f "${EXTRACTED_DIR}/rsym" ]; then
+    echo "Failed to locate extracted rsym binary for ${CUR_TARGET}." >&2
+    rm -rf "${STAGE_SUB}"
+    EXTRACTED_DIR=""
     return 1
   fi
   return 0
@@ -138,7 +143,7 @@ if ! download_and_extract "${ACTIVE_TARGET}"; then
   if [ -n "${FALLBACK_TARGET}" ]; then
     echo "Falling back to static target ${FALLBACK_TARGET}..." >&2
     ACTIVE_TARGET="${FALLBACK_TARGET}"
-    download_and_extract "${ACTIVE_TARGET}"
+    download_and_extract "${ACTIVE_TARGET}" || exit 1
   else
     exit 1
   fi
@@ -149,8 +154,13 @@ if [ -n "${FALLBACK_TARGET}" ] && [ "${ACTIVE_TARGET}" != "${FALLBACK_TARGET}" ]
   if ! "${EXTRACTED_DIR}/rsym" --version >/dev/null 2>&1; then
     echo "Downloaded ${ACTIVE_TARGET} binary failed runtime check; falling back to static ${FALLBACK_TARGET}..." >&2
     ACTIVE_TARGET="${FALLBACK_TARGET}"
-    download_and_extract "${ACTIVE_TARGET}"
+    download_and_extract "${ACTIVE_TARGET}" || exit 1
   fi
+fi
+
+if [ -z "${EXTRACTED_DIR:-}" ] || [ ! -f "${EXTRACTED_DIR}/rsym" ]; then
+  echo "Extraction did not produce a valid rsym binary; aborting install." >&2
+  exit 1
 fi
 
 mkdir -p "${INSTALL_DIR}"

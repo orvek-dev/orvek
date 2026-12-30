@@ -13572,3 +13572,643 @@ impl ext_traits::UnifyValue for ValB {{
         "UnifyValue in > 32 KiB file must infer sibling `type Error = ext_traits::NoError;`: {unify_edit}"
     );
 }
+
+#[test]
+fn wide_ws_file_ids_above_65535_stage2_nav_and_rename() {
+    let tmp = TempDir::new("wide_ws_65536");
+    let shards_dir = tmp.path.join("shards");
+    let src_dir = tmp.path.join("src");
+    fs::create_dir_all(&shards_dir).unwrap();
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let lib_path = src_dir.join("lib.rs");
+    let pad_path = src_dir.join("pad.rs");
+    let wide_def_path = src_dir.join("wide_def.rs");
+    let wide_use_path = src_dir.join("wide_use.rs");
+    let wide_other_path = src_dir.join("wide_other.rs");
+
+    let lib_src = "pub mod wide_def;\npub mod wide_use;\npub mod wide_other;\n";
+    let pad_src = "pub fn pad() {}\n";
+    let wide_other_src = "pub fn untouched_wide_sibling() -> u32 { 42 }\n";
+    let wide_def_src = r#"pub struct WideTarget;
+
+fn wide_priv() -> u32 {
+    7
+}
+
+pub fn wide_callee() -> u32 {
+    wide_priv()
+}
+
+pub fn wide_caller_a() -> u32 {
+    wide_callee() + wide_priv()
+}
+"#;
+    let wide_use_src = r#"use crate::wide_def::{WideTarget, wide_callee};
+
+pub type WideAlias = WideTarget;
+
+impl WideAlias {
+    pub fn alias_ping(&self) -> u32 {
+        1
+    }
+}
+
+pub fn wide_caller_b() -> u32 {
+    wide_callee()
+}
+"#;
+
+    fs::write(&lib_path, lib_src).unwrap();
+    fs::write(&pad_path, pad_src).unwrap();
+    fs::write(&wide_def_path, wide_def_src).unwrap();
+    fs::write(&wide_use_path, wide_use_src).unwrap();
+    fs::write(&wide_other_path, wide_other_src).unwrap();
+
+    let find_span = |src: &str, needle: &str| -> (u32, u32) {
+        let s = src
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing `{needle}`"));
+        (s as u32, needle.len() as u32)
+    };
+    let body_span = |src: &str, sig_prefix: &str| -> WsFnSpan {
+        let p = src.find(sig_prefix).unwrap();
+        let brace = src[p..].find('{').unwrap() + p;
+        let mut depth = 0i32;
+        let mut end = brace;
+        for (i, ch) in src[brace..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = brace + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        WsFnSpan {
+            body_start: brace as u32,
+            body_len: (end - brace) as u32,
+        }
+    };
+
+    let mut sb = TestShardBuilder::new(0, "wide_ws");
+    let f_lib = sb.add_file(&lib_path, lib_src, u32::MAX, FILE_FLAG_CRATE_ROOT);
+
+    let (s, l) = find_span(lib_src, "pub mod wide_def;");
+    let def_mod_def = sb.add_def(
+        f_lib,
+        u32::MAX,
+        "wide_def",
+        DefKind::Module,
+        Visibility::Pub,
+        DEF_FLAG_OUTLINE_MOD,
+        s,
+        l,
+        0,
+        "pub mod wide_def",
+        0,
+    );
+    let (s, l) = find_span(lib_src, "pub mod wide_use;");
+    let def_mod_use = sb.add_def(
+        f_lib,
+        u32::MAX,
+        "wide_use",
+        DefKind::Module,
+        Visibility::Pub,
+        DEF_FLAG_OUTLINE_MOD,
+        s,
+        l,
+        0,
+        "pub mod wide_use",
+        0,
+    );
+
+    let f_def = sb.add_file(&wide_def_path, wide_def_src, def_mod_def, 0);
+    let f_use = sb.add_file(&wide_use_path, wide_use_src, def_mod_use, 0);
+
+    let (s, l) = find_span(wide_def_src, "pub struct WideTarget;");
+    sb.add_def(
+        f_def,
+        def_mod_def,
+        "WideTarget",
+        DefKind::Struct,
+        Visibility::Pub,
+        0,
+        s,
+        l,
+        0,
+        "pub struct WideTarget",
+        0,
+    );
+    let (s, l) = find_span(wide_def_src, "fn wide_priv() -> u32 {\n    7\n}");
+    sb.add_def(
+        f_def,
+        def_mod_def,
+        "wide_priv",
+        DefKind::Fn,
+        Visibility::Private,
+        DEF_FLAG_HAS_BODY,
+        s,
+        l,
+        0,
+        "fn wide_priv() -> u32",
+        0,
+    );
+    let (s, l) = find_span(
+        wide_def_src,
+        "pub fn wide_callee() -> u32 {\n    wide_priv()\n}",
+    );
+    sb.add_def(
+        f_def,
+        def_mod_def,
+        "wide_callee",
+        DefKind::Fn,
+        Visibility::Pub,
+        DEF_FLAG_HAS_BODY,
+        s,
+        l,
+        0,
+        "pub fn wide_callee() -> u32",
+        0,
+    );
+    let (s, l) = find_span(
+        wide_def_src,
+        "pub fn wide_caller_a() -> u32 {\n    wide_callee() + wide_priv()\n}",
+    );
+    sb.add_def(
+        f_def,
+        def_mod_def,
+        "wide_caller_a",
+        DefKind::Fn,
+        Visibility::Pub,
+        DEF_FLAG_HAS_BODY,
+        s,
+        l,
+        0,
+        "pub fn wide_caller_a() -> u32",
+        0,
+    );
+
+    sb.add_import(def_mod_use, "crate::wide_def::WideTarget", "", 0, 0);
+    sb.add_import(def_mod_use, "crate::wide_def::wide_callee", "", 0, 0);
+    let (s, l) = find_span(wide_use_src, "pub type WideAlias = WideTarget;");
+    sb.add_def(
+        f_use,
+        def_mod_use,
+        "WideAlias",
+        DefKind::TypeAlias,
+        Visibility::Pub,
+        0,
+        s,
+        l,
+        0,
+        "pub type WideAlias = WideTarget",
+        0,
+    );
+    let (s, l) = find_span(
+        wide_use_src,
+        "impl WideAlias {\n    pub fn alias_ping(&self) -> u32 {\n        1\n    }\n}",
+    );
+    let def_impl_alias = sb.add_def(
+        f_use,
+        def_mod_use,
+        "WideAlias",
+        DefKind::Impl,
+        Visibility::Private,
+        0,
+        s,
+        l,
+        0,
+        "impl WideAlias",
+        0,
+    );
+    sb.add_impl(None, "WideAlias", def_impl_alias, 0);
+    let (s, l) = find_span(
+        wide_use_src,
+        "pub fn alias_ping(&self) -> u32 {\n        1\n    }",
+    );
+    sb.add_def(
+        f_use,
+        def_impl_alias,
+        "alias_ping",
+        DefKind::Fn,
+        Visibility::Pub,
+        DEF_FLAG_HAS_BODY | DEF_FLAG_HAS_SELF_PARAM,
+        s,
+        l,
+        0,
+        "pub fn alias_ping(&self) -> u32",
+        0,
+    );
+    let (s, l) = find_span(
+        wide_use_src,
+        "pub fn wide_caller_b() -> u32 {\n    wide_callee()\n}",
+    );
+    sb.add_def(
+        f_use,
+        def_mod_use,
+        "wide_caller_b",
+        DefKind::Fn,
+        Visibility::Pub,
+        DEF_FLAG_HAS_BODY,
+        s,
+        l,
+        0,
+        "pub fn wide_caller_b() -> u32",
+        0,
+    );
+
+    let (crate_blake3, _) = sb.write_to_cas(&shards_dir);
+
+    let mut ws_str = StringPoolBuilder::new();
+    let ws_root_off = ws_str.intern(&tmp.path.to_string_lossy());
+    let shards_dir_off = ws_str.intern(&shards_dir.to_string_lossy());
+    let crate_name_off = ws_str.intern("wide_ws");
+    let root_path_off = ws_str.intern(&lib_path.to_string_lossy());
+    let p_lib_off = ws_str.intern(&lib_path.to_string_lossy());
+    let p_pad_off = ws_str.intern(&pad_path.to_string_lossy());
+    let p_def_off = ws_str.intern(&wide_def_path.to_string_lossy());
+    let p_use_off = ws_str.intern(&wide_use_path.to_string_lossy());
+    let p_other_off = ws_str.intern(&wide_other_path.to_string_lossy());
+
+    let ws_fn_spans = vec![
+        body_span(wide_def_src, "fn wide_priv()"),
+        body_span(wide_def_src, "pub fn wide_callee()"),
+        body_span(wide_def_src, "pub fn wide_caller_a()"),
+        body_span(wide_use_src, "pub fn alias_ping(&self)"),
+        body_span(wide_use_src, "pub fn wide_caller_b()"),
+    ];
+
+    // Place `wide_def.rs` at `ws_file_id = 65_536`, `wide_use.rs` at `65_537`, and `wide_other.rs` at `65_538`.
+    let mut ws_files = Vec::with_capacity(65_539);
+    ws_files.push(WsFileEntry {
+        path_off: p_lib_off,
+        fn_base: 0,
+        crate_id: 0,
+        fn_count: 0,
+        byte_len: lib_src.len() as u32,
+    });
+    for _ in 1..65_536 {
+        ws_files.push(WsFileEntry {
+            path_off: p_pad_off,
+            fn_base: 0,
+            crate_id: 0,
+            fn_count: 0,
+            byte_len: pad_src.len() as u32,
+        });
+    }
+    ws_files.push(WsFileEntry {
+        path_off: p_def_off,
+        fn_base: 0,
+        crate_id: 0,
+        fn_count: 3,
+        byte_len: wide_def_src.len() as u32,
+    });
+    ws_files.push(WsFileEntry {
+        path_off: p_use_off,
+        fn_base: 3,
+        crate_id: 0,
+        fn_count: 2,
+        byte_len: wide_use_src.len() as u32,
+    });
+    ws_files.push(WsFileEntry {
+        path_off: p_other_off,
+        fn_base: 5,
+        crate_id: 0,
+        fn_count: 0,
+        byte_len: wide_other_src.len() as u32,
+    });
+    assert_eq!(ws_files.len(), 65_539);
+
+    let cfg_bits: Vec<u8> = vec![0b0000_0001];
+    let rev_deps: Vec<u16> = vec![0u16];
+    let crates = vec![WorldCrateEntry {
+        crate_blake3,
+        name_off: crate_name_off,
+        root_path_off,
+        crate_id: 0,
+        is_workspace: 1,
+        edition: 2024,
+        root_file_idx: 0,
+        num_files: sb.files.len() as u32,
+        num_defs: sb.defs.len() as u32,
+        num_impls: sb.impls.len() as u32,
+        deps_start: 0,
+        deps_len: 0,
+        rev_deps_start: 0,
+        rev_deps_len: 1,
+        cfg_bits_off: 0,
+        cfg_bits_len: 1,
+        shard_kind: SHARD_KIND_WORKSPACE,
+    }];
+
+    let mut global_impls = sb.impls.clone();
+    global_impls.sort_by_key(|r| (r.trait_key, r.self_ty_fp, r.impl_def_id));
+    let mut impls_by_self: Vec<u32> = (0..global_impls.len() as u32).collect();
+    impls_by_self.sort_by_key(|&i| {
+        let r = global_impls[i as usize];
+        (r.self_ty_fp, r.trait_key, r.impl_def_id)
+    });
+
+    let mut by_name: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for (idx, d) in sb.defs.iter().enumerate() {
+        let kind = rsym_store::unpack_kind(d.kind_flags);
+        if kind == DefKind::Impl {
+            continue;
+        }
+        let name = rsym_store::read_pool_str(sb.str_pool.as_bytes(), d.name_off);
+        if !name.is_empty() {
+            by_name
+                .entry(name.to_owned())
+                .or_default()
+                .push(pack_sym_target(0, idx as u32, kind));
+        }
+    }
+    let mut sym_multi: Vec<u64> = Vec::new();
+    let mut fst_builder = MapBuilder::memory();
+    for (name, targets) in by_name {
+        let val = if targets.len() == 1 {
+            targets[0]
+        } else {
+            let off = sym_multi.len() as u64;
+            let cnt = targets.len() as u64;
+            sym_multi.extend_from_slice(&targets);
+            (1u64 << 63) | (off << 24) | cnt
+        };
+        fst_builder.insert(&name, val).unwrap();
+    }
+    let sym_fst_bytes = fst_builder.into_inner().unwrap();
+
+    // Encode wide u32 workspace file IDs (`65_536` and `65_537`) in ident postings.
+    let mut ident_map: BTreeMap<u64, Vec<(u64, u8)>> = BTreeMap::new();
+    let mut add_ident = |ident: &str, ws_fid: u32, fn_idx: u16, ctx: u8| {
+        let uid = (u64::from(ws_fid) << 16) | u64::from(fn_idx);
+        ident_map
+            .entry(hash64_str(ident))
+            .or_default()
+            .push((uid, ctx));
+    };
+    add_ident("wide_priv", 65_536, 1, CTX_PATH_SEG);
+    add_ident("wide_priv", 65_536, 2, CTX_PATH_SEG);
+    add_ident("wide_callee", 65_536, 2, CTX_PATH_SEG);
+    add_ident("wide_callee", 65_537, 1, CTX_PATH_SEG);
+    add_ident("wide_callee", 65_537, u16::MAX, CTX_IMPORT);
+    add_ident(
+        "WideTarget",
+        65_537,
+        u16::MAX,
+        CTX_TYPE | CTX_PATH_SEG | CTX_IMPORT,
+    );
+
+    let mut ident_hashes: Vec<u64> = Vec::new();
+    let mut ident_offs: Vec<u32> = vec![0];
+    let mut ident_postings: Vec<u8> = Vec::new();
+    for (h, mut list) in ident_map {
+        list.sort_by_key(|&(uid, _)| uid);
+        ident_hashes.push(h);
+        let mut prev = 0u64;
+        for (uid, ctx) in list {
+            encode_varint(uid - prev, &mut ident_postings);
+            ident_postings.push(ctx);
+            prev = uid;
+        }
+        ident_offs.push(ident_postings.len() as u32);
+    }
+
+    let world_path = tmp.path.join("world.ridx");
+    let hdr_sz = std::mem::size_of::<WorldHeader>();
+    let mut wbuf: Vec<u8> = vec![0u8; hdr_sz];
+    let align8 = |b: &mut Vec<u8>| {
+        while !b.len().is_multiple_of(8) {
+            b.push(0);
+        }
+    };
+
+    align8(&mut wbuf);
+    let crates_off = wbuf.len() as u32;
+    let crates_bytes: &[u8] = bytemuck::cast_slice(&crates);
+    wbuf.extend_from_slice(crates_bytes);
+    let crates_len = crates_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let crate_deps_off = wbuf.len() as u32;
+    let crate_deps_len = 0u32;
+
+    align8(&mut wbuf);
+    let rev_deps_off = wbuf.len() as u32;
+    let rdeps_bytes: &[u8] = bytemuck::cast_slice(&rev_deps);
+    wbuf.extend_from_slice(rdeps_bytes);
+    let rev_deps_len = rdeps_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let cfg_bits_off = wbuf.len() as u32;
+    wbuf.extend_from_slice(&cfg_bits);
+    let cfg_bits_len = cfg_bits.len() as u32;
+
+    align8(&mut wbuf);
+    let ws_files_off = wbuf.len() as u32;
+    let wf_bytes: &[u8] = bytemuck::cast_slice(&ws_files);
+    wbuf.extend_from_slice(wf_bytes);
+    let ws_files_len = wf_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let ws_fn_spans_off = wbuf.len() as u32;
+    let wfs_bytes: &[u8] = bytemuck::cast_slice(&ws_fn_spans);
+    wbuf.extend_from_slice(wfs_bytes);
+    let ws_fn_spans_len = wfs_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let ws_str_pool_off = wbuf.len() as u32;
+    let ws_str_bytes = ws_str.as_bytes();
+    wbuf.extend_from_slice(ws_str_bytes);
+    let ws_str_pool_len = ws_str_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let impls_off = wbuf.len() as u32;
+    let gi_bytes: &[u8] = bytemuck::cast_slice(&global_impls);
+    wbuf.extend_from_slice(gi_bytes);
+    let impls_len = gi_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let impls_by_self_off = wbuf.len() as u32;
+    let ibs_bytes: &[u8] = bytemuck::cast_slice(&impls_by_self);
+    wbuf.extend_from_slice(ibs_bytes);
+    let impls_by_self_len = ibs_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let sym_fst_off = wbuf.len() as u32;
+    wbuf.extend_from_slice(&sym_fst_bytes);
+    let sym_fst_len = sym_fst_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let sym_multi_off = wbuf.len() as u32;
+    let sm_bytes: &[u8] = bytemuck::cast_slice(&sym_multi);
+    wbuf.extend_from_slice(sm_bytes);
+    let sym_multi_len = sm_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let ident_hashes_off = wbuf.len() as u32;
+    let ih_bytes: &[u8] = bytemuck::cast_slice(&ident_hashes);
+    wbuf.extend_from_slice(ih_bytes);
+    let ident_hashes_len = ih_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let ident_offs_off = wbuf.len() as u32;
+    let io_bytes: &[u8] = bytemuck::cast_slice(&ident_offs);
+    wbuf.extend_from_slice(io_bytes);
+    let ident_offs_len = io_bytes.len() as u32;
+
+    align8(&mut wbuf);
+    let ident_postings_off = wbuf.len() as u32;
+    wbuf.extend_from_slice(&ident_postings);
+    let ident_postings_len = ident_postings.len() as u32;
+
+    let wh = WorldHeader {
+        magic: WORLD_MAGIC,
+        version: FORMAT_VERSION,
+        flags: 0,
+        num_crates: crates.len() as u32,
+        num_ws_crates: 1,
+        num_ws_files: ws_files.len() as u32,
+        num_ws_fns: ws_fn_spans.len() as u32,
+        num_global_impls: global_impls.len() as u32,
+        num_ident_keys: ident_hashes.len() as u32,
+        num_crate_deps: 0,
+        semantic_version: SEMANTIC_VERSION,
+        ws_root_off,
+        shards_dir_off,
+        crates_off,
+        crates_len,
+        crate_deps_off,
+        crate_deps_len,
+        rev_deps_off,
+        rev_deps_len,
+        cfg_bits_off,
+        cfg_bits_len,
+        ws_files_off,
+        ws_files_len,
+        ws_fn_spans_off,
+        ws_fn_spans_len,
+        ws_str_pool_off,
+        ws_str_pool_len,
+        impls_off,
+        impls_len,
+        impls_by_self_off,
+        impls_by_self_len,
+        sym_fst_off,
+        sym_fst_len,
+        sym_multi_off,
+        sym_multi_len,
+        ident_hashes_off,
+        ident_hashes_len,
+        ident_offs_off,
+        ident_offs_len,
+        ident_postings_off,
+        ident_postings_len,
+    };
+    wbuf[..hdr_sz].copy_from_slice(bytemuck::bytes_of(&wh));
+    let f = File::create(&world_path).unwrap();
+    let mut hw = HashingWriter::new(BufWriter::new(f));
+    hw.write_bytes(&wbuf).unwrap();
+    hw.finish_with_checksum().unwrap();
+
+    let engine = NavEngine::open(&world_path).expect("open wide-65536 engine");
+
+    // 1. Stage 1/2 `find_refs`: public fn `wide_callee` referenced across `ws_file_id` 65_536 & 65_537.
+    let callee_off = wide_def_src.find("wide_callee").unwrap() as u32;
+    let callee_refs = engine
+        .find_refs_at_offset(&wide_def_path, callee_off, None, 50)
+        .expect("find_refs wide_callee");
+    assert!(
+        callee_refs
+            .hits
+            .iter()
+            .any(|h| h.file.ends_with("wide_def.rs")),
+        "expected call site in wide_def.rs (ws_file_id=65536): {:?}",
+        callee_refs.hits
+    );
+    assert!(
+        callee_refs
+            .hits
+            .iter()
+            .any(|h| h.file.ends_with("wide_use.rs")),
+        "expected call/use site in wide_use.rs (ws_file_id=65537): {:?}",
+        callee_refs.hits
+    );
+
+    // 2. Stage 1/2 `find_refs`: private fn `wide_priv` exercises `meta.def_ws_file = Some(65_536)`
+    //    and `private_ws_file_visible_to_target(0, 65_536, 65_536)` without u16 wraparound!
+    let priv_off = wide_def_src.find("wide_priv").unwrap() as u32;
+    let priv_refs = engine
+        .find_refs_at_offset(&wide_def_path, priv_off, None, 50)
+        .expect("find_refs wide_priv");
+    assert!(
+        priv_refs.hits.len() >= 2,
+        "expected both private calls in wide_def.rs (ws_file_id=65536): {:?}",
+        priv_refs.hits
+    );
+
+    // 3. `nav::goto_impl_at_offset`: discovers `impl WideAlias` via `WideTarget` item-level posting
+    //    at `ws_file_id = 65_537` (`decode_ident_postings_u32` + `ws_file_path_u32`).
+    let target_off = wide_def_src.find("WideTarget").unwrap() as u32;
+    let impls = engine
+        .goto_impl_at_offset(&wide_def_path, target_off, None, 20)
+        .expect("goto_impl WideTarget");
+    assert!(
+        impls.iter().any(|i| i.self_type.contains("WideAlias")),
+        "expected impl WideAlias discovered via ws_file_id=65537 posting: {impls:?}"
+    );
+
+    // 4. `rename`: drift check over `ws_files` at index 65_536+ must NOT wrap to index 0 (`lib.rs`)!
+    let rename_ok = engine
+        .workspace_rename_checked_with_overlay(
+            &wide_def_path,
+            callee_off,
+            "wide_callee_v2",
+            None,
+            None,
+            None,
+        )
+        .expect("rename wide_callee");
+    match rename_ok {
+        rsym_resolve::WorkspaceRenameOutcome::Edits(edits) => {
+            assert!(
+                edits.iter().any(|e| e.file.ends_with("wide_def.rs")),
+                "expected rename edits in wide_def.rs: {edits:?}"
+            );
+            assert!(
+                edits.iter().any(|e| e.file.ends_with("wide_use.rs")),
+                "expected rename edits in wide_use.rs: {edits:?}"
+            );
+        }
+        other => panic!("clean rename at ws_file_id >= 65536 must succeed, got: {other:?}"),
+    }
+
+    // Mutate `wide_other.rs` (index 65_538, untouched by Stage 2 postings) on disk while leaving
+    // index 0..2 untouched: `rename.rs` workspace drift scan MUST inspect `ws_file_path_u32(65_538)`
+    // without u16 wraparound and refuse citing `wide_other.rs`!
+    fs::write(&wide_other_path, format!("{wide_other_src}// drifted\n")).unwrap();
+    let rename_drifted = engine
+        .workspace_rename_checked_with_overlay(
+            &wide_def_path,
+            callee_off,
+            "wide_callee_v2",
+            None,
+            None,
+            None,
+        )
+        .expect("rename wide_callee after sibling drift");
+    match rename_drifted {
+        rsym_resolve::WorkspaceRenameOutcome::Refused(msg) => {
+            assert!(
+                msg.contains("wide_other.rs"),
+                "expected drift refusal citing wide_other.rs, got: {msg}"
+            );
+        }
+        other => panic!("expected rename refusal on drifted ws_file_id=65538, got: {other:?}"),
+    }
+}

@@ -942,15 +942,27 @@ pub fn run_cache_gc(
 }
 
 /// Safe, strictly workspace-local orphan shard/lock cleanup confined exclusively to the active
-/// version directory (`<active_world_dir>/shards/`).
+/// version directory (`<ws>/.rsym/f<F>-s<S>/shards/`).
 ///
 /// Designed for idle background maintenance (e.g. `rsym-lsp` idle timer):
+/// - NEVER runs on custom `--world` paths outside `<ws>/.rsym/f<F>-s<S>/` (returns empty report)
 /// - NEVER touches active shards referenced by `world.ridx`
 /// - NEVER touches held `.lock` files or anything newer than `min_age_secs`
 /// - NEVER touches other version directories (`f*-s*`), legacy root files, or global CAS / `pm-cache`
 pub fn run_workspace_orphan_gc(world_path: &Path, min_age_secs: u64) -> io::Result<GcReport> {
-    let now = SystemTime::now();
     let active_world_dir = world_dir_for(world_path);
+    let is_isolated_compat_dir = active_world_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(is_compat_dir_name)
+        && active_world_dir
+            .parent()
+            .is_some_and(|gp| gp.file_name() == Some(OsStr::new(".rsym")));
+    if !is_isolated_compat_dir {
+        return Ok(GcReport::default());
+    }
+
+    let now = SystemTime::now();
     let active_shards = load_active_world_shards(world_path);
     let mut report = GcReport {
         dry_run: false,

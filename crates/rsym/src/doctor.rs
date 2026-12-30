@@ -781,6 +781,28 @@ impl Redactor {
         }
         push_path(&env::temp_dir(), "<TMPDIR>");
 
+        // Also register configured path-bearing environment variable values (when distinct from
+        // and not an ancestor of `ws_root`) so any raw copy appearing in detail strings is scrubbed.
+        let ws_raw = ws_root.to_string_lossy().into_owned();
+        let ws_canon = canonicalize_clean(ws_root).to_string_lossy().into_owned();
+        for var in [
+            "CARGO_TARGET_DIR",
+            "RSYM_CACHE_DIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUST_SRC_PATH",
+            "RUSTC",
+        ] {
+            if let Ok(val) = env::var(var)
+                && val.len() >= 2
+                && looks_like_filesystem_path(&val)
+                && !ws_raw.starts_with(val.as_str())
+                && !ws_canon.starts_with(val.as_str())
+            {
+                push_path(Path::new(&val), "<REDACTED_PATH>");
+            }
+        }
+
         // Longest needles first so `<WORKSPACE>` wins over `<HOME>` or `<TMPDIR>`.
         pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         pairs.dedup_by(|a, b| a.0 == b.0);
@@ -799,16 +821,27 @@ impl Redactor {
                 s = s.replace(needle.as_str(), repl);
             }
         }
-        // Scrub any remaining `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` patterns.
+        // Scrub any remaining `/Users/<name>`, `/home/<name>`, `/Volumes/<vol>` patterns.
         for prefix in ["/Users/", "/home/", "/Volumes/"] {
             s = redact_unix_root_prefix(&s, prefix);
         }
+        // Scrub any remaining raw absolute Unix paths (e.g. `/srv/example-project/build`),
+        // Windows drive paths (`C:\...`, `D:/...`), and UNC paths (`\\host\share`).
+        s = redact_remaining_raw_paths(&s);
         for u in &self.usernames {
             if s.contains(u.as_str()) {
                 s = replace_username_occurrences(&s, u);
             }
         }
         s
+    }
+
+    pub fn redact_env_value(&self, key: &str, val: &str) -> String {
+        if is_path_env_var(key) || looks_like_filesystem_path(val) {
+            "<REDACTED_PATH>".to_owned()
+        } else {
+            self.redact_str(val)
+        }
     }
 
     pub fn redact_value(&self, val: Value) -> Value {
@@ -819,12 +852,181 @@ impl Redactor {
             }
             Value::Object(map) => Value::Object(
                 map.into_iter()
-                    .map(|(k, v)| (k, self.redact_value(v)))
+                    .map(|(k, v)| {
+                        let next = if k == "relevant_env" {
+                            match v {
+                                Value::Object(env_map) => Value::Object(
+                                    env_map
+                                        .into_iter()
+                                        .map(|(ek, ev)| {
+                                            let next_ev = match ev {
+                                                Value::String(s) => {
+                                                    Value::String(self.redact_env_value(&ek, &s))
+                                                }
+                                                other => self.redact_value(other),
+                                            };
+                                            (ek, next_ev)
+                                        })
+                                        .collect(),
+                                ),
+                                other => self.redact_value(other),
+                            }
+                        } else {
+                            self.redact_value(v)
+                        };
+                        (k, next)
+                    })
                     .collect(),
             ),
             other => other,
         }
     }
+}
+
+fn is_path_env_var(key: &str) -> bool {
+    matches!(
+        key,
+        "CARGO_TARGET_DIR"
+            | "RSYM_CACHE_DIR"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "PATH"
+            | "RUST_SRC_PATH"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "HOME"
+            | "USERPROFILE"
+            | "XDG_CACHE_HOME"
+            | "LOCALAPPDATA"
+    )
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn looks_like_filesystem_path(val: &str) -> bool {
+    val.contains('/')
+        || val.contains('\\')
+        || has_windows_drive_prefix(val)
+        || val == "."
+        || val == ".."
+}
+
+fn is_path_token_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '`')
+}
+
+fn is_path_start_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '=' | '"' | '\'' | '(' | '[' | '{' | ',' | ';' | '`' | ':'
+                )
+        }
+    }
+}
+
+fn redact_remaining_raw_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let prev = if i == 0 {
+            None
+        } else {
+            input[..i].chars().next_back()
+        };
+
+        // Handle `file:///...` URIs while leaving `http://` / `https://` and already-redacted
+        // `file://<WORKSPACE>/...` untouched.
+        if input[i..].starts_with("file://") && is_path_start_boundary(prev) {
+            let after = &input[i + "file://".len()..];
+            if !after.starts_with('<') {
+                let end_rel = after
+                    .find(|c: char| !is_path_token_char(c))
+                    .unwrap_or(after.len());
+                if end_rel > 0 {
+                    out.push_str("file://<REDACTED_PATH>");
+                    i += "file://".len() + end_rel;
+                    continue;
+                }
+            }
+        }
+
+        if is_path_start_boundary(prev) {
+            // Preserve already-redacted `/Users/<USER>...` and `/home/<USER>...` tokens verbatim.
+            if input[i..].starts_with("/Users/<USER>") || input[i..].starts_with("/home/<USER>") {
+                let prefix_len = if input[i..].starts_with("/Users/<USER>") {
+                    "/Users/<USER>".len()
+                } else {
+                    "/home/<USER>".len()
+                };
+                let rest = &input[i + prefix_len..];
+                let end_rel = rest
+                    .find(|c: char| !is_path_token_char(c))
+                    .unwrap_or(rest.len());
+                out.push_str(&input[i..i + prefix_len + end_rel]);
+                i += prefix_len + end_rel;
+                continue;
+            }
+
+            // Windows UNC path: `\\host\share...`
+            if input[i..].starts_with("\\\\") {
+                let after = &input[i + 2..];
+                let end_rel = after
+                    .find(|c: char| !is_path_token_char(c))
+                    .unwrap_or(after.len());
+                if end_rel > 0 && after[..end_rel].contains('\\') {
+                    out.push_str("<REDACTED_PATH>");
+                    i += 2 + end_rel;
+                    continue;
+                }
+            }
+
+            // Windows drive path: `C:\...` or `C:/...`
+            if i + 2 < len
+                && bytes[i].is_ascii_alphabetic()
+                && bytes[i + 1] == b':'
+                && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            {
+                let after = &input[i..];
+                let end_rel = after
+                    .find(|c: char| !is_path_token_char(c))
+                    .unwrap_or(after.len());
+                out.push_str("<REDACTED_PATH>");
+                i += end_rel;
+                continue;
+            }
+
+            // Absolute Unix path: `/seg1/seg2...` (e.g. `/srv/example-project/build`).
+            if bytes[i] == b'/' && (i + 1 < len && bytes[i + 1] != b'/') {
+                let after = &input[i..];
+                let end_rel = after
+                    .find(|c: char| !is_path_token_char(c) || c == ':')
+                    .unwrap_or(after.len());
+                let token = &after[..end_rel];
+                if token.len() >= 3 && token[1..].contains('/') && !token.contains("://") {
+                    out.push_str("<REDACTED_PATH>");
+                    i += end_rel;
+                    continue;
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 fn redact_unix_root_prefix(input: &str, prefix: &str) -> String {
@@ -1088,5 +1290,53 @@ mod tests {
         assert_eq!(scrubbed["vol"], "<VOLUME>/code/repo");
         assert_eq!(scrubbed["msg"], "built by <USER> in <WORKSPACE>");
         let _ = ws;
+    }
+
+    #[test]
+    fn redactor_scrubs_env_paths_and_arbitrary_detail_paths() {
+        let redactor = Redactor {
+            rules: vec![("/tmp/my_ws".to_owned(), "<WORKSPACE>".to_owned())],
+            usernames: vec![],
+        };
+        let sample = json!({
+            "editor_lsp": {
+                "relevant_env": {
+                    "CARGO_TARGET_DIR": "/srv/example-project/build",
+                    "RSYM_CACHE_DIR": "relative/cache/dir",
+                    "CARGO_HOME": "custom_cargo_home",
+                    "RUSTUP_HOME": "/opt/rustup",
+                    "PATH": "/usr/local/bin:/srv/example-project/bin",
+                    "RUSTC": "C:\\toolchains\\rustc.exe",
+                    "CUSTOM_PATH": "D:/secret/work",
+                    "RUSTUP_TOOLCHAIN": "1.100.1",
+                }
+            },
+            "checks": [
+                {
+                    "detail": "missing /srv/example-project/build/out and C:\\corp\\secret\\gen.rs; see https://github.com/rsym-dev/rsym"
+                }
+            ]
+        });
+        let scrubbed = redactor.redact_value(sample);
+        let serialized = serde_json::to_string(&scrubbed).unwrap();
+        assert!(!serialized.contains("/srv/example-project"), "{serialized}");
+        assert!(!serialized.contains("relative/cache/dir"), "{serialized}");
+        assert!(!serialized.contains("custom_cargo_home"), "{serialized}");
+        assert!(!serialized.contains("/opt/rustup"), "{serialized}");
+        assert!(!serialized.contains("toolchains"), "{serialized}");
+        assert!(!serialized.contains("corp"), "{serialized}");
+        let env_obj = &scrubbed["editor_lsp"]["relevant_env"];
+        assert_eq!(env_obj["CARGO_TARGET_DIR"], "<REDACTED_PATH>");
+        assert_eq!(env_obj["RSYM_CACHE_DIR"], "<REDACTED_PATH>");
+        assert_eq!(env_obj["CARGO_HOME"], "<REDACTED_PATH>");
+        assert_eq!(env_obj["RUSTUP_HOME"], "<REDACTED_PATH>");
+        assert_eq!(env_obj["PATH"], "<REDACTED_PATH>");
+        assert_eq!(env_obj["RUSTC"], "<REDACTED_PATH>");
+        assert_eq!(env_obj["CUSTOM_PATH"], "<REDACTED_PATH>");
+        assert_eq!(env_obj["RUSTUP_TOOLCHAIN"], "1.100.1");
+        assert_eq!(
+            scrubbed["checks"][0]["detail"],
+            "missing <REDACTED_PATH> and <REDACTED_PATH>; see https://github.com/rsym-dev/rsym"
+        );
     }
 }

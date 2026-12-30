@@ -52,7 +52,7 @@ pub(super) struct Stage2VerifyReq<'a> {
     pub meta: &'a RefMeta,
     pub target_id: Option<GlobalDefId>,
     pub target_def: Option<&'a ResolvedDef>,
-    pub candidates: &'a [(u16, u16)],
+    pub candidates: &'a [(u32, u16)],
     pub limit: usize,
     pub overlay: Option<&'a DirtyOverlay>,
     pub cancel: Option<&'a AtomicBool>,
@@ -738,7 +738,7 @@ impl NavEngine {
             }
             for (idx, wf) in self.world.ws_files().iter().enumerate() {
                 if wf.crate_id == id.crate_id && self.world.str_at(wf.path_off) == dp {
-                    meta.def_ws_file = Some(idx as u16);
+                    meta.def_ws_file = Some(idx as u32);
                     break;
                 }
             }
@@ -1262,7 +1262,7 @@ impl NavEngine {
         out
     }
 
-    pub(super) fn module_super_ws_files(&self, meta: &RefMeta) -> FxHashSet<u16> {
+    pub(super) fn module_super_ws_files(&self, meta: &RefMeta) -> FxHashSet<u32> {
         let mut out = FxHashSet::default();
         if meta.kind != DefKind::Module {
             return out;
@@ -1301,17 +1301,17 @@ impl NavEngine {
                 if let Some((ws_fid, _)) = ws_files.iter().enumerate().find(|(_, wf)| {
                     wf.crate_id == tid.crate_id && self.world.str_at(wf.path_off) == target_path
                 }) {
-                    out.insert(ws_fid as u16);
+                    out.insert(ws_fid as u32);
                 }
             }
         }
         out
     }
 
-    pub(super) fn run_stage1_prune(&self, meta: &RefMeta) -> Vec<(u16, u16)> {
+    pub(super) fn run_stage1_prune(&self, meta: &RefMeta) -> Vec<(u32, u16)> {
         let mut raw_postings = Vec::new();
         self.world
-            .decode_ident_postings(hash64_str(&meta.ident), &mut raw_postings);
+            .decode_ident_postings_u32(hash64_str(&meta.ident), &mut raw_postings);
 
         // Context-tag mask derived from `DefKind` + receiver.
         let mut required_ctx: u8 = if !meta.has_resolved_target {
@@ -1351,7 +1351,7 @@ impl NavEngine {
             required_ctx |= CTX_ITEM_MACRO;
         }
 
-        let mut candidates: Vec<(u16, u16)> = raw_postings
+        let mut candidates: Vec<(u32, u16)> = raw_postings
             .iter()
             .filter(|&&(_, _, mask)| (mask & required_ctx) != 0)
             .map(|&(fid, fn_idx, _)| (fid, fn_idx))
@@ -1366,7 +1366,7 @@ impl NavEngine {
         {
             let mut derive_postings = Vec::new();
             self.world
-                .decode_ident_postings(hash64_str(dname), &mut derive_postings);
+                .decode_ident_postings_u32(hash64_str(dname), &mut derive_postings);
             for &(fid, fn_idx, _) in &derive_postings {
                 candidates.push((fid, fn_idx));
             }
@@ -1384,11 +1384,11 @@ impl NavEngine {
             let mut alias_postings = Vec::new();
             for alias_name in unique_names {
                 self.world
-                    .decode_ident_postings(hash64_str(alias_name), &mut alias_postings);
+                    .decode_ident_postings_u32(hash64_str(alias_name), &mut alias_postings);
                 if alias_postings.is_empty() {
                     continue;
                 }
-                let mut file_ok_cache: FxHashMap<u16, bool> = FxHashMap::default();
+                let mut file_ok_cache: FxHashMap<u32, bool> = FxHashMap::default();
                 for &(ws_fid, fn_idx, mask) in &alias_postings {
                     if (mask & required_ctx) == 0 {
                         continue;
@@ -1500,7 +1500,7 @@ impl NavEngine {
                                 .position(|wf| {
                                     wf.crate_id == def_crate && self.world.str_at(wf.path_off) == p
                                 })
-                                .map(|i| i as u16)
+                                .map(|i| i as u32)
                         });
                         Some((tree, pmod, pmod_ws_fid))
                     });
@@ -1839,9 +1839,9 @@ impl NavEngine {
         let target_id = cursor.target_id;
 
         let mut read_buf: Vec<u8> = Vec::with_capacity(8192);
-        let mut open_file_id: Option<u16> = None;
+        let mut open_file_id: Option<u32> = None;
         let mut open_file: Option<File> = None;
-        let mut cur_meta_ws_fid: Option<u16> = None;
+        let mut cur_meta_ws_fid: Option<u32> = None;
         let mut cur_local_fid: Option<u16> = None;
         let mut cur_file_active = true;
         let mut cur_file_aliases: Vec<String> = Vec::new();
@@ -3508,8 +3508,8 @@ impl NavEngine {
                 let ident_bytes = meta.ident.as_bytes();
                 let mut macro_postings = Vec::new();
                 self.world
-                    .decode_ident_postings(hash64_str(&meta.ident), &mut macro_postings);
-                let mut candidate_fids: Vec<u16> = macro_postings
+                    .decode_ident_postings_u32(hash64_str(&meta.ident), &mut macro_postings);
+                let mut candidate_fids: Vec<u32> = macro_postings
                     .into_iter()
                     .filter(|&(_, fn_idx, _)| fn_idx == u16::MAX)
                     .map(|(fid, _, _)| fid)
@@ -3609,8 +3609,8 @@ impl NavEngine {
                 };
                 let mut macro_postings = Vec::new();
                 self.world
-                    .decode_ident_postings(hash64_str(&meta.ident), &mut macro_postings);
-                let mut macro_candidate_fids: Vec<u16> = macro_postings
+                    .decode_ident_postings_u32(hash64_str(&meta.ident), &mut macro_postings);
+                let mut macro_candidate_fids: Vec<u32> = macro_postings
                     .iter()
                     .filter(|&&(_, fn_idx, mask)| {
                         fn_idx == u16::MAX && (mask & CTX_ITEM_MACRO) != 0
@@ -3621,7 +3621,7 @@ impl NavEngine {
                     if ab.name != meta.ident {
                         macro_postings.clear();
                         self.world
-                            .decode_ident_postings(hash64_str(&ab.name), &mut macro_postings);
+                            .decode_ident_postings_u32(hash64_str(&ab.name), &mut macro_postings);
                         for &(fid, fn_idx, mask) in &macro_postings {
                             if fn_idx == u16::MAX && (mask & CTX_ITEM_MACRO) != 0 {
                                 macro_candidate_fids.push(fid);

@@ -50,7 +50,7 @@ pub(super) struct RefMeta {
     pub(super) kind: DefKind,
     pub(super) vis: Visibility,
     pub(super) def_crate: Option<u16>,
-    pub(super) def_ws_file: Option<u16>,
+    pub(super) def_ws_file: Option<u32>,
     pub(super) target_def: Option<GlobalDefId>,
     pub(super) is_inherent_assoc: bool,
     pub(super) is_trait_method: bool,
@@ -1058,8 +1058,8 @@ pub(super) fn is_same_as_def(
 /// Check Rust file/submodule visibility for `Visibility::Private` items.
 pub(super) fn private_ws_file_visible(
     world: &MmapWorld,
-    def_file_id: u16,
-    target_file_id: u16,
+    def_file_id: u32,
+    target_file_id: u32,
 ) -> bool {
     if def_file_id == target_file_id {
         return true;

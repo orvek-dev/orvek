@@ -279,7 +279,7 @@ impl NavEngine {
                                             .map(rsym_store::strip_windows_verbatim)
                                             .ok())
                         })
-                        .map(|i| i as u16);
+                        .map(|i| i as u32);
                     if let Some(tfid) = of_ws_fid {
                         return self.private_ws_file_visible_to_target(def_crate, def_ws_fid, tfid);
                     }
@@ -300,8 +300,8 @@ impl NavEngine {
     pub(super) fn private_ws_file_visible_to_target(
         &self,
         def_crate: u16,
-        def_ws_fid: u16,
-        target_ws_fid: u16,
+        def_ws_fid: u32,
+        target_ws_fid: u32,
     ) -> bool {
         if private_ws_file_visible(&self.world, def_ws_fid, target_ws_fid) {
             return true;
@@ -339,7 +339,7 @@ impl NavEngine {
                     .position(|wf| {
                         wf.crate_id == def_crate && self.world.str_at(wf.path_off) == inc_path
                     })
-                    .map(|i| i as u16)
+                    .map(|i| i as u32)
                 {
                     return private_ws_file_visible(&self.world, inc_ws_fid, target_ws_fid);
                 }

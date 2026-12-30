@@ -213,12 +213,13 @@ pub(super) fn locate_current_ws_file_and_fn(
     world: &rsym_store::MmapWorld,
     resolved_path: &Path,
     byte_offset: u32,
-) -> (Option<u16>, Option<u16>) {
+) -> (Option<u32>, Option<u16>) {
     let target = resolved_path.to_string_lossy();
     let ws_files = world.ws_files();
     let ws_file_idx = ws_files.iter().enumerate().find_map(|(idx, _)| {
-        let p = world.ws_file_path(idx as u16);
-        (p == target.as_ref() || resolved_path.ends_with(p)).then_some(idx as u16)
+        let idx_u32 = idx as u32;
+        let p = world.ws_file_path_u32(idx_u32);
+        (p == target.as_ref() || resolved_path.ends_with(p)).then_some(idx_u32)
     });
     let Some(wfi) = ws_file_idx else {
         return (None, None);
@@ -246,11 +247,11 @@ pub(super) fn workspace_popularity_counts(
     world: &rsym_store::MmapWorld,
     name: &str,
     ctx_mask: u8,
-    cur_ws_file: Option<u16>,
+    cur_ws_file: Option<u32>,
     cur_fn_idx: Option<u16>,
-    buf: &mut Vec<(u16, u16, u8)>,
+    buf: &mut Vec<(u32, u16, u8)>,
 ) -> (u32, u8) {
-    world.decode_ident_postings(hash64_str(name), buf);
+    world.decode_ident_postings_u32(hash64_str(name), buf);
     if buf.is_empty() {
         return (0, 0);
     }
@@ -1128,10 +1129,10 @@ fn populate_locality_and_score(
     fn_recency: &FxHashMap<String, (u32, usize)>,
     file_counts: &FileLocalCounts<'_>,
     ignore_file_general: bool,
-    cur_ws_file: Option<u16>,
+    cur_ws_file: Option<u32>,
     cur_fn_idx: Option<u16>,
     ctx_mask: u8,
-    postings_buf: &mut Vec<(u16, u16, u8)>,
+    postings_buf: &mut Vec<(u32, u16, u8)>,
     features: &mut CandidateFeatures,
 ) -> (i32, u8) {
     let (ws_other_fns, ws_same_file_other_fns) =
@@ -2738,7 +2739,7 @@ impl NavEngine {
         let recv_is_short_local = recv_key.is_some_and(|k| k.len() <= 2 && k != "self");
         let file_counts = collect_file_local_counts(src, eff_byte_offset, true, recv_key);
         let fn_recency = collect_enclosing_fn_recency(tree, src, prefix_start);
-        let mut postings_buf: Vec<(u16, u16, u8)> = Vec::new();
+        let mut postings_buf: Vec<(u32, u16, u8)> = Vec::new();
         let context_words = collect_ranking_context_words(&site_ctx);
         let shadow_clone = is_shadow_clone_binding(&site_ctx);
         let has_inherent_members = res.items.iter().any(|c| {
@@ -3212,7 +3213,7 @@ impl NavEngine {
         } else {
             collect_enclosing_fn_recency(tree, src, prefix_start)
         };
-        let mut postings_buf: Vec<(u16, u16, u8)> = Vec::new();
+        let mut postings_buf: Vec<(u32, u16, u8)> = Vec::new();
         let context_words = collect_ranking_context_words(site_ctx);
         let callback_method_pos =
             !is_module_container && site_ctx.is_callback_arg && !site_ctx.is_call_followed;
