@@ -276,9 +276,10 @@ rsym indexes signatures up front and parses function bodies on demand. Symbol lo
   <img src="docs/assets/architecture-light.svg" alt="One .ridx shard per crate feeds direct symbol lookups or a temporary trait solver. The editor and CLI share both query paths." width="100%" />
 </picture>
 
-- **Each workspace** keeps its own shards in `.rsym/shards/`. Worktrees share a per-user content-addressed cache of dependencies and standard library crates in `$XDG_CACHE_HOME/rsym/shards/` (falling back to `~/.cache/rsym/shards/`, or `%LOCALAPPDATA%\rsym\shards` on Windows).
+- **Each workspace** keeps its own version-isolated index and shards in `.rsym/f1-s1/` (`.rsym/f<FORMAT_VERSION>-s<SEMANTIC_VERSION>/`, allowing clean upgrades, rollbacks, and concurrent CLI/LSP versions — see [Upgrading & Cache Lifecycle](docs/upgrading.md)). Worktrees share a per-user content-addressed cache of dependencies and standard library crates in `$XDG_CACHE_HOME/rsym/shards/` (falling back to `~/.cache/rsym/shards/`, or `%LOCALAPPDATA%\rsym\shards` on Windows).
 - **Reference searches** use an inverted index to narrow the search to candidate functions. rsym verifies candidate bodies on demand and can load full files for additional context.
-- **Unsaved edits** overlay the index. On a body-only save, rsym rebuilds the affected crate, reuses symbol and implementation tables, and atomically replaces `.rsym/world.ridx`.
+- **Unsaved edits** overlay the index. On a body-only save, rsym rebuilds the affected crate, reuses symbol and implementation tables, and atomically replaces `.rsym/f1-s1/world.ridx`.
+- **Inspect & maintain caches** with `rsym --version --verbose`, `rsym index status`, `rsym cache info`, and `rsym cache gc [--dry-run] [--global]`.
 
 ## Workspace trust
 

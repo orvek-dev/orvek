@@ -1,9 +1,9 @@
-# rsym Architecture (v0.1 / Format v4, Semantics v14)
+# rsym Architecture (v0.1 / Format v1, Semantics v1)
 
 rsym is designed around three hard constraints:
 
 1. **Zero resident AST / query graphs** — no `salsa`, no `rowan`, no `chalk`, no `roaring` (enforced in CI).
-2. **Immutable, zero-copy `mmap` storage** — per-crate CAS shards (`*.ridx`) + merged routing super-index (`.rsym/world.ridx`), published atomically via temp file + `rename(2)` on Unix or immutable sibling snapshots + pointer flip on Windows.
+2. **Immutable, zero-copy `mmap` storage** — per-crate CAS shards (`*.ridx`) + merged routing super-index (`.rsym/f1-s1/world.ridx`), published atomically via temp file + `rename(2)` on Unix or immutable sibling snapshots + pointer flip on Windows.
 3. **Ephemeral per-query computation** — type inference, trait solving, and Stage 2 reference verification run in short-lived arenas and drop all allocations immediately on completion.
 
 ---
@@ -15,22 +15,29 @@ rsym is designed around three hard constraints:
 | `rsym-parser` | Adapted from `rust-analyzer`'s parser (`MIT OR Apache-2.0`, inlined `edition.rs`) with `ParseMode::SkeletonOnly` body-skipping mode | `drop_bomb`, `ra-ap-rustc_lexer`, `rustc-literal-escaper`, `winnow` |
 | `rsym-cfg` | `#[cfg(...)]` expression parser and evaluator against `rustc --print cfg` + Cargo features | `rustc-hash` |
 | `rsym-mbe` | Original rsym declarative `macro_rules!`, `cfg_if!`, `cfg_select!`, `thread_local!`/`task_local!`/`decl_derive!`, static `#[pin_project]` synthesis, `include!(OUT_DIR)` resolver, and opt-in `rust-analyzer-proc-macro-srv` IPC client with disk skeleton cache | `rsym-parser`, `blake3`, `serde_json` |
-| `rsym-store` | Zero-copy `bytemuck` readers/validators for `.ridx` v4 shards & `world.ridx`, `CasFileLock`, `LineIndex`, OS memory telemetry, `mimalloc v2` purge | `bytemuck`, `memmap2`, `fst`, `blake3`, `libmimalloc-sys`, `rsym-cfg` |
-| `rsym-index` | Cargo workspace, `rust-project.json`, and sysroot discovery (`discovery.rs`), streaming single-pass `SkeletonOnly` extractor (`extract.rs`), CAS shard writer (`shard.rs`), `world.ridx` merger (`world.rs`), stamps (`stamp.rs`), and discardable `.rsym/plan.bin` (with `.rsym/plan.json` fallback) incremental publisher (`incremental.rs`, `plan.rs`, `plan_bin.rs`) | `rsym-parser`, `rsym-cfg`, `rsym-mbe`, `rsym-store`, `cargo_metadata`, `rayon` |
+| `rsym-store` | Zero-copy `bytemuck` readers/validators for `.ridx` v1 shards & `world.ridx` (`WorldHeader.semantic_version`, `inspect_world_header`, `ShardCache` missing-shard observability), `CasFileLock`, `LineIndex`, OS memory telemetry, `mimalloc v2` purge | `bytemuck`, `memmap2`, `fst`, `blake3`, `libmimalloc-sys`, `rsym-cfg` |
+| `rsym-index` | Cargo workspace, `rust-project.json`, and sysroot discovery (`discovery.rs`), streaming single-pass `SkeletonOnly` extractor (`extract.rs`), CAS shard writer (`shard.rs`), `world.ridx` merger (`world.rs`), unified compatibility auditor (`compat.rs`: `IndexCompatibility`), cross-version declarative config state (`config_state.json`), stamps (`stamp.rs`: `RSYM_STAMP_V1`), discardable `.rsym/f1-s1/plan.bin` + `plan.json` incremental publisher (`incremental.rs`, `plan.rs`, `plan_bin.rs`), and safe cache introspection & GC (`cache_gc.rs`) | `rsym-parser`, `rsym-cfg`, `rsym-mbe`, `rsym-store`, `cargo_metadata`, `rayon` |
 | `rsym-ty` | Ephemeral `bumpalo` arena (`ArenaInterner`) bridging directly to `ra-ap-rustc_next_trait_solver` | `ra-ap-rustc_next_trait_solver`, `ra-ap-rustc_type_ir`, `bumpalo`, `ena` |
 | `rsym-resolve` | Modularized semantic engine: `resolver/` (module tree, imports/re-exports/globs/preludes), `overlay.rs` (`DirtyOverlay` with deletion shadowing), `tier2/` (`session/`, `infer/`, `calls/`, method probing), `engine/` (navigation, hover, call hierarchy, inlay hints), `refs/` (two-stage finder & `verify/`), `completion/`, `editor/` (code actions, folding, selection, runnables), `rename.rs` (fail-closed cross-file rename), and `stats.rs`, built on shared `text_scan.rs` + `std_tables.rs` utilities | `rsym-store`, `rsym-parser`, `rsym-mbe`, `rsym-ty`, `fst` |
 | `rsym-lsp` | Modularized `server/` LSP 3.17 daemon (`1` bounded query worker + `$/cancelRequest`), 2-thread purging stdio transport, lazy `OpenDocument` overlay, isolated out-of-process indexer, real-time syntax diagnostics + opt-in lock-isolated `cargo check` / `cargo clippy` (`diagnostics.rs`), and idle page reclaim (`madvise(MADV_DONTNEED)` on Unix, `K32EmptyWorkingSet` on Windows) + `mimalloc` purge | `rsym-index`, `rsym-resolve`, `rsym-store`, `lsp-server`, `crossbeam-channel` |
-| `rsym` | Single multi-call `rsym` binary (human + `--format agent` compact JSON CLI, `impact`, `batch`, plus `argv[0]` `rsym-lsp` dispatch and thin `rsym-lsp` launcher) | `rsym-index`, `rsym-resolve`, `rsym-lsp`, `clap`, `mimalloc` |
+| `rsym` | Single multi-call `rsym` binary (human + `--format agent` compact JSON CLI, `impact`, `batch`, `index status`, `cache info`/`gc`, `--version --verbose`, plus `argv[0]` `rsym-lsp` dispatch and thin `rsym-lsp` launcher) | `rsym-index`, `rsym-resolve`, `rsym-lsp`, `clap`, `mimalloc` |
 
 ---
 
-## 2. Binary Format v4 (`shard.ridx` and `world.ridx`)
+## 2. Binary Format v1, Version Isolation & Compatibility (`shard.ridx` and `world.ridx`)
 
-Every `.ridx` file is strictly immutable, 8-byte aligned for all typed `#[repr(C)]` `bytemuck::Pod` sections, structurally validated on `open()` / `parse()` (magic/version, section bounds, pointer alignment, and element-size divisibility; `world.ridx` additionally validates crate/file cross-table bounds and `SymbolFST` header/footer metadata via `fst::Map::new`), and terminated by a trailing 32-byte BLAKE3 checksum (verified on demand via `verify_checksum()`). `FORMAT_VERSION` (`4`, binary layout) is separated from `SEMANTIC_VERSION` (`14`, extractor/index semantics) in CAS hashes, stamps, and `.rsym/plan.bin` / `.rsym/plan.json` so semantic upgrades invalidate stale shards without altering binary framing.
+Every `.ridx` file is strictly immutable, 8-byte aligned for all typed `#[repr(C)]` `bytemuck::Pod` sections, structurally validated on `open()` / `parse()` (magic/version, section bounds, pointer alignment, and element-size divisibility; `world.ridx` additionally validates crate/file cross-table bounds and `SymbolFST` header/footer metadata via `fst::Map::new`), and terminated by a trailing 32-byte BLAKE3 checksum (verified on demand via `verify_checksum()`).
+
+Storage versions are decoupled across layers (`FORMAT_VERSION=1`, `SEMANTIC_VERSION=1`, `PLAN_VERSION=1`, `PLAN_BIN_VERSION=1`, `STAMP_VERSION=1` / `RSYM_STAMP_V1`, `PM_CACHE_VERSION=1`):
+
+- **Self-describing `WorldHeader.semantic_version`**: Stored directly inside the 168-byte `WorldHeader` so `inspect_world_header` distinguishes `BinaryFormatMismatch` (`FORMAT_VERSION`) from `SemanticVersionMismatch` (`SEMANTIC_VERSION`) without memory-mapping the file.
+- **Version-isolated workspace layout (`.rsym/f1-s1/`)**: Default workspace indexes live under `<ws>/.rsym/f<FORMAT_VERSION>-s<SEMANTIC_VERSION>/world.ridx` alongside their version-scoped `shards/`, `world.ridx.stamp`, `plan.bin`, `plan.json`, and `index.lock`. Upgrading, rolling back, or running different CLI/LSP versions concurrently never overwrites sibling version directories. See [Upgrading, Versioning & Cache Lifecycle](upgrading.md).
+- **Cross-version declarative config (`<ws>/.rsym/config-state.json`)**: Persists only safe declarative Cargo target/feature selection and `include_std` intent across version upgrades, with live `.rsym.toml` edits taking effect automatically. Execution-capable settings (`allow_proc_macros`, `diagnostics`) are never persisted.
+- **Unified `IndexCompatibility` & cache GC (`compat.rs`, `cache_gc.rs`)**: Both CLI (`--fresh auto|check|allow`, `index status`) and `rsym-lsp` verify binary/semantic versions, workspace-root identity (catching copied workspaces and missing manifests), stamp records (sources, watched dirs, generated/`OUT_DIR` files, toolchain, Cargo config), and required shards (fast stat-only check + lazy `ShardCache::missing_shard_count()` observability on `NavEngine`). `rsym cache info` and `rsym cache gc` inspect and safely reclaim stale shards, unheld locks, and inactive version directories without touching active snapshots, held locks, `config-state.json`, or unrelated directories (such as `.orvek/`).
 
 ### Per-Crate CAS Shard (`<blake3>.ridx`)
 
-- **Workspace crates** are stored privately under `<ws>/.rsym/shards/` so concurrent git worktrees never collide on workspace source paths. Creating `.rsym/` automatically writes `.rsym/.gitignore` (`*`) and `CACHEDIR.TAG` if absent.
+- **Workspace crates** are stored privately under `<ws>/.rsym/f1-s1/shards/` so concurrent git worktrees and distinct `rsym` versions never collide on workspace source paths. Any included `OUT_DIR` / `include!()` file contents are folded into `crate_blake3` before publication so identical CAS keys never alias different shard contents. Creating `.rsym/` automatically writes `.rsym/.gitignore` (`*`) and `CACHEDIR.TAG` if absent.
 - **External dependencies & sysroot crates** (`std`, `core`, `alloc`, `proc_macro`) are content-addressed in `~/.cache/rsym/shards/` (or `%LOCALAPPDATA%\rsym\shards` on Windows), shared across all projects and worktrees on the machine and protected by per-hash `CasFileLock` (`std::fs::File::lock()`).
 - **Fixed-width sections** (`ShardHeader`, 128 B):
   - `ShardFileEntry` (24 B): path offset, byte length, line count, fn count, `parent_mod_def` link, file flags + inherited `cfg_id`.
@@ -39,9 +46,9 @@ Every `.ridx` file is strictly immutable, 8-byte aligned for all typed `#[repr(C
   - `ImportEdge` (16 B): `src_mod`, path offset, alias offset, flags (`pub`, glob, `extern crate`) + `cfg_id`.
   - `cfgs` (`u32` offsets), `str_pool` (deduplicated varint-prefixed UTF-8), `sig_pool` (`[cfg_id][param_count][sig_len][utf8]`).
 
-### Merged Routing Super-Index (`.rsym/world.ridx`)
+### Merged Routing Super-Index (`.rsym/f1-s1/world.ridx`)
 
-- `WorldHeader` (168 B) + 8-byte aligned zero-copy sections:
+- `WorldHeader` (168 B, including `version = FORMAT_VERSION` and `semantic_version = SEMANTIC_VERSION`) + 8-byte aligned zero-copy sections:
   - `WorldCrateEntry` (88 B) + `WorldCrateDep` (8 B) + transitive workspace reverse-dependency `u16` slices (`crate_reaches`, supporting `u16` crate IDs) + packed `cfg_bits` bitmasks.
   - `WsFileEntry` (16 B) + `WsFnSpan` (8 B) + workspace string pool.
   - Global sorted `ImplRecord` array (by `trait_key`) + `impls_by_self: &[u32]` index (by `self_ty_fp`) for `O(log N)` trait & type impl lookups.
@@ -52,9 +59,9 @@ Every `.ridx` file is strictly immutable, 8-byte aligned for all typed `#[repr(C
 
 ## 3. Incremental Publishing & Concurrency
 
-- **Readers are 100% lock-free**: LSP servers and AI agent CLI processes `mmap` `.rsym/world.ridx` directly and close the file descriptor immediately after mapping.
-- **Single-writer serialization**: Index refreshes acquire `<ws>/.rsym/index.lock` (`std::fs::File::lock()`: `flock` on Unix, `LockFileEx` on Windows) and double-check `.rsym/world.ridx.stamp` to prevent thundering herds under concurrent multi-agent refreshes. On Windows, `world.ridx` is published as an immutable sibling snapshot (`world.<pid>.<seq>.<ns>.snap.ridx`) referenced by a tiny pointer file at `world.ridx` so live `mmap` readers never block republishing.
-- **Fast `< 40 ms` `.rs`-only incremental publish**: Full builds write a compact binary `.rsym/plan.bin` sidecar (bound to a companion `.rsym/plan.json` fallback, recording manifests, watched directory mtimes, `include_std`, `allow_proc_macros`, and workspace file signatures). On `.rs`-only edits:
+- **Readers are 100% lock-free**: LSP servers and AI agent CLI processes `mmap` `.rsym/f1-s1/world.ridx` directly and close the file descriptor immediately after mapping.
+- **Single-writer serialization**: Index refreshes acquire `<ws>/.rsym/f1-s1/index.lock` (`std::fs::File::lock()`: `flock` on Unix, `LockFileEx` on Windows) and double-check `.rsym/f1-s1/world.ridx.stamp` (`RSYM_STAMP_V1`) to prevent thundering herds under concurrent multi-agent refreshes. On Windows, `world.ridx` is published as an immutable sibling snapshot (`world.<pid>.<seq>.<ns>.snap.ridx`) referenced by a tiny pointer file at `world.ridx` so live `mmap` readers never block republishing.
+- **Fast `< 40 ms` `.rs`-only incremental publish**: Full builds write a compact binary `.rsym/f1-s1/plan.bin` sidecar (`PLAN_BIN_VERSION=1`, bound to a companion `.rsym/f1-s1/plan.json` fallback with `PLAN_VERSION=1`, recording manifests, watched directory mtimes, `OUT_DIR`/generated file signatures, `include_std`, `allow_proc_macros`, and workspace file signatures). On `.rs`-only edits:
   - Body-only edits reuse `SymbolFST`, `sym_multi`, `impls`, and `impls_by_self` as raw byte slices and re-extract only the dirty crate(s).
   - Signature/symbol edits run a streaming 2-way merge against the previous `world.ridx` without spawning `cargo metadata` or `rustc --print cfg` and without touching external/sysroot shards.
   - Manifest, lockfile, new/deleted file, `#[macro_export]`, or proc-macro dylib changes fall back transparently to a full parallel rebuild.

@@ -12,6 +12,22 @@ rsym exists because of disciplined subtraction. Pull requests must preserve thes
 4. **Atomic immutable `.ridx` writes**: Never mutate an existing `.ridx` file in place; always write to a temp file and atomically publish (`rename(2)` on Unix; immutable sibling snapshot + pointer flip on Windows) under `CasFileLock`.
 5. **Measure memory & latency regressions**: Pull requests touching `crates/**` or `Cargo.*` automatically run the alternating A/B **PR Benchmark Guard** (`.github/workflows/pr-bench.yml`), which checks semantic correctness gates alongside latency and RSS deltas against `main`. Locally, run `python3 bench/regression_guard.py --baseline-dir <base> --candidate-dir target/release --rounds 3 --include-idle --fail-on-regression` or `bench/run_bench.py`.
 
+## Index Version Management Rules
+
+rsym decouples product releases from binary layout, semantic extraction, incremental plans, freshness stamps, and proc-macro caches (inspect active values with `rsym --version --verbose`). Bump the exact constant(s) matching your change:
+
+| Constant | Location | Bump When | Isolation / Compatibility Impact |
+| --- | --- | --- | --- |
+| `PRODUCT_VERSION` | Root `Cargo.toml` (`[workspace.package].version`) | Public CLI/LSP release (`semver`) | Does **not** invalidate existing indexes unless a storage version below also bumps |
+| `FORMAT_VERSION` | `crates/rsym-store/src/format.rs` | Any `#[repr(C)]` `ShardHeader`, `WorldHeader`, record struct, section alignment, or binary framing change | Creates a new `.rsym/f<F>-s<S>/` dir; old binaries cannot `mmap` new files (`BinaryFormatMismatch`) |
+| `SEMANTIC_VERSION` | `crates/rsym-store/src/format.rs` | Any change to extracted definitions, impl fingerprints, signatures, `ident_postings`, `OUT_DIR` resolution, macro expansion, or CAS key inputs | Creates a new `.rsym/f<F>-s<S>/` dir and new CAS hashes; same-format readers can still read under `--fresh allow` (`SemanticVersionMismatch`) |
+| `PLAN_VERSION` | `crates/rsym-index/src/plan.rs` | Any incompatible schema change to `plan.json` incremental state | Discards stale `plan.json` and rebuilds transparently on next refresh |
+| `PLAN_BIN_VERSION` | `crates/rsym-index/src/plan_bin.rs` | Any binary layout change to `plan.bin` sidecar | Transparently falls back to `plan.json` and regenerates `plan.bin` |
+| `STAMP_VERSION` (`STAMP_MAGIC`) | `crates/rsym-index/src/stamp.rs` | Any header or record format change to `world.ridx.stamp` (`RSYM_STAMP_V<N>`) | Flags `StampVersionMismatch` and rebuilds cleanly under `--fresh auto` / LSP |
+| `PM_CACHE_VERSION` | `crates/rsym-mbe/src/proc_macro.rs` | Any change to proc-macro expansion normalization, key inputs, or disk skeleton output | Isolates `~/.cache/rsym/pm-cache/` keys (`rsym-pm-v<N>:`) without touching workspace `.ridx` |
+
+See [`docs/upgrading.md`](docs/upgrading.md) for the user-facing upgrade, rollback, and cache lifecycle guide.
+
 ## Automated PR Checks & Review
 
 - **CI (`.github/workflows/ci.yml`)**: formatting, forbidden-dependency check, `clippy -D warnings`, full workspace tests, `rustdoc -D warnings`, MSRV verification, and install smoke tests on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.

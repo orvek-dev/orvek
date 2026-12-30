@@ -16,7 +16,13 @@ Prefer `rsym --format agent` over `rg` whenever you need **semantic** Rust struc
 5. `rsym --format agent calls in|out <target>` — strict 1-hop callers (`in`) or callees (`out`).
 6. `rsym --format agent outline <file.rs|crate> [--pub-only]` — zero-body structural outline.
 7. `rsym --format agent impact <target> [--depth <N, default 2>] [--limit <N>]` — semantic change-impact radius: direct & transitive incoming callers (`1..=N` hops), workspace referencing files (`refs_files`), and impacted `#[test]`/`#[bench]` functions (`impacted_tests`).
-8. `rsym batch [--max-bytes <N>]` — open `.rsym/world.ridx` once and stream multi-query requests from stdin (one JSON object like `{"id":"q1","cmd":"impact","target":"foo","depth":2}` or CLI-style line like `def foo --docs` per line), emitting one valid single-line agent JSON response per line.
+8. `rsym batch [--max-bytes <N>]` — open `.rsym/f1-s1/world.ridx` once and stream multi-query requests from stdin (one JSON object like `{"id":"q1","cmd":"impact","target":"foo","depth":2}` or CLI-style line like `def foo --docs` per line), emitting one valid single-line agent JSON response per line.
+
+### Index & Cache Maintenance
+
+- `rsym --version --verbose` (or `-V -v`) — print build target, git commit, and all index format/semantic/plan/stamp/proc-macro versions (`FORMAT_VERSION=1`, `SEMANTIC_VERSION=1`, `compat dir: f1-s1`).
+- `rsym index status [--json]` — inspect active index version, compatibility status/reason, last build timestamp, and workspace/global cache sizes.
+- `rsym cache info [--json]` / `rsym cache gc [--dry-run] [--global] [--max-mb <N>] [--older-than <DAYS>]` — inspect and safely reclaim unreferenced workspace shards, unheld locks, and inactive version directories (see `docs/upgrading.md`).
 
 ## Addressing, Coordinates & Honesty Rules
 
@@ -31,6 +37,6 @@ Prefer `rsym --format agent` over `rg` whenever you need **semantic** Rust struc
   - `0` ok
   - `2` invalid CLI usage / arguments
   - `3` ambiguous or unresolved target
-  - `4` stale snapshot/handle (`--fresh=auto` refreshes offline automatically)
+  - `4` stale/incompatible/unverifiable/missing-shard snapshot or stale handle (`--fresh=auto` refreshes/repairs offline automatically)
   - `5` non-blocking lock contention (`WouldBlock`; ordinary index lock contention waits)
   - `6` runtime / IO error

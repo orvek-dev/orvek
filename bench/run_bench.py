@@ -1020,7 +1020,7 @@ def run_didsave_and_concurrent_bench(tmp: str, cas_dir: str) -> dict:
     if os.path.isfile(os.path.join(REPO_ROOT, "Cargo.lock")):
         shutil.copy2(os.path.join(REPO_ROOT, "Cargo.lock"), os.path.join(ws_copy, "Cargo.lock"))
 
-    world_path = os.path.join(ws_copy, ".rsym", "world.ridx")
+    world_path = os.path.join(ws_copy, ".rsym", "f1-s1", "world.ridx")
     manifest = os.path.join(ws_copy, "Cargo.toml")
     run_index_bench(manifest, world_path, cas_dir)
 
