@@ -33,7 +33,7 @@ jobs:
             ext: ""
             format: tar.gz
             musl: false
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             archive: rsym-x86_64-unknown-linux-musl.tar.gz
             ext: ""
@@ -102,8 +102,10 @@ jobs:
 
       - name: Build release binaries
         env:
+          # Compile C dependencies (e.g. libmimalloc-sys) against musl headers, while letting
+          # rustc use its built-in self-contained musl 1.2.5 CRT (rcrt1.o) + rust-lld so static
+          # PIE binaries do not SIGSEGV at startup from musl-gcc's older crt1.o wrapper.
           CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }} -p rsym
 
       - name: Package binaries (Unix)
