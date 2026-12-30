@@ -4,14 +4,16 @@
 //! contends with the user's terminal `cargo build` / `cargo test`, cancels superseded runs
 //! cleanly on new saves, and releases all child-process memory immediately upon completion.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
+use rsym_index::CargoConfig;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 
@@ -20,6 +22,9 @@ use crate::proto::{
 };
 
 const MAX_QUICK_FIX_BYTES: usize = 256 * 1024;
+/// Trailing debounce before spawning `cargo check`/`clippy` so save + watcher echoes coalesce
+/// into a single Cargo invocation without killing and restarting a just-started process.
+pub(crate) const DIAG_TRAILING_DEBOUNCE: Duration = Duration::from_millis(280);
 
 /// Single verified replacement span extracted from `cargo check` / `cargo clippy` JSON output.
 #[derive(Debug, Clone)]
@@ -43,15 +48,80 @@ pub struct DiagnosticsBatch {
     pub generation: u64,
     pub per_uri: FxHashMap<String, Vec<Diagnostic>>,
     pub quick_fixes: FxHashMap<String, Vec<CompilerQuickFix>>,
+    /// Per-open-document monotonic versions observed when this Cargo run was triggered,
+    /// used to suppress stale Cargo diagnostics on dirty documents edited after trigger time.
+    pub doc_versions_at_start: FxHashMap<PathBuf, u64>,
 }
 
-/// Manages single-flight background `cargo check` / `cargo clippy` execution with atomic generation cancellation.
+/// Build the argument vector for lock-isolated `cargo check` / `cargo clippy`, propagating the
+/// active [`CargoConfig`] (`--target`, `--all-features`, `--no-default-features`, `--features`)
+/// while skipping rsym's synthetic `"auto"` feature sentinel and avoiding flag duplication with
+/// explicit `RSYM_CHECK_ARGS`.
+pub(crate) fn build_cargo_check_args(
+    check_cmd: &str,
+    target_dir: &Path,
+    cargo_cfg: &CargoConfig,
+    extra_args: Option<&str>,
+) -> Vec<OsString> {
+    let extra_tokens: Vec<&str> = extra_args
+        .map(|s| s.split_whitespace().collect())
+        .unwrap_or_default();
+    let extra_has_target = extra_tokens
+        .iter()
+        .any(|t| *t == "--target" || t.starts_with("--target="));
+    let extra_has_features = extra_tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "--all-features" | "--no-default-features" | "--features" | "-F"
+        ) || t.starts_with("--features=")
+    });
+
+    let mut args: Vec<OsString> = vec![
+        OsString::from(check_cmd),
+        OsString::from("--workspace"),
+        OsString::from("--all-targets"),
+        OsString::from("--message-format=json"),
+        OsString::from("--quiet"),
+        OsString::from("--target-dir"),
+        target_dir.as_os_str().to_os_string(),
+    ];
+
+    let norm = cargo_cfg.normalized();
+    if !extra_has_target && let Some(ref tgt) = norm.target {
+        args.push(OsString::from("--target"));
+        args.push(OsString::from(tgt));
+    }
+    if !extra_has_features {
+        if norm.all_features {
+            args.push(OsString::from("--all-features"));
+        } else {
+            if norm.no_default_features {
+                args.push(OsString::from("--no-default-features"));
+            }
+            if !norm.features.is_empty() && !norm.is_auto_features() {
+                args.push(OsString::from("--features"));
+                args.push(OsString::from(norm.features.join(",")));
+            }
+        }
+    }
+
+    for tok in extra_tokens {
+        args.push(OsString::from(tok));
+    }
+    args
+}
+
+/// Manages single-flight background `cargo check` / `cargo clippy` execution with a 280 ms
+/// trailing debounce and atomic generation cancellation.
 pub struct DiagnosticsRunner {
     ws_root: PathBuf,
     target_dir: PathBuf,
     enabled: bool,
     check_cmd: String,
+    cargo_cfg: CargoConfig,
+    debounce: Duration,
     generation: Arc<AtomicU64>,
+    debounce_wake: Arc<(Mutex<u64>, Condvar)>,
     active_child: Arc<Mutex<Option<(u64, Child)>>>,
     last_error_log: Arc<Mutex<Option<Instant>>>,
 }
@@ -59,10 +129,19 @@ pub struct DiagnosticsRunner {
 impl DiagnosticsRunner {
     pub fn new(ws_root: PathBuf, enabled: bool) -> Self {
         let cmd = resolve_default_check_cmd();
-        Self::with_command(ws_root, enabled, &cmd)
+        Self::with_command_and_config(ws_root, enabled, &cmd, CargoConfig::default())
     }
 
     pub fn with_command(ws_root: PathBuf, enabled: bool, check_cmd: &str) -> Self {
+        Self::with_command_and_config(ws_root, enabled, check_cmd, CargoConfig::default())
+    }
+
+    pub fn with_command_and_config(
+        ws_root: PathBuf,
+        enabled: bool,
+        check_cmd: &str,
+        cargo_cfg: CargoConfig,
+    ) -> Self {
         let target_dir = ws_root.join("target").join("rsym-check");
         let normalized = normalize_check_cmd(check_cmd);
         Self {
@@ -70,9 +149,29 @@ impl DiagnosticsRunner {
             target_dir,
             enabled,
             check_cmd: normalized,
+            cargo_cfg: cargo_cfg.normalized(),
+            debounce: DIAG_TRAILING_DEBOUNCE,
             generation: Arc::new(AtomicU64::new(0)),
+            debounce_wake: Arc::new((Mutex::new(0), Condvar::new())),
             active_child: Arc::new(Mutex::new(None)),
             last_error_log: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_debounce(mut self, debounce: Duration) -> Self {
+        self.debounce = debounce;
+        self
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.cancel_active();
         }
     }
 
@@ -80,12 +179,39 @@ impl DiagnosticsRunner {
         &self.check_cmd
     }
 
-    /// Trigger a fresh single-flight `cargo check` / `cargo clippy`, killing any superseded in-flight run.
+    pub fn set_check_cmd(&mut self, check_cmd: &str) {
+        self.check_cmd = normalize_check_cmd(check_cmd);
+    }
+
+    pub fn set_cargo_cfg(&mut self, cargo_cfg: CargoConfig) {
+        self.cargo_cfg = cargo_cfg.normalized();
+    }
+
+    pub fn latest_requested_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Trigger a debounced single-flight `cargo check` / `cargo clippy`, killing any superseded in-flight run.
     pub fn trigger(&self, tx: Sender<DiagnosticsBatch>) {
+        let _ = self.trigger_with_doc_versions(tx, FxHashMap::default());
+    }
+
+    /// Trigger a debounced single-flight `cargo check` / `cargo clippy` capturing open document versions
+    /// so stale batches can be suppressed on documents edited after this trigger.
+    pub fn trigger_with_doc_versions(
+        &self,
+        tx: Sender<DiagnosticsBatch>,
+        doc_versions_at_start: FxHashMap<PathBuf, u64>,
+    ) -> Option<u64> {
         if !self.enabled {
-            return;
+            return None;
         }
         let run_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Wake any earlier debounced waiter so it exits immediately without spawning Cargo.
+        if let Ok(mut guard) = self.debounce_wake.0.lock() {
+            *guard = run_gen;
+            self.debounce_wake.1.notify_all();
+        }
         // Kill any previous in-flight `cargo check` immediately (outside the mutex) so we never pile up CPU/RAM.
         let prev_child = self
             .active_child
@@ -102,13 +228,35 @@ impl DiagnosticsRunner {
         let ws_root = self.ws_root.clone();
         let target_dir = self.target_dir.clone();
         let check_cmd = self.check_cmd.clone();
+        let cargo_cfg = self.cargo_cfg.clone();
+        let debounce = self.debounce;
         let gen_counter = Arc::clone(&self.generation);
+        let debounce_wake = Arc::clone(&self.debounce_wake);
         let active_child = Arc::clone(&self.active_child);
         let last_error_log = Arc::clone(&self.last_error_log);
 
         std::thread::Builder::new()
             .name("rsym-diag".into())
             .spawn(move || {
+                if !debounce.is_zero() {
+                    let deadline = Instant::now() + debounce;
+                    if let Ok(mut guard) = debounce_wake.0.lock() {
+                        while *guard == run_gen {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let Ok((g, _)) = debounce_wake.1.wait_timeout(guard, rem) else {
+                                return;
+                            };
+                            guard = g;
+                        }
+                    }
+                    if gen_counter.load(Ordering::SeqCst) != run_gen {
+                        return;
+                    }
+                }
+
                 let log_diag_error = |msg: &str| {
                     let should_log = if let Ok(mut guard) = last_error_log.lock() {
                         let now = Instant::now();
@@ -126,21 +274,11 @@ impl DiagnosticsRunner {
                     }
                 };
 
+                let extra = std::env::var("RSYM_CHECK_ARGS").ok();
+                let args =
+                    build_cargo_check_args(&check_cmd, &target_dir, &cargo_cfg, extra.as_deref());
                 let mut cmd = Command::new("cargo");
-                cmd.current_dir(&ws_root)
-                    .arg(&check_cmd)
-                    .arg("--workspace")
-                    .arg("--all-targets")
-                    .arg("--message-format=json")
-                    .arg("--quiet")
-                    .arg("--target-dir")
-                    .arg(&target_dir);
-
-                if let Ok(extra) = std::env::var("RSYM_CHECK_ARGS") {
-                    for arg in extra.split_whitespace() {
-                        cmd.arg(arg);
-                    }
-                }
+                cmd.current_dir(&ws_root).args(args);
 
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 let mut child = match cmd.spawn() {
@@ -265,15 +403,21 @@ impl DiagnosticsRunner {
                             generation: run_gen,
                             per_uri,
                             quick_fixes,
+                            doc_versions_at_start,
                         });
                     }
                 }
             })
             .ok();
+        Some(run_gen)
     }
 
     pub fn cancel_active(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.debounce_wake.0.lock() {
+            *guard = next_gen;
+            self.debounce_wake.1.notify_all();
+        }
         let prev_child = self
             .active_child
             .lock()
@@ -933,6 +1077,93 @@ mod tests {
         assert_eq!(fixes[0].edits.len(), 1);
         assert_eq!(fixes[0].edits[0].expected_original, "mut ");
         assert_eq!(fixes[0].edits[0].new_text, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_cargo_check_args_propagates_cargo_config_and_skips_auto_and_dups() {
+        let target_dir = Path::new("/tmp/ws/target/rsym-check");
+        let cfg = CargoConfig {
+            target: Some("x86_64-unknown-linux-gnu".to_owned()),
+            features: vec!["feat_a".to_owned(), "feat_b".to_owned()],
+            no_default_features: true,
+            all_features: false,
+        };
+        let args: Vec<String> = build_cargo_check_args("check", target_dir, &cfg, None)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--target", "x86_64-unknown-linux-gnu"])
+        );
+        assert!(args.contains(&"--no-default-features".to_owned()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--features", "feat_a,feat_b"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--target-dir", "/tmp/ws/target/rsym-check"])
+        );
+
+        // Synthetic `"auto"` feature sentinel must NEVER be passed to real `cargo check`.
+        let auto_cfg = CargoConfig {
+            features: vec!["auto".to_owned()],
+            ..CargoConfig::default()
+        };
+        let auto_args: Vec<String> = build_cargo_check_args("clippy", target_dir, &auto_cfg, None)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(!auto_args.contains(&"--features".to_owned()));
+        assert!(!auto_args.contains(&"auto".to_owned()));
+
+        // Explicit `all_features` propagates `--all-features`; explicit `RSYM_CHECK_ARGS` avoids duplicates.
+        let all_cfg = CargoConfig {
+            target: Some("aarch64-apple-darwin".to_owned()),
+            all_features: true,
+            ..CargoConfig::default()
+        };
+        let all_args: Vec<String> = build_cargo_check_args(
+            "check",
+            target_dir,
+            &all_cfg,
+            Some("--target custom --no-default-features"),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(all_args.iter().filter(|a| *a == "--target").count(), 1);
+        assert!(!all_args.contains(&"--all-features".to_owned()));
+    }
+
+    #[test]
+    fn diagnostics_runner_debounces_burst_triggers_and_tracks_requested_generation() {
+        let dir = std::env::temp_dir().join(format!("rsym-diag-debounce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let runner = DiagnosticsRunner::with_command_and_config(
+            dir.clone(),
+            true,
+            "check",
+            CargoConfig::default(),
+        )
+        .with_debounce(Duration::from_millis(120));
+
+        let g1 = runner.trigger_with_doc_versions(tx.clone(), FxHashMap::default());
+        let g2 = runner.trigger_with_doc_versions(tx, FxHashMap::default());
+        assert_eq!(g1, Some(1));
+        assert_eq!(g2, Some(2));
+        assert_eq!(runner.latest_requested_generation(), 2);
+
+        // Canceling during the debounce window wakes the timer immediately and prevents spawning Cargo.
+        runner.cancel_active();
+        assert_eq!(runner.latest_requested_generation(), 3);
+        assert!(rx.recv_timeout(Duration::from_millis(180)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

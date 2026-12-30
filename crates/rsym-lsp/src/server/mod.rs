@@ -50,18 +50,20 @@ use crate::diagnostics::{
 use crate::proto::{
     CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
     CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CancelParams, CodeAction,
-    CodeActionParams, CodeLens, Diagnostic, DidChangeTextDocumentParams,
+    CodeActionParams, CodeLens, CompletionItemTextEdit, Diagnostic, DidChangeTextDocumentParams,
     DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentHighlight, DocumentSymbolParams, FoldingRange, Hover,
-    HoverParams, HoverPosition, InlayHint, InlayHintLabel, InlayHintLabelPart, InlayHintParams,
-    LspCommand, LspLocation, LspLocationLink, MarkupContent, OptionalPositionParams,
+    HoverParams, HoverPosition, IncrementalLineIndex, InlayHint, InlayHintLabel,
+    InlayHintLabelPart, InlayHintParams, InsertReplaceEdit, LspCommand, LspLocation,
+    LspLocationLink, MarkupContent, OptionalPositionParams,
     OptionalVersionedTextDocumentIdentifier, Position, PositionsParams, PrepareRenameResult,
     PublishDiagnosticsParams, Range, ReferenceParams, RenameParams, SelectionRange,
     SymbolInformation, TextDocumentEdit, TextDocumentOnlyParams, TextDocumentPositionParams,
-    TextEdit, WorkspaceEdit, WorkspaceSymbolParams, apply_content_changes, byte_range_to_lsp,
-    clamp_selection_range, completion_result_to_lsp, def_kind_to_lsp_symbol_kind,
-    nav_location_to_lsp_with_src, outline_into_document_symbol_with_src, path_to_uri,
-    signature_help_to_lsp, uri_to_path,
+    TextEdit, WorkspaceEdit, WorkspaceSymbolParams, apply_content_changes_with_index,
+    byte_range_to_lsp, canonical_completion_expected_name, clamp_selection_range,
+    completion_result_to_lsp, def_kind_to_lsp_symbol_kind, nav_location_to_lsp_with_src,
+    outline_into_document_symbol_with_src, path_to_uri, signature_help_to_lsp_with_caps,
+    uri_to_path,
 };
 
 mod diagnostics_and_locs;
@@ -88,6 +90,8 @@ const SYNTAX_DIAG_COLLECT_MIN_BYTES: usize = 16 * 1024;
 const MAX_SYNTAX_DIAGS_PER_FILE: usize = 64;
 const PROGRESS_TOKEN: &str = "rsym/index";
 const MAX_DEGRADED_AUTO_RETRIES: u32 = 5;
+const DEFAULT_MAX_REFERENCES: usize = 200;
+const DEFAULT_MAX_INCOMING_CALLS: usize = 100;
 const CMD_RETRY_INDEX: &str = "rsym.retryIndex";
 const CMD_RELOAD_WORKSPACE: &str = "rsym.reloadWorkspace";
 
@@ -204,6 +208,7 @@ pub fn run_internal_index_for_lsp(
         "incremental": report.incremental,
         "completeness": report.completeness,
         "effective_world_path": report.effective_world_path,
+        "world_sig": report.world_sig,
         "degraded_reason": report.degraded_reason,
         "error_category": report.error_category,
         "host_cfg_raw": report.host_cfg_raw,
@@ -215,7 +220,27 @@ pub fn run_internal_index_for_lsp(
 }
 
 type FileSig = (u64, u64, u32);
-type QueryResp = (RequestId, Response);
+
+struct QueryResp {
+    id: RequestId,
+    resp: Response,
+    log_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ServerRequestKind {
+    WorkDoneProgressCreate,
+    RegisterCapability,
+    InlayHintRefresh,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingDirtyDoc {
+    pub(super) key: PathBuf,
+    pub(super) path: PathBuf,
+    pub(super) text: Arc<str>,
+    pub(super) doc_version: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EngineState {
@@ -258,10 +283,11 @@ struct OpenDocument {
     text: Arc<str>,
     is_dirty: bool,
     parsed: Option<Arc<OverlayFile>>,
+    line_index: Option<IncrementalLineIndex>,
 }
 
 /// Compact negotiated LSP client capability flags (zero heap allocation).
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug)]
 struct ClientCaps {
     definition_link_support: bool,
     declaration_link_support: bool,
@@ -270,9 +296,40 @@ struct ClientCaps {
     completion_snippet_support: bool,
     completion_label_details_support: bool,
     completion_insert_replace_support: bool,
+    completion_resolve_additional_edits: bool,
+    completion_doc_markdown: bool,
+    hover_markdown: bool,
+    signature_doc_markdown: bool,
+    signature_label_offsets: bool,
     inlay_hint_resolve_location: bool,
+    inlay_hint_refresh_support: bool,
     folding_line_folding_only: bool,
     document_changes_support: bool,
+    work_done_progress: bool,
+}
+
+impl Default for ClientCaps {
+    fn default() -> Self {
+        Self {
+            definition_link_support: false,
+            declaration_link_support: false,
+            type_definition_link_support: false,
+            implementation_link_support: false,
+            completion_snippet_support: false,
+            completion_label_details_support: false,
+            completion_insert_replace_support: false,
+            completion_resolve_additional_edits: false,
+            completion_doc_markdown: true,
+            hover_markdown: true,
+            signature_doc_markdown: true,
+            signature_label_offsets: false,
+            inlay_hint_resolve_location: false,
+            inlay_hint_refresh_support: false,
+            folding_line_folding_only: false,
+            document_changes_support: false,
+            work_done_progress: true,
+        }
+    }
 }
 
 impl ClientCaps {
@@ -283,10 +340,27 @@ impl ClientCaps {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         };
-        let inlay_hint_resolve_location = init_params
-            .pointer("/capabilities/textDocument/inlayHint/resolveSupport/properties")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("label.location")));
+        let has_str = |ptr: &str, needle: &str| {
+            init_params
+                .pointer(ptr)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(needle)))
+        };
+        // Default markdown to `true` when `contentFormat`/`documentationFormat` is omitted so
+        // minimal LSP clients (and conformance harnesses) keep markdown code fences; switch to
+        // plaintext whenever the client explicitly advertises a format list without `"markdown"`.
+        let prefers_markdown = |ptr: &str| {
+            init_params
+                .pointer(ptr)
+                .and_then(Value::as_array)
+                .is_none_or(|arr| arr.iter().any(|v| v.as_str() == Some("markdown")))
+        };
+        // Default `work_done_progress` to `true` when omitted so minimal benchmark/test clients
+        // still receive `$/progress`; disable immediately when client explicitly sets `false`.
+        let work_done_progress = init_params
+            .pointer("/capabilities/window/workDoneProgress")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         Self {
             definition_link_support: cap_bool("/capabilities/textDocument/definition/linkSupport"),
             declaration_link_support: cap_bool(
@@ -307,13 +381,34 @@ impl ClientCaps {
             completion_insert_replace_support: cap_bool(
                 "/capabilities/textDocument/completion/completionItem/insertReplaceSupport",
             ),
-            inlay_hint_resolve_location,
+            completion_resolve_additional_edits: has_str(
+                "/capabilities/textDocument/completion/completionItem/resolveSupport/properties",
+                "additionalTextEdits",
+            ),
+            completion_doc_markdown: prefers_markdown(
+                "/capabilities/textDocument/completion/completionItem/documentationFormat",
+            ),
+            hover_markdown: prefers_markdown("/capabilities/textDocument/hover/contentFormat"),
+            signature_doc_markdown: prefers_markdown(
+                "/capabilities/textDocument/signatureHelp/signatureInformation/documentationFormat",
+            ),
+            signature_label_offsets: cap_bool(
+                "/capabilities/textDocument/signatureHelp/signatureInformation/parameterInformation/labelOffsetSupport",
+            ),
+            inlay_hint_resolve_location: has_str(
+                "/capabilities/textDocument/inlayHint/resolveSupport/properties",
+                "label.location",
+            ),
+            inlay_hint_refresh_support: cap_bool(
+                "/capabilities/workspace/inlayHint/refreshSupport",
+            ),
             folding_line_folding_only: cap_bool(
                 "/capabilities/textDocument/foldingRange/lineFoldingOnly",
             ),
             document_changes_support: cap_bool(
                 "/capabilities/workspace/workspaceEdit/documentChanges",
             ),
+            work_done_progress,
         }
     }
 }
@@ -325,6 +420,9 @@ struct ServerState {
     shards_dir: PathBuf,
     include_std: bool,
     allow_proc_macros: bool,
+    diagnostics_forced_off: bool,
+    syntax_diagnostics_forced_off: bool,
+    proc_macros_forced_off: bool,
     init_cargo_cfg: CargoConfig,
     cargo_cfg: CargoConfig,
     threads: usize,
@@ -332,10 +430,17 @@ struct ServerState {
     inlay_hints_enabled: bool,
     inlay_parameter_names: bool,
     outline_active_only: bool,
+    max_references: usize,
+    max_incoming_calls: usize,
     client_caps: ClientCaps,
+    work_done_progress_active: bool,
+    watch_registration_failed: bool,
+    pending_server_reqs: FxHashMap<RequestId, ServerRequestKind>,
     active_cfg: Arc<CfgOptions>,
     engine: Option<Arc<NavEngine>>,
     engine_state: EngineState,
+    /// Cached canonical root directories of non-workspace crates in `engine` (rebuilt only on world swap).
+    non_ws_crate_dirs: FxHashSet<PathBuf>,
     /// Manifest root/dep snapshot captured for the currently loaded `Full`/`StaleFull` engine.
     full_manifest_snapshot: Vec<WsCrateManifestSnapshot>,
     /// Process-owned temporary degraded `.ridx` file (cleaned up on upgrade, swap, or shutdown).
@@ -372,13 +477,22 @@ struct ServerState {
     doc_versions: Arc<FxHashMap<PathBuf, u64>>,
     /// Shared immutable client LSP document version map (`canonical_path -> version`, O(1) clone).
     client_versions: Arc<FxHashMap<PathBuf, i32>>,
-    /// Cached immutable `DirtyOverlay` snapshot rebuilt lazily ONLY when a dirty doc changes.
+    /// Cached immutable `DirtyOverlay` snapshot (used by synchronous callers/tests).
     dirty_overlay: Arc<DirtyOverlay>,
+    /// Lightweight immutable list of currently dirty documents passed to the query worker for
+    /// off-main-loop skeleton parsing (O(1) `Arc::clone` per request).
+    dirty_docs_snapshot: Arc<Vec<PendingDirtyDoc>>,
     dirty_overlay_stale: bool,
     /// Last verified disk file signatures `(len, sec, nsec)` recorded when the active snapshot
     /// was indexed (canonicalized paths), used to distinguish actually modified files from
     /// no-op file-watcher notifications.
     indexed_file_sigs: FxHashMap<PathBuf, FileSig>,
+    /// Normalized path -> observed `(len, mtime_sec, mtime_nsec)` for which a save/watcher
+    /// refresh was already scheduled (coalesces duplicate `didSave` + watcher echoes).
+    observed_disk_changes: FxHashMap<PathBuf, FileSig>,
+    /// Normalized path -> latest signature observed from a watcher event so a trailing `didSave`
+    /// echo is coalesced even if the fast incremental watcher refresh already completed.
+    watcher_observed_sigs: FxHashMap<PathBuf, FileSig>,
     /// Canonicalized paths of indexed `.rs` files known to have changed or been deleted on disk
     /// since the currently active snapshot was built (disk shard defs for these paths are masked
     /// until freshly reindexed; open `DirtyOverlay` buffers remain live).
@@ -390,6 +504,8 @@ struct ServerState {
     diag_uris: FxHashSet<String>,
     /// Authoritative diagnostics from `cargo check` / `cargo clippy` (empty when disabled).
     cargo_diags: FxHashMap<String, Vec<Diagnostic>>,
+    /// Open document versions captured when the currently published `cargo_diags` run started.
+    cargo_diag_doc_versions: FxHashMap<PathBuf, u64>,
     /// Real-time pure-parser syntax diagnostics for open buffers only (non-empty entries only).
     syntax_diags: FxHashMap<String, Vec<Diagnostic>>,
     /// Verified same-file `MachineApplicable` compiler quick fixes (bounded to 256 KiB total).
@@ -412,21 +528,176 @@ struct ServerState {
 /// Immutable per-request snapshot handed to the single bounded query worker.
 struct QuerySnapshot {
     ws_root: Arc<PathBuf>,
+    world_path: Arc<PathBuf>,
+    world_file_sig: Option<FileSig>,
+    cargo_cfg: Arc<CargoConfig>,
     engine: Option<Arc<NavEngine>>,
     world_gen: u64,
     overlay_gen: u64,
     inlay_hints_enabled: bool,
     inlay_parameter_names: bool,
     outline_active_only: bool,
+    max_references: usize,
+    max_incoming_calls: usize,
     client_caps: ClientCaps,
     active_cfg: Arc<CfgOptions>,
     dirty_overlay: Arc<DirtyOverlay>,
+    pending_dirty_docs: Arc<Vec<PendingDirtyDoc>>,
     open_texts: Arc<FxHashMap<PathBuf, Arc<str>>>,
     doc_versions: Arc<FxHashMap<PathBuf, u64>>,
     client_versions: Arc<FxHashMap<PathBuf, i32>>,
     compiler_quick_fixes: Arc<FxHashMap<String, Vec<CompilerQuickFix>>>,
     stale_disk_files: Arc<FxHashSet<PathBuf>>,
     stale_crate_dirs: Arc<Vec<PathBuf>>,
+}
+
+/// Query-worker-local cache of parsed `OverlayFile` skeletons so the main stdio event loop never
+/// runs semantic/skeleton parsing while consecutive requests still share unchanged `Arc<OverlayFile>`s.
+#[derive(Default)]
+struct WorkerOverlayCache {
+    world_gen: u64,
+    max_overlay_gen: u64,
+    files: FxHashMap<PathBuf, (u64, Arc<str>, Arc<OverlayFile>)>,
+    last_overlay: Option<(u64, u64, Arc<DirtyOverlay>)>,
+    world_cfg_checked_sig: Option<FileSig>,
+}
+
+impl WorkerOverlayCache {
+    fn materialize(&mut self, snap: &mut QuerySnapshot, cancel: &AtomicBool) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let is_older_snapshot = snap.world_gen < self.world_gen
+            || (snap.world_gen == self.world_gen && snap.overlay_gen < self.max_overlay_gen);
+
+        if snap.pending_dirty_docs.is_empty() {
+            if !is_older_snapshot {
+                if snap.world_gen > self.world_gen {
+                    self.world_gen = snap.world_gen;
+                    self.world_cfg_checked_sig = None;
+                }
+                self.max_overlay_gen = snap.overlay_gen;
+                if !self.files.is_empty() || self.last_overlay.is_some() {
+                    self.files.clear();
+                    self.last_overlay = None;
+                }
+            }
+            return;
+        }
+
+        if let Some((wg, og, ref cached)) = self.last_overlay
+            && wg == snap.world_gen
+            && og == snap.overlay_gen
+        {
+            snap.dirty_overlay = Arc::clone(cached);
+            return;
+        }
+
+        let Some(ref engine) = snap.engine else {
+            return;
+        };
+
+        if is_older_snapshot {
+            // An earlier background/normal snapshot running after a newer high-priority request
+            // or world swap must build its overlay ephemerally WITHOUT wiping or regressing the
+            // cache for newer snapshots!
+            if !engine.has_world_cfg() {
+                ensure_engine_world_cfg_loaded(
+                    engine,
+                    &snap.world_path,
+                    snap.world_file_sig,
+                    &snap.cargo_cfg,
+                );
+            }
+            let same_world = snap.world_gen == self.world_gen;
+            let mut rebuilt = DirtyOverlay::new();
+            for pdoc in snap.pending_dirty_docs.iter() {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if same_world
+                    && let Some((cached_ver, cached_text, cached_of)) = self.files.get(&pdoc.key)
+                    && *cached_ver == pdoc.doc_version
+                    && Arc::ptr_eq(cached_text, &pdoc.text)
+                {
+                    let mut cloned = Arc::clone(cached_of);
+                    rebuilt.insert_shared(&mut cloned, true);
+                } else if let Some(mut of) =
+                    engine.parse_overlay_file(&pdoc.path, Arc::clone(&pdoc.text))
+                {
+                    rebuilt.insert_shared(&mut of, false);
+                }
+            }
+            snap.dirty_overlay = Arc::new(rebuilt);
+            return;
+        }
+
+        if self.world_gen != snap.world_gen {
+            self.files.clear();
+            self.last_overlay = None;
+            self.world_cfg_checked_sig = None;
+            self.world_gen = snap.world_gen;
+            self.max_overlay_gen = 0;
+        }
+
+        if !engine.has_world_cfg() && self.world_cfg_checked_sig != snap.world_file_sig {
+            ensure_engine_world_cfg_loaded(
+                engine,
+                &snap.world_path,
+                snap.world_file_sig,
+                &snap.cargo_cfg,
+            );
+            self.world_cfg_checked_sig = snap.world_file_sig;
+        }
+
+        let mut rebuilt = DirtyOverlay::new();
+        let mut missing: Vec<&PendingDirtyDoc> = Vec::new();
+        for pdoc in snap.pending_dirty_docs.iter() {
+            if let Some((cached_ver, cached_text, cached_of)) = self.files.get_mut(&pdoc.key)
+                && *cached_ver == pdoc.doc_version
+                && Arc::ptr_eq(cached_text, &pdoc.text)
+            {
+                rebuilt.insert_shared(cached_of, true);
+            } else {
+                missing.push(pdoc);
+            }
+        }
+        let mut newly_parsed: Vec<(PathBuf, u64, Arc<str>, Arc<OverlayFile>)> =
+            Vec::with_capacity(missing.len());
+        for pdoc in missing {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(mut of) = engine.parse_overlay_file(&pdoc.path, Arc::clone(&pdoc.text)) {
+                rebuilt.insert_shared(&mut of, false);
+                newly_parsed.push((
+                    pdoc.key.clone(),
+                    pdoc.doc_version,
+                    Arc::clone(&pdoc.text),
+                    of,
+                ));
+            }
+        }
+        let active_keys: FxHashSet<&Path> = snap
+            .pending_dirty_docs
+            .iter()
+            .map(|d| d.key.as_path())
+            .collect();
+        self.files.retain(|k, _| active_keys.contains(k.as_path()));
+        for (k, ver, txt, of) in newly_parsed {
+            self.files.insert(k, (ver, txt, of));
+        }
+        let ov = Arc::new(rebuilt);
+        self.max_overlay_gen = snap.overlay_gen;
+        self.last_overlay = Some((snap.world_gen, snap.overlay_gen, Arc::clone(&ov)));
+        snap.dirty_overlay = ov;
+    }
+
+    fn clear_idle(&mut self) {
+        self.files.clear();
+        self.files.shrink_to_fit();
+        self.last_overlay = None;
+    }
 }
 
 /// 3-tier query priority for the single bounded `rsym-query-worker`.
@@ -651,17 +922,49 @@ impl QueryScheduler {
         self.high_pending.load(Ordering::Relaxed)
     }
 
-    /// Cancel stale queued hover/inlayHint/completion/signatureHelp/codeAction/codeLens/folding jobs
-    /// for an edited document URI.
-    fn cancel_stale_for_uri(&self, uri: &str) {
-        let st = self.state.lock().unwrap();
-        for q in [&st.high, &st.normal] {
-            for job in q {
+    /// Cancel and immediately evict stale queued hover/inlayHint/completion/signatureHelp/
+    /// codeAction/codeLens/folding jobs for an edited document URI, returning their `RequestId`s
+    /// so the main loop emits `-32800` once per evicted job and reclaims queue capacity & `Arc`s.
+    fn cancel_stale_for_uri(&self, uri: &str) -> Vec<RequestId> {
+        let mut guard = self.state.lock().unwrap();
+        let st = &mut *guard;
+        let mut evicted = Vec::new();
+        for q in [&mut st.high, &mut st.normal] {
+            q.retain(|job| {
                 if is_superseded_on_edit(&job.req.method) && job.doc_uri.as_deref() == Some(uri) {
                     job.cancel.store(true, Ordering::Relaxed);
+                    evicted.push(job.req.id.clone());
+                    false
+                } else {
+                    true
                 }
+            });
+        }
+        if st.high.is_empty() {
+            self.high_pending.store(false, Ordering::Release);
+        }
+        evicted
+    }
+
+    /// Immediately evict a queued job matching `id` on explicit `$/cancelRequest`, returning `true`
+    /// if evicted (caller must emit `-32800` once and drop it from `active_cancels`).
+    fn cancel_queued_by_id(&self, id: &RequestId) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        let st = &mut *guard;
+        let mut evicted = false;
+        for q in [&mut st.high, &mut st.normal, &mut st.background] {
+            if let Some(pos) = q.iter().position(|j| j.req.id == *id)
+                && let Some(job) = q.remove(pos)
+            {
+                job.cancel.store(true, Ordering::Relaxed);
+                evicted = true;
+                break;
             }
         }
+        if st.high.is_empty() {
+            self.high_pending.store(false, Ordering::Release);
+        }
+        evicted
     }
 
     fn request_purge(&self, engine: Option<Arc<NavEngine>>) {
@@ -775,49 +1078,123 @@ impl PausedBgJob {
         }
     }
 
-    fn into_response(mut self) -> (RequestId, Response) {
+    fn into_response(mut self) -> QueryResp {
         let id = self.id;
         if self.cancel.load(Ordering::Relaxed) {
-            return (
-                id.clone(),
-                Response::new_err(
+            return QueryResp {
+                id: id.clone(),
+                resp: Response::new_err(
                     id,
                     ErrorCode::RequestCanceled as i32,
                     "request canceled".to_owned(),
                 ),
-            );
+                log_notice: None,
+            };
         }
-        let val = match self.kind {
+        let (val, log_notice) = match self.kind {
             PausedBgKind::Refs { job, include_decl } => {
                 let report = job.finish();
-                format_refs_response(&self.snapshot, &report, include_decl, &mut self.line_cache)
+                let notice = format_bg_completeness_notice(
+                    "textDocument/references",
+                    "maxReferences",
+                    self.snapshot.max_references,
+                    report.hits.len(),
+                    report.truncated,
+                    &report.incomplete,
+                );
+                let val = format_refs_response(
+                    &self.snapshot,
+                    &report,
+                    include_decl,
+                    &mut self.line_cache,
+                );
+                (val, notice)
             }
             PausedBgKind::IncomingCalls { job } => {
                 let report = job.finish();
-                format_incoming_calls_response(&self.snapshot, &report.calls, &mut self.line_cache)
+                let notice = format_bg_completeness_notice(
+                    "callHierarchy/incomingCalls",
+                    "maxIncomingCalls",
+                    self.snapshot.max_incoming_calls,
+                    report.calls.len(),
+                    report.truncated,
+                    &report.incomplete,
+                );
+                let val = format_incoming_calls_response(
+                    &self.snapshot,
+                    &report.calls,
+                    &mut self.line_cache,
+                );
+                (val, notice)
             }
         };
-        (id.clone(), Response::new_ok(id, val))
+        QueryResp {
+            id: id.clone(),
+            resp: Response::new_ok(id, val),
+            log_notice,
+        }
     }
 }
 
+pub(super) fn format_bg_completeness_notice(
+    method: &str,
+    config_key: &str,
+    limit: usize,
+    returned: usize,
+    truncated: bool,
+    incomplete: &[String],
+) -> Option<String> {
+    if !truncated && incomplete.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if truncated {
+        if limit > 0 {
+            parts.push(format!(
+                "truncated at limit {limit} (returned {returned}); configure `{config_key}` (or 0 for unlimited) for more results"
+            ));
+        } else {
+            parts.push(format!("truncated (returned {returned})"));
+        }
+    }
+    if !incomplete.is_empty() {
+        parts.push(format!("incomplete: {}", incomplete.join(", ")));
+    }
+    Some(format!("rsym: {method} results {}", parts.join("; ")))
+}
+
 enum StartedJob {
-    Done(Response),
+    Done(Response, Option<String>),
     Paused(Box<PausedBgJob>),
 }
 
 #[inline(never)]
-fn start_refs_bg_job(job: QueryJob, preempt: &AtomicBool) -> StartedJob {
+fn start_refs_bg_job(
+    mut job: QueryJob,
+    preempt: &AtomicBool,
+    overlay_cache: &mut WorkerOverlayCache,
+) -> StartedJob {
     let id = job.req.id;
     let p: ReferenceParams = match parse_params(job.req.params) {
         Ok(p) => p,
         Err((code, msg)) => {
-            return StartedJob::Done(Response::new_err(id, code as i32, msg));
+            return StartedJob::Done(Response::new_err(id, code as i32, msg), None);
         }
     };
+    overlay_cache.materialize(&mut job.snapshot, &job.cancel);
+    if job.cancel.load(Ordering::Relaxed) {
+        return StartedJob::Done(
+            Response::new_err(
+                id,
+                ErrorCode::RequestCanceled as i32,
+                "request canceled".to_owned(),
+            ),
+            None,
+        );
+    }
     let mut line_cache = EphemeralLineCache::with_open_texts(Arc::clone(&job.snapshot.open_texts));
     let Some(ref engine) = job.snapshot.engine else {
-        return StartedJob::Done(Response::new_ok(id, json!([])));
+        return StartedJob::Done(Response::new_ok(id, json!([])), None);
     };
     let Some((path, src, offset)) = resolve_doc_pos(
         &job.snapshot,
@@ -825,23 +1202,24 @@ fn start_refs_bg_job(job: QueryJob, preempt: &AtomicBool) -> StartedJob {
         p.position,
         &mut line_cache,
     ) else {
-        return StartedJob::Done(Response::new_ok(id, json!([])));
+        return StartedJob::Done(Response::new_ok(id, json!([])), None);
     };
     if let Some(val) = try_impl_self_ty_refs_response(&path, &src, offset) {
-        return StartedJob::Done(Response::new_ok(id, val));
+        return StartedJob::Done(Response::new_ok(id, val), None);
     }
     let include_decl = p.context.is_some_and(|c| c.include_declaration);
     let overlay_opt = Some(job.snapshot.dirty_overlay.as_ref());
+    let limit = job.snapshot.max_references;
     let Ok(rjob) = engine.start_refs_job(
         &path,
         offset,
         Some(&src),
         overlay_opt,
-        200,
+        limit,
         false,
         &mut line_cache,
     ) else {
-        return StartedJob::Done(Response::new_ok(id, json!([])));
+        return StartedJob::Done(Response::new_ok(id, json!([])), None);
     };
     let mut paused = Box::new(PausedBgJob {
         id,
@@ -854,29 +1232,46 @@ fn start_refs_bg_job(job: QueryJob, preempt: &AtomicBool) -> StartedJob {
         },
     });
     if paused.step(preempt) {
-        StartedJob::Done(paused.into_response().1)
+        let qr = paused.into_response();
+        StartedJob::Done(qr.resp, qr.log_notice)
     } else {
         StartedJob::Paused(paused)
     }
 }
 
 #[inline(never)]
-fn start_incoming_calls_bg_job(job: QueryJob, preempt: &AtomicBool) -> StartedJob {
+fn start_incoming_calls_bg_job(
+    mut job: QueryJob,
+    preempt: &AtomicBool,
+    overlay_cache: &mut WorkerOverlayCache,
+) -> StartedJob {
     let id = job.req.id;
     let p: CallHierarchyIncomingCallsParams = match parse_params(job.req.params) {
         Ok(p) => p,
         Err((code, msg)) => {
-            return StartedJob::Done(Response::new_err(id, code as i32, msg));
+            return StartedJob::Done(Response::new_err(id, code as i32, msg), None);
         }
     };
+    overlay_cache.materialize(&mut job.snapshot, &job.cancel);
+    if job.cancel.load(Ordering::Relaxed) {
+        return StartedJob::Done(
+            Response::new_err(
+                id,
+                ErrorCode::RequestCanceled as i32,
+                "request canceled".to_owned(),
+            ),
+            None,
+        );
+    }
     let mut line_cache = EphemeralLineCache::with_open_texts(Arc::clone(&job.snapshot.open_texts));
     let Some(ref engine) = job.snapshot.engine else {
-        return StartedJob::Done(Response::new_ok(id, json!([])));
+        return StartedJob::Done(Response::new_ok(id, json!([])), None);
     };
     let overlay_opt = Some(job.snapshot.dirty_overlay.as_ref());
+    let limit = job.snapshot.max_incoming_calls;
     let rjob_res = match resolve_call_hierarchy_item(&job.snapshot, engine, &p.item, overlay_opt) {
         CallHierarchyTarget::Def(gid) => {
-            engine.start_incoming_calls_job_for_def(gid, overlay_opt, 100, &mut line_cache)
+            engine.start_incoming_calls_job_for_def(gid, overlay_opt, limit, &mut line_cache)
         }
         CallHierarchyTarget::RawOffset(path, byte_off) => {
             let src_override = job
@@ -889,16 +1284,16 @@ fn start_incoming_calls_bg_job(job: QueryJob, preempt: &AtomicBool) -> StartedJo
                 byte_off,
                 src_override,
                 overlay_opt,
-                100,
+                limit,
                 &mut line_cache,
             )
         }
         CallHierarchyTarget::Stale => {
-            return StartedJob::Done(Response::new_ok(id, json!([])));
+            return StartedJob::Done(Response::new_ok(id, json!([])), None);
         }
     };
     let Ok(rjob) = rjob_res else {
-        return StartedJob::Done(Response::new_ok(id, json!([])));
+        return StartedJob::Done(Response::new_ok(id, json!([])), None);
     };
     let mut paused = Box::new(PausedBgJob {
         id,
@@ -908,34 +1303,58 @@ fn start_incoming_calls_bg_job(job: QueryJob, preempt: &AtomicBool) -> StartedJo
         kind: PausedBgKind::IncomingCalls { job: rjob },
     });
     if paused.step(preempt) {
-        StartedJob::Done(paused.into_response().1)
+        let qr = paused.into_response();
+        StartedJob::Done(qr.resp, qr.log_notice)
     } else {
         StartedJob::Paused(paused)
     }
 }
 
-fn start_or_run_job(job: QueryJob, preempt: &AtomicBool) -> StartedJob {
+fn start_or_run_job(
+    mut job: QueryJob,
+    preempt: &AtomicBool,
+    overlay_cache: &mut WorkerOverlayCache,
+) -> StartedJob {
     let id = job.req.id.clone();
     if job.cancel.load(Ordering::Relaxed) {
-        return StartedJob::Done(Response::new_err(
-            id,
-            ErrorCode::RequestCanceled as i32,
-            "request canceled".to_owned(),
-        ));
+        return StartedJob::Done(
+            Response::new_err(
+                id,
+                ErrorCode::RequestCanceled as i32,
+                "request canceled".to_owned(),
+            ),
+            None,
+        );
     }
     match job.req.method.as_str() {
-        "textDocument/references" => start_refs_bg_job(job, preempt),
-        "callHierarchy/incomingCalls" => start_incoming_calls_bg_job(job, preempt),
+        "textDocument/references" => start_refs_bg_job(job, preempt, overlay_cache),
+        "callHierarchy/incomingCalls" => start_incoming_calls_bg_job(job, preempt, overlay_cache),
         _ => {
+            if !is_pure_text_request(&job.req.method) {
+                overlay_cache.materialize(&mut job.snapshot, &job.cancel);
+                if job.cancel.load(Ordering::Relaxed) {
+                    return StartedJob::Done(
+                        Response::new_err(
+                            id,
+                            ErrorCode::RequestCanceled as i32,
+                            "request canceled".to_owned(),
+                        ),
+                        None,
+                    );
+                }
+            }
             let r = handle_request(&job.snapshot, job.req, &job.cancel);
             if job.cancel.load(Ordering::Relaxed) {
-                StartedJob::Done(Response::new_err(
-                    id,
-                    ErrorCode::RequestCanceled as i32,
-                    "request canceled".to_owned(),
-                ))
+                StartedJob::Done(
+                    Response::new_err(
+                        id,
+                        ErrorCode::RequestCanceled as i32,
+                        "request canceled".to_owned(),
+                    ),
+                    None,
+                )
             } else {
-                StartedJob::Done(r)
+                StartedJob::Done(r, None)
             }
         }
     }
@@ -1074,6 +1493,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         outline_active_only,
         init_cargo_cfg,
     ) = parse_init_options(&init_params, &config, default_inlay);
+    let (max_references, max_incoming_calls) = parse_limit_init_options(&init_params);
     let ws_root = resolve_workspace_root(&init_params, config.manifest_path.as_deref())?;
     let cargo_cfg = rsym_index::resolve_cargo_config_with_file(&ws_root, &init_cargo_cfg);
     let client_caps = ClientCaps::from_init_params(&init_params);
@@ -1098,9 +1518,11 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         )
         .map_err(|e| io::Error::other(format!("lsp initialize_finish: {e}")))?;
 
+    let mut pending_server_reqs: FxHashMap<RequestId, ServerRequestKind> = FxHashMap::default();
     if supports_watch_dynamic {
+        let reg_id = RequestId::from("rsym-watch-files".to_owned());
         let reg_req = Request::new(
-            RequestId::from("rsym-watch-files".to_owned()),
+            reg_id.clone(),
             "client/registerCapability".to_owned(),
             json!({
                 "registrations": [{
@@ -1120,6 +1542,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                 }]
             }),
         );
+        pending_server_reqs.insert(reg_id, ServerRequestKind::RegisterCapability);
         let _ = connection.sender.send(Message::Request(reg_req));
     }
 
@@ -1184,7 +1607,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                         allow_proc_macros,
                         &cargo_cfg,
                     );
-                    if audit.stamp_valid {
+                    if audit.stamp_valid && world_file_sig(&world_path) == Some(sig) {
                         let (sigs, stale_files, stale_dirs) =
                             freshness_state_from_audit(&audit, Some(eng.world()));
                         let eng_state = if audit.is_fresh {
@@ -1267,13 +1690,27 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         )
     };
 
+    let initial_non_ws_dirs = initial_engine
+        .as_deref()
+        .map(|e| non_workspace_crate_dirs(e.world()))
+        .unwrap_or_default();
+    let diag_runner = DiagnosticsRunner::with_command_and_config(
+        ws_root.clone(),
+        diag_enabled,
+        &check_cmd,
+        cargo_cfg.clone(),
+    );
+
     let mut state = ServerState {
-        ws_root: Arc::new(ws_root.clone()),
+        ws_root: Arc::new(ws_root),
         manifest_path,
         world_path,
         shards_dir,
         include_std: config.include_std,
         allow_proc_macros,
+        diagnostics_forced_off: config.diagnostics_forced_off,
+        syntax_diagnostics_forced_off: config.syntax_diagnostics_forced_off,
+        proc_macros_forced_off: config.proc_macros_forced_off,
         init_cargo_cfg,
         cargo_cfg,
         threads: config.threads,
@@ -1281,10 +1718,16 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         inlay_hints_enabled,
         inlay_parameter_names,
         outline_active_only,
+        max_references,
+        max_incoming_calls,
+        work_done_progress_active: client_caps.work_done_progress,
+        watch_registration_failed: false,
+        pending_server_reqs,
         client_caps,
         active_cfg,
         engine_state: initial_engine_state,
         engine: initial_engine,
+        non_ws_crate_dirs: initial_non_ws_dirs,
         full_manifest_snapshot: initial_manifest_snap,
         active_degraded_world: None,
         index_gen: 0,
@@ -1303,18 +1746,22 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         doc_versions: Arc::new(FxHashMap::default()),
         client_versions: Arc::new(FxHashMap::default()),
         dirty_overlay: Arc::new(DirtyOverlay::new()),
+        dirty_docs_snapshot: Arc::new(Vec::new()),
         dirty_overlay_stale: false,
         indexed_file_sigs: initial_indexed_sigs,
+        observed_disk_changes: FxHashMap::default(),
+        watcher_observed_sigs: FxHashMap::default(),
         stale_disk_files: Arc::new(initial_stale_files),
         stale_crate_dirs: Arc::new(initial_stale_dirs),
         diag_uris: FxHashSet::default(),
         cargo_diags: FxHashMap::default(),
+        cargo_diag_doc_versions: FxHashMap::default(),
         syntax_diags: FxHashMap::default(),
         compiler_quick_fixes: Arc::new(FxHashMap::default()),
         syntax_diagnostics_enabled: syntax_diag_enabled,
         syntax_rt: SyntaxDiagRuntime::default(),
         last_diag_gen: 0,
-        diag_runner: DiagnosticsRunner::with_command(ws_root, diag_enabled, &check_cmd),
+        diag_runner,
         indexing_in_flight: false,
         pending_trailing_reindex: false,
         last_activity: Instant::now(),
@@ -1339,7 +1786,12 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
     let worker_sched = Arc::clone(&scheduler);
     let (resp_tx, resp_rx): (Sender<QueryResp>, Receiver<QueryResp>) =
         crossbeam_channel::unbounded();
-    let mut active_cancels: FxHashMap<RequestId, Arc<AtomicBool>> = FxHashMap::default();
+    struct ActiveCancel {
+        flag: Arc<AtomicBool>,
+        method: String,
+        doc_uri: Option<String>,
+    }
+    let mut active_cancels: FxHashMap<RequestId, ActiveCancel> = FxHashMap::default();
 
     let query_worker = std::thread::Builder::new()
         .name("rsym-query-worker".into())
@@ -1348,6 +1800,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
             let mut queries_since_purge = 0u32;
             let mut pending_delayed_free_flush = false;
             let mut paused_bg: Option<Box<PausedBgJob>> = None;
+            let mut overlay_cache = WorkerOverlayCache::default();
             loop {
                 match worker_sched.pop_next(paused_bg.is_some()) {
                     NextWork::Shutdown => break,
@@ -1356,6 +1809,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                         // worker thread that allocated them (eliminating cross-thread mimalloc
                         // delayed-free buildup).
                         drop(retired);
+                        overlay_cache.clear_idle();
                         if let Some(eng) = eng {
                             eng.advise_idle_cold();
                         }
@@ -1421,14 +1875,22 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             let step_res =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                                     if bg.step(high_pending) {
-                                        StartedJob::Done(bg.into_response().1)
+                                        let qr = bg.into_response();
+                                        StartedJob::Done(qr.resp, qr.log_notice)
                                     } else {
                                         StartedJob::Paused(bg)
                                     }
                                 }));
                             match step_res {
-                                Ok(StartedJob::Done(resp)) => {
-                                    if resp_tx.send((bg_id, resp)).is_err() {
+                                Ok(StartedJob::Done(resp, log_notice)) => {
+                                    if resp_tx
+                                        .send(QueryResp {
+                                            id: bg_id,
+                                            resp,
+                                            log_notice,
+                                        })
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                     heavy_since_purge += 1;
@@ -1452,7 +1914,14 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                         ErrorCode::InternalError as i32,
                                         "internal query error".to_owned(),
                                     );
-                                    if resp_tx.send((bg_id, err_resp)).is_err() {
+                                    if resp_tx
+                                        .send(QueryResp {
+                                            id: bg_id,
+                                            resp: err_resp,
+                                            log_notice: None,
+                                        })
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }
@@ -1479,17 +1948,28 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             .unwrap_or(0);
                         let run_res =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                start_or_run_job(*job, &worker_sched.high_pending)
+                                start_or_run_job(
+                                    *job,
+                                    &worker_sched.high_pending,
+                                    &mut overlay_cache,
+                                )
                             }));
                         match run_res {
-                            Ok(StartedJob::Done(resp)) => {
+                            Ok(StartedJob::Done(resp, log_notice)) => {
                                 let is_large_resp = resp
                                     .result
                                     .as_ref()
                                     .and_then(|v| v.get("items"))
                                     .and_then(Value::as_array)
                                     .is_some_and(|a| a.len() >= 128);
-                                if resp_tx.send((id, resp)).is_err() {
+                                if resp_tx
+                                    .send(QueryResp {
+                                        id,
+                                        resp,
+                                        log_notice,
+                                    })
+                                    .is_err()
+                                {
                                     break;
                                 }
                                 let evicted_huge = engine_for_trim
@@ -1532,7 +2012,14 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                     ErrorCode::InternalError as i32,
                                     "internal query error".to_owned(),
                                 );
-                                if resp_tx.send((id, err_resp)).is_err() {
+                                if resp_tx
+                                    .send(QueryResp {
+                                        id,
+                                        resp: err_resp,
+                                        log_notice: None,
+                                    })
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -1572,7 +2059,9 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         );
     }
     if diag_enabled && state.manifest_path.is_file() {
-        state.diag_runner.trigger(diag_tx.clone());
+        let _ = state
+            .diag_runner
+            .trigger_with_doc_versions(diag_tx.clone(), capture_cargo_diag_doc_versions(&state));
     }
 
     let tick = crossbeam_channel::tick(Duration::from_secs(2));
@@ -1611,14 +2100,8 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                             let _ = connection.sender.send(Message::Response(resp));
                             continue;
                         }
-                        let snapshot = if is_pure_text_request(&req.method) {
-                            build_text_snapshot(&state)
-                        } else {
-                            if let Some(retired) = maybe_reload_external_world(&mut state) {
-                                scheduler.request_worker_trim(Some(retired));
-                            }
-                            build_query_snapshot(&mut state)
-                        };
+                        // Register cancellation token BEFORE constructing the lightweight snapshot
+                        // so the main stdio loop never performs semantic work prior to cancellation tracking.
                         let cancel = Arc::new(AtomicBool::new(false));
                         let req_id = req.id.clone();
                         let priority = classify_priority(&req.method);
@@ -1633,7 +2116,23 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                         } else {
                             None
                         };
-                        active_cancels.insert(req_id.clone(), Arc::clone(&cancel));
+                        active_cancels.insert(
+                            req_id.clone(),
+                            ActiveCancel {
+                                flag: Arc::clone(&cancel),
+                                method: req.method.clone(),
+                                doc_uri: doc_uri.clone(),
+                            },
+                        );
+
+                        let snapshot = if is_pure_text_request(&req.method) {
+                            build_text_snapshot(&state)
+                        } else {
+                            if let Some(retired) = maybe_reload_external_world(&mut state) {
+                                scheduler.request_worker_trim(Some(retired));
+                            }
+                            build_lightweight_query_snapshot(&mut state)
+                        };
                         let job = QueryJob {
                             req,
                             snapshot,
@@ -1653,10 +2152,18 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                     }
                     Message::Notification(not) => {
                         if not.method == "$/cancelRequest" {
-                            if let Ok(p) = serde_json::from_value::<CancelParams>(not.params)
-                                && let Some(flag) = active_cancels.get(&p.id)
-                            {
-                                flag.store(true, Ordering::Relaxed);
+                            if let Ok(p) = serde_json::from_value::<CancelParams>(not.params) {
+                                if scheduler.cancel_queued_by_id(&p.id) {
+                                    active_cancels.remove(&p.id);
+                                    let resp = Response::new_err(
+                                        p.id,
+                                        ErrorCode::RequestCanceled as i32,
+                                        "request canceled".to_owned(),
+                                    );
+                                    let _ = connection.sender.send(Message::Response(resp));
+                                } else if let Some(entry) = active_cancels.get(&p.id) {
+                                    entry.flag.store(true, Ordering::Relaxed);
+                                }
                             }
                             continue;
                         }
@@ -1666,10 +2173,29 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                 .pointer("/textDocument/uri")
                                 .and_then(Value::as_str)
                         {
-                            scheduler.cancel_stale_for_uri(uri);
+                            for evicted_id in scheduler.cancel_stale_for_uri(uri) {
+                                active_cancels.remove(&evicted_id);
+                                let resp = Response::new_err(
+                                    evicted_id,
+                                    ErrorCode::RequestCanceled as i32,
+                                    "request canceled".to_owned(),
+                                );
+                                let _ = connection.sender.send(Message::Response(resp));
+                            }
+                            for entry in active_cancels.values() {
+                                if is_superseded_on_edit(&entry.method)
+                                    && entry.doc_uri.as_deref() == Some(uri)
+                                {
+                                    entry.flag.store(true, Ordering::Relaxed);
+                                }
+                            }
                         }
                         let trigger = handle_notification(&mut state, not);
-                        if let Some(changed_key) = trigger.cancel_syntax_key {
+                        if trigger.cancel_all_syntax {
+                            for key in state.docs.keys() {
+                                scheduler.cancel_syntax_for_key(key);
+                            }
+                        } else if let Some(changed_key) = trigger.cancel_syntax_key {
                             scheduler.cancel_syntax_for_key(&changed_key);
                         }
                         if let Some((closed_key, closed_uri, closed_bytes)) = trigger.closed_doc {
@@ -1682,6 +2208,26 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                 scheduler.request_worker_trim(None);
                             }
                         }
+                        for uri in trigger.republish_diag_uris {
+                            publish_effective_for_uri(connection, &mut state, &uri);
+                        }
+                        if trigger.refresh_inlay_hints && state.client_caps.inlay_hint_refresh_support {
+                            state.progress_seq += 1;
+                            let req_id = RequestId::from(format!("rsym-inlay-refresh-{}", state.progress_seq));
+                            if state.pending_server_reqs.len() >= 128 {
+                                state
+                                    .pending_server_reqs
+                                    .retain(|_, k| *k == ServerRequestKind::RegisterCapability);
+                            }
+                            state
+                                .pending_server_reqs
+                                .insert(req_id.clone(), ServerRequestKind::InlayHintRefresh);
+                            let _ = connection.sender.send(Message::Request(Request::new(
+                                req_id,
+                                "workspace/inlayHint/refresh".to_owned(),
+                                Value::Null,
+                            )));
+                        }
                         if trigger.reindex && state.manifest_path.is_file() {
                             state.retry_attempt = 0;
                             state.next_retry_at = None;
@@ -1691,17 +2237,31 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                                 state.pending_trailing_reindex = true;
                             }
                         }
-                        if trigger.diagnostics {
-                            state.diag_runner.trigger(diag_tx.clone());
+                        if trigger.diagnostics && state.manifest_path.is_file() {
+                            let _ = state.diag_runner.trigger_with_doc_versions(
+                                diag_tx.clone(),
+                                capture_cargo_diag_doc_versions(&state),
+                            );
                         }
                     }
-                    Message::Response(_) => {}
+                    Message::Response(resp) => {
+                        handle_server_request_response(&mut state, resp);
+                    }
                 }
             }
             recv(resp_rx) -> item => {
-                if let Ok((id, resp)) = item {
-                    active_cancels.remove(&id);
-                    let _ = connection.sender.send(Message::Response(resp));
+                if let Ok(qr) = item {
+                    active_cancels.remove(&qr.id);
+                    let _ = connection.sender.send(Message::Response(qr.resp));
+                    if let Some(msg) = qr.log_notice {
+                        let _ = connection.sender.send(Message::Notification(Notification::new(
+                            "window/logMessage".to_owned(),
+                            json!({
+                                "type": 2,
+                                "message": msg,
+                            }),
+                        )));
+                    }
                 }
             }
             recv(syntax_timer) -> _ => {
@@ -1728,7 +2288,9 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                     // Ignore stale out-of-order completion from an earlier index generation.
                     if done.index_gen == state.index_gen {
                         let retired = handle_index_done(connection, &mut state, done.result);
-                        scheduler.request_worker_trim(retired);
+                        if retired.is_some() {
+                            scheduler.request_worker_trim(retired);
+                        }
                     } else if let Ok(ok) = done.result
                         && let Some(p) = ok.degraded_world_path
                     {
@@ -1744,6 +2306,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
             recv(diag_rx) -> batch => {
                 if let Ok(batch) = batch
                     && batch.generation >= state.last_diag_gen
+                    && batch.generation >= state.diag_runner.latest_requested_generation()
                 {
                     handle_cargo_diagnostics_batch(connection, &mut state, batch);
                 }
@@ -1770,6 +2333,7 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                     for doc in state.docs.values_mut() {
                         if !doc.is_dirty {
                             doc.parsed = None;
+                            doc.line_index = None;
                         }
                     }
                     state.docs.shrink_to_fit();
@@ -1777,14 +2341,24 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
                     Arc::make_mut(&mut state.doc_versions).shrink_to_fit();
                     Arc::make_mut(&mut state.client_versions).shrink_to_fit();
                     state.indexed_file_sigs.shrink_to_fit();
+                    state.observed_disk_changes.clear();
+                    state.observed_disk_changes.shrink_to_fit();
+                    state.watcher_observed_sigs.clear();
+                    state.watcher_observed_sigs.shrink_to_fit();
                     state.full_manifest_snapshot.shrink_to_fit();
                     state.cargo_diags.shrink_to_fit();
+                    state.cargo_diag_doc_versions.shrink_to_fit();
                     state.diag_uris.shrink_to_fit();
                     Arc::make_mut(&mut state.stale_disk_files).shrink_to_fit();
                     Arc::make_mut(&mut state.stale_crate_dirs).shrink_to_fit();
                     Arc::make_mut(&mut state.compiler_quick_fixes).shrink_to_fit();
-                    if !state.docs.values().any(|d| d.is_dirty) && !state.dirty_overlay.is_empty() {
+                    if !state.docs.values().any(|d| d.is_dirty)
+                        && (!state.dirty_overlay.is_empty()
+                            || !state.dirty_docs_snapshot.is_empty())
+                    {
                         state.dirty_overlay = Arc::new(DirtyOverlay::new());
+                        state.dirty_docs_snapshot = Arc::new(Vec::new());
+                        state.overlay_gen = state.overlay_gen.wrapping_add(1);
                         state.dirty_overlay_stale = false;
                     }
                     scheduler.request_purge(state.engine.as_ref().map(Arc::clone));
@@ -1796,8 +2370,8 @@ pub fn run_with_connection(connection: &Connection, config: LspConfig) -> io::Re
         }
     }
 
-    for flag in active_cancels.values() {
-        flag.store(true, Ordering::Relaxed);
+    for entry in active_cancels.values() {
+        entry.flag.store(true, Ordering::Relaxed);
     }
     scheduler.close();
     let _ = query_worker.join();

@@ -117,15 +117,21 @@ fn document_symbol_works_when_engine_is_none() {
     open_texts.insert(canonical_key(&open_path), Arc::from(open_src));
     let snap = QuerySnapshot {
         ws_root: Arc::new(dir.clone()),
+        world_path: Arc::new(PathBuf::new()),
+        world_file_sig: None,
+        cargo_cfg: Arc::new(CargoConfig::default()),
         engine: None,
         world_gen: 1,
         overlay_gen: 1,
         inlay_hints_enabled: true,
         inlay_parameter_names: false,
         outline_active_only: true,
+        max_references: DEFAULT_MAX_REFERENCES,
+        max_incoming_calls: DEFAULT_MAX_INCOMING_CALLS,
         client_caps: ClientCaps::default(),
         active_cfg: Arc::new(CfgOptions::host_fallback()),
         dirty_overlay: Arc::new(DirtyOverlay::new()),
+        pending_dirty_docs: Arc::new(Vec::new()),
         open_texts: Arc::new(open_texts),
         doc_versions: Arc::new(FxHashMap::default()),
         client_versions: Arc::new(FxHashMap::default()),
@@ -190,15 +196,21 @@ fn call_hierarchy_item_clamps_selection_range_on_short_and_zero_len_defs() {
 
     let snap = QuerySnapshot {
         ws_root: Arc::new(dir.clone()),
+        world_path: Arc::new(PathBuf::new()),
+        world_file_sig: None,
+        cargo_cfg: Arc::new(CargoConfig::default()),
         engine: None,
         world_gen: 1,
         overlay_gen: 1,
         inlay_hints_enabled: true,
         inlay_parameter_names: false,
         outline_active_only: true,
+        max_references: DEFAULT_MAX_REFERENCES,
+        max_incoming_calls: DEFAULT_MAX_INCOMING_CALLS,
         client_caps: ClientCaps::default(),
         active_cfg: Arc::new(CfgOptions::host_fallback()),
         dirty_overlay: Arc::new(DirtyOverlay::new()),
+        pending_dirty_docs: Arc::new(Vec::new()),
         open_texts: Arc::new(FxHashMap::default()),
         doc_versions: Arc::new(FxHashMap::default()),
         client_versions: Arc::new(FxHashMap::default()),
@@ -313,15 +325,21 @@ fn priority_scheduler_orders_tiers_sets_preempt_flag_and_supersedes_edited_uri()
         let cancel = Arc::new(AtomicBool::new(false));
         let snap = QuerySnapshot {
             ws_root: Arc::new(PathBuf::new()),
+            world_path: Arc::new(PathBuf::new()),
+            world_file_sig: None,
+            cargo_cfg: Arc::new(CargoConfig::default()),
             engine: None,
             world_gen: 1,
             overlay_gen: 1,
             inlay_hints_enabled: true,
             inlay_parameter_names: false,
             outline_active_only: true,
+            max_references: DEFAULT_MAX_REFERENCES,
+            max_incoming_calls: DEFAULT_MAX_INCOMING_CALLS,
             client_caps: ClientCaps::default(),
             active_cfg: Arc::new(CfgOptions::host_fallback()),
             dirty_overlay: Arc::new(DirtyOverlay::new()),
+            pending_dirty_docs: Arc::new(Vec::new()),
             open_texts: Arc::new(FxHashMap::default()),
             doc_versions: Arc::new(FxHashMap::default()),
             client_versions: Arc::new(FxHashMap::default()),
@@ -340,40 +358,42 @@ fn priority_scheduler_orders_tiers_sets_preempt_flag_and_supersedes_edited_uri()
     };
 
     let (bg, _) = mk_job(1, "callHierarchy/incomingCalls", Some("file:///a.rs"));
-    let (norm, norm_cancel) = mk_job(2, "textDocument/inlayHint", Some("file:///a.rs"));
+    let (norm_stale, norm_cancel) = mk_job(2, "textDocument/inlayHint", Some("file:///a.rs"));
+    let (norm_keep, norm_keep_cancel) =
+        mk_job(5, "textDocument/documentSymbol", Some("file:///a.rs"));
     let (hi_def, def_cancel) = mk_job(3, "textDocument/definition", Some("file:///a.rs"));
     let (hi_hov, hov_cancel) = mk_job(4, "textDocument/hover", Some("file:///a.rs"));
 
     sched.try_push(bg).unwrap();
     assert!(!sched.high_pending.load(Ordering::Acquire));
-    sched.try_push(norm).unwrap();
+    sched.try_push(norm_stale).unwrap();
+    sched.try_push(norm_keep).unwrap();
     assert!(!sched.high_pending.load(Ordering::Acquire));
     sched.try_push(hi_def).unwrap();
     assert!(sched.high_pending.load(Ordering::Acquire));
     sched.try_push(hi_hov).unwrap();
 
-    // Editing `file:///a.rs` cancels queued hover & inlayHint, NOT definition!
-    sched.cancel_stale_for_uri("file:///a.rs");
+    // Editing `file:///a.rs` cancels AND immediately evicts queued hover & inlayHint, NOT definition or documentSymbol!
+    let evicted = sched.cancel_stale_for_uri("file:///a.rs");
     assert!(hov_cancel.load(Ordering::Relaxed));
     assert!(norm_cancel.load(Ordering::Relaxed));
     assert!(!def_cancel.load(Ordering::Relaxed));
+    assert!(!norm_keep_cancel.load(Ordering::Relaxed));
+    assert_eq!(evicted.len(), 2);
+    assert!(evicted.contains(&RequestId::from(4)));
+    assert!(evicted.contains(&RequestId::from(2)));
 
     // High jobs pop before paused background, Normal, and queued Background!
     match sched.pop_next(true) {
         NextWork::Run(j) => assert_eq!(j.req.id, RequestId::from(3)),
         _ => panic!("expected High definition first"),
     }
-    assert!(sched.high_pending.load(Ordering::Acquire));
-    match sched.pop_next(true) {
-        NextWork::Run(j) => assert_eq!(j.req.id, RequestId::from(4)),
-        _ => panic!("expected High hover second"),
-    }
     assert!(!sched.high_pending.load(Ordering::Acquire));
     // Once High is drained, paused background resumes immediately before new queued work!
     assert!(matches!(sched.pop_next(true), NextWork::ResumePausedBg));
     // Without a paused background job, Normal pops before Background!
     match sched.pop_next(false) {
-        NextWork::Run(j) => assert_eq!(j.req.id, RequestId::from(2)),
+        NextWork::Run(j) => assert_eq!(j.req.id, RequestId::from(5)),
         _ => panic!("expected Normal before Background"),
     }
     match sched.pop_next(false) {
@@ -493,6 +513,9 @@ fn build_query_snapshot_shares_unchanged_dirty_files_and_handles_close_reopen() 
         shards_dir: dir.join("shards"),
         include_std: false,
         allow_proc_macros: false,
+        diagnostics_forced_off: false,
+        syntax_diagnostics_forced_off: false,
+        proc_macros_forced_off: false,
         init_cargo_cfg: cargo_cfg.clone(),
         cargo_cfg,
         threads: 2,
@@ -500,10 +523,16 @@ fn build_query_snapshot_shares_unchanged_dirty_files_and_handles_close_reopen() 
         inlay_hints_enabled: true,
         inlay_parameter_names: true,
         outline_active_only: false,
+        max_references: DEFAULT_MAX_REFERENCES,
+        max_incoming_calls: DEFAULT_MAX_INCOMING_CALLS,
         client_caps: ClientCaps::default(),
+        work_done_progress_active: true,
+        watch_registration_failed: false,
+        pending_server_reqs: FxHashMap::default(),
         active_cfg,
         engine: Some(engine),
         engine_state: EngineState::Full,
+        non_ws_crate_dirs: FxHashSet::default(),
         full_manifest_snapshot: Vec::new(),
         active_degraded_world: None,
         index_gen: 0,
@@ -522,12 +551,16 @@ fn build_query_snapshot_shares_unchanged_dirty_files_and_handles_close_reopen() 
         doc_versions: Arc::new(FxHashMap::default()),
         client_versions: Arc::new(FxHashMap::default()),
         dirty_overlay: Arc::new(DirtyOverlay::new()),
+        dirty_docs_snapshot: Arc::new(Vec::new()),
         dirty_overlay_stale: false,
         indexed_file_sigs: FxHashMap::default(),
+        observed_disk_changes: FxHashMap::default(),
+        watcher_observed_sigs: FxHashMap::default(),
         stale_disk_files: Arc::new(FxHashSet::default()),
         stale_crate_dirs: Arc::new(Vec::new()),
         diag_uris: FxHashSet::default(),
         cargo_diags: FxHashMap::default(),
+        cargo_diag_doc_versions: FxHashMap::default(),
         syntax_diags: FxHashMap::default(),
         compiler_quick_fixes: Arc::new(FxHashMap::default()),
         syntax_diagnostics_enabled: true,
@@ -553,6 +586,7 @@ fn build_query_snapshot_shares_unchanged_dirty_files_and_handles_close_reopen() 
                 text: arc,
                 is_dirty: true,
                 parsed: None,
+                line_index: None,
             },
         );
         state.dirty_overlay_stale = true;
@@ -696,6 +730,1925 @@ pub fn extra_fn() {}
     assert_eq!(
         before, after,
         "outline of unchanged unsaved file must not drift after idle reclaim"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn make_test_server_state(
+    ws: &Path,
+    world_path: &Path,
+    shards: &Path,
+    engine: Option<Arc<NavEngine>>,
+    client_caps: ClientCaps,
+) -> ServerState {
+    let cargo_cfg = CargoConfig::default();
+    let active_cfg = build_in_process_cfg(&cargo_cfg);
+    let non_ws_crate_dirs = engine
+        .as_deref()
+        .map(|e| non_workspace_crate_dirs(e.world()))
+        .unwrap_or_default();
+    let engine_state = if engine.is_some() {
+        EngineState::Full
+    } else {
+        EngineState::None
+    };
+    ServerState {
+        ws_root: Arc::new(ws.to_path_buf()),
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.to_path_buf(),
+        shards_dir: shards.to_path_buf(),
+        include_std: false,
+        allow_proc_macros: false,
+        diagnostics_forced_off: false,
+        syntax_diagnostics_forced_off: false,
+        proc_macros_forced_off: false,
+        init_cargo_cfg: cargo_cfg.clone(),
+        cargo_cfg: cargo_cfg.clone(),
+        threads: 2,
+        isolate_indexer: false,
+        inlay_hints_enabled: true,
+        inlay_parameter_names: true,
+        outline_active_only: true,
+        max_references: DEFAULT_MAX_REFERENCES,
+        max_incoming_calls: DEFAULT_MAX_INCOMING_CALLS,
+        client_caps,
+        work_done_progress_active: client_caps.work_done_progress,
+        watch_registration_failed: false,
+        pending_server_reqs: FxHashMap::default(),
+        active_cfg,
+        engine,
+        engine_state,
+        non_ws_crate_dirs,
+        full_manifest_snapshot: Vec::new(),
+        active_degraded_world: None,
+        index_gen: 0,
+        retry_attempt: 0,
+        next_retry_at: None,
+        last_error_notice_key: None,
+        world_file_sig: world_file_sig(world_path),
+        rejected_world_sig: None,
+        world_cfg_checked_sig: None,
+        world_gen: 1,
+        overlay_gen: 1,
+        next_doc_version: 1,
+        docs: FxHashMap::default(),
+        uri_to_key: FxHashMap::default(),
+        open_texts: Arc::new(FxHashMap::default()),
+        doc_versions: Arc::new(FxHashMap::default()),
+        client_versions: Arc::new(FxHashMap::default()),
+        dirty_overlay: Arc::new(DirtyOverlay::new()),
+        dirty_docs_snapshot: Arc::new(Vec::new()),
+        dirty_overlay_stale: false,
+        indexed_file_sigs: FxHashMap::default(),
+        observed_disk_changes: FxHashMap::default(),
+        watcher_observed_sigs: FxHashMap::default(),
+        stale_disk_files: Arc::new(FxHashSet::default()),
+        stale_crate_dirs: Arc::new(Vec::new()),
+        diag_uris: FxHashSet::default(),
+        cargo_diags: FxHashMap::default(),
+        cargo_diag_doc_versions: FxHashMap::default(),
+        syntax_diags: FxHashMap::default(),
+        compiler_quick_fixes: Arc::new(FxHashMap::default()),
+        syntax_diagnostics_enabled: true,
+        syntax_rt: SyntaxDiagRuntime::default(),
+        last_diag_gen: 0,
+        diag_runner: DiagnosticsRunner::with_command_and_config(
+            ws.to_path_buf(),
+            false,
+            "check",
+            cargo_cfg,
+        ),
+        indexing_in_flight: false,
+        pending_trailing_reindex: false,
+        last_activity: Instant::now(),
+        idle_purged: false,
+        progress_seq: 0,
+    }
+}
+
+#[test]
+fn await_dot_completion_resolve_passes_identity_and_loads_docs_and_detail() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-await-resolve-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"await_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    let disk_src = concat!(
+        "pub mod extra {\n",
+        "    pub struct RemoteItem;\n",
+        "}\n",
+        "pub struct Client;\n",
+        "impl Client {\n",
+        "    /// Execute the async request.\n",
+        "    pub fn foo(&self) -> u32 { 7 }\n",
+        "}\n",
+        "pub async fn fetch_client() -> Client { Client }\n",
+        "pub async fn demo() {\n",
+        "    let _ = fetch_client().await.foo();\n",
+        "}\n",
+    );
+    fs::write(&lib_rs, disk_src).unwrap();
+
+    rsym_index::index_workspace(&rsym_index::IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+        threads: 2,
+    })
+    .unwrap();
+
+    let engine = Arc::new(NavEngine::open(&world_path).unwrap());
+    let caps = ClientCaps {
+        completion_doc_markdown: true,
+        hover_markdown: false,
+        ..Default::default()
+    };
+    let mut state = make_test_server_state(&ws, &world_path, &shards, Some(engine), caps);
+    let lib_uri = path_to_uri(&lib_rs).unwrap();
+
+    // Open dirty buffer with `fetch_client().` so dot-completion proposes `await.foo`!
+    let dirty_src = disk_src.replace("fetch_client().await.foo();", "fetch_client().");
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri, "version": 1, "text": dirty_src } }),
+        ),
+    );
+    let snap = build_query_snapshot(&mut state);
+    let cancel = AtomicBool::new(false);
+    let mut cache = EphemeralLineCache::with_open_texts(Arc::clone(&snap.open_texts));
+
+    // Line 10: `    let _ = fetch_client().` -> cursor right after `.` (col 27)
+    let comp = dispatch_request(
+        &snap,
+        "textDocument/completion",
+        json!({ "textDocument": { "uri": lib_uri }, "position": { "line": 10, "character": 27 } }),
+        &mut cache,
+        &cancel,
+    )
+    .expect("completion");
+    let await_foo = comp["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["label"] == "await.foo")
+        .unwrap_or_else(|| panic!("expected `await.foo` item in completion list: {comp}"));
+    assert_eq!(
+        await_foo.pointer("/data/expectedName"),
+        Some(&json!("foo")),
+        "decorated `await.foo` must transmit canonical `expectedName: \"foo\"`: {await_foo}"
+    );
+
+    let resolved = dispatch_request(
+        &snap,
+        "completionItem/resolve",
+        await_foo.clone(),
+        &mut cache,
+        &cancel,
+    )
+    .expect("resolve await.foo");
+    assert!(
+        resolved["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pub fn foo(&self) -> u32"),
+        "await.foo must resolve signature detail: {resolved}"
+    );
+    assert!(
+        resolved
+            .pointer("/documentation/value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("Execute the async request."),
+        "await.foo must resolve doc comment: {resolved}"
+    );
+
+    // Plaintext hover fallback when `hover_markdown == false`!
+    let hov = dispatch_request(
+        &snap,
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": lib_uri }, "position": { "line": 6, "character": 12 } }),
+        &mut cache,
+        &cancel,
+    )
+    .expect("hover");
+    assert_eq!(hov["contents"]["kind"], json!("plaintext"));
+    assert!(
+        !hov["contents"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .contains("```rust"),
+        "plaintext hover must not wrap in markdown code fences: {hov}"
+    );
+
+    // Eager auto-import for minimal clients without `completionItem.resolveSupport` for `additionalTextEdits`!
+    let eager_src = format!("{disk_src}\npub fn use_remote(_r: RemoteIt) {{}}\n");
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": eager_src }]
+            }),
+        ),
+    );
+    let snap2 = build_query_snapshot(&mut state);
+    let mut cache2 = EphemeralLineCache::with_open_texts(Arc::clone(&snap2.open_texts));
+    let eager_line = eager_src.lines().count() as u32 - 1;
+    let eager_col = "pub fn use_remote(_r: RemoteIt".len() as u32;
+    let comp_eager = dispatch_request(
+        &snap2,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": lib_uri },
+            "position": { "line": eager_line, "character": eager_col }
+        }),
+        &mut cache2,
+        &cancel,
+    )
+    .expect("eager completion");
+    let remote = comp_eager["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["label"] == "RemoteItem")
+        .unwrap_or_else(|| panic!("expected RemoteItem candidate: {comp_eager}"));
+    assert!(
+        remote
+            .get("additionalTextEdits")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()),
+        "minimal client without resolveSupport for additionalTextEdits must receive eager auto-import: {remote}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn did_change_configuration_live_updates_and_respects_cli_trust_boundaries() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-didchange-cfg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. ClientCaps::from_init_params negotiates `workDoneProgress` and markdown defaults
+    // (true when omitted; false when explicitly disabled or plaintext-only).
+    let caps_default = ClientCaps::from_init_params(&json!({ "capabilities": {} }));
+    assert!(caps_default.work_done_progress);
+    assert!(caps_default.hover_markdown);
+    assert!(!caps_default.signature_label_offsets);
+    assert!(!caps_default.completion_resolve_additional_edits);
+
+    let caps_plaintext_only = ClientCaps::from_init_params(&json!({
+        "capabilities": {
+            "textDocument": {
+                "hover": { "contentFormat": ["plaintext"] },
+                "completion": { "completionItem": { "documentationFormat": ["plaintext"] } },
+                "signatureHelp": { "signatureInformation": { "documentationFormat": ["plaintext"] } }
+            }
+        }
+    }));
+    assert!(!caps_plaintext_only.hover_markdown);
+    assert!(!caps_plaintext_only.completion_doc_markdown);
+    assert!(!caps_plaintext_only.signature_doc_markdown);
+
+    let caps_explicit_false = ClientCaps::from_init_params(&json!({
+        "capabilities": {
+            "window": { "workDoneProgress": false },
+            "workspace": { "inlayHint": { "refreshSupport": true } },
+            "textDocument": {
+                "hover": { "contentFormat": ["markdown", "plaintext"] },
+                "signatureHelp": { "signatureInformation": { "documentationFormat": ["markdown"], "parameterInformation": { "labelOffsetSupport": true } } },
+                "completion": { "completionItem": { "resolveSupport": { "properties": ["additionalTextEdits"] } } },
+                "inlayHint": { "resolveSupport": { "properties": ["label.location"] } }
+            }
+        }
+    }));
+    assert!(!caps_explicit_false.work_done_progress);
+    assert!(caps_explicit_false.hover_markdown);
+    assert!(caps_explicit_false.signature_label_offsets);
+    assert!(caps_explicit_false.completion_resolve_additional_edits);
+    assert!(caps_explicit_false.inlay_hint_resolve_location);
+    assert!(caps_explicit_false.inlay_hint_refresh_support);
+
+    // 2. Live `workspace/didChangeConfiguration` updates outline, inlay hints, limits, and diagnostics.
+    let mut state = make_test_server_state(
+        &dir,
+        &dir.join(".rsym/world.ridx"),
+        &dir.join("shards"),
+        None,
+        caps_default,
+    );
+    assert!(state.outline_active_only);
+    assert!(state.inlay_hints_enabled);
+    assert_eq!(state.max_references, 200);
+
+    let act1 = handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({
+                "settings": {
+                    "rsym": {
+                        "outline": { "mode": "all" },
+                        "inlayHints": { "enabled": true, "parameterNames": false },
+                        "maxReferences": 500,
+                        "maxIncomingCalls": 250,
+                        "diagnostics": "clippy"
+                    }
+                }
+            }),
+        ),
+    );
+    assert!(!state.outline_active_only);
+    assert!(!state.inlay_parameter_names);
+    assert!(act1.refresh_inlay_hints);
+    assert_eq!(state.max_references, 500);
+    assert_eq!(state.max_incoming_calls, 250);
+    assert!(state.diag_runner.is_enabled());
+    assert_eq!(state.diag_runner.check_cmd(), "clippy");
+    assert!(act1.diagnostics);
+
+    // Turning diagnostics off clears cached cargo diagnostics and requests republish.
+    state
+        .cargo_diags
+        .insert("file:///demo.rs".to_owned(), Vec::new());
+    let act2 = handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({ "settings": { "diagnostics": false, "outlineMode": "active" } }),
+        ),
+    );
+    assert!(state.outline_active_only);
+    assert!(!state.diag_runner.is_enabled());
+    assert!(
+        act2.republish_diag_uris
+            .contains(&"file:///demo.rs".to_owned())
+    );
+
+    // Hard CLI `--no-diagnostics` override cannot be re-enabled via live configuration update!
+    state.diagnostics_forced_off = true;
+    let act3 = handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({ "settings": { "diagnostics": true } }),
+        ),
+    );
+    assert!(!state.diag_runner.is_enabled());
+    assert!(!act3.diagnostics);
+
+    // Client rejecting `window/workDoneProgress/create` disables progress cleanly.
+    let prog_id = RequestId::from("rsym-prog-1".to_owned());
+    state
+        .pending_server_reqs
+        .insert(prog_id.clone(), ServerRequestKind::WorkDoneProgressCreate);
+    assert!(state.work_done_progress_active);
+    handle_server_request_response(
+        &mut state,
+        Response::new_err(prog_id, -32601, "Method not found".to_owned()),
+    );
+    assert!(!state.work_done_progress_active);
+    assert!(state.pending_server_reqs.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inlay_hint_resolve_scoped_per_uri_survives_unrelated_file_edit() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-inlay-scope-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"inlay_scope\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    let a_rs = ws.join("src/a.rs");
+    let b_rs = ws.join("src/b.rs");
+    fs::write(&lib_rs, "pub mod a;\npub mod b;\npub struct Point { pub x: i32 }\nimpl Point { pub fn new() -> Self { Self { x: 1 } } }\n").unwrap();
+    let a_src =
+        "use crate::Point;\npub fn run_a() {\n    let p = Point::new();\n    let _ = p.x;\n}\n";
+    let b_src = "pub fn run_b() -> u32 { 1 }\n";
+    fs::write(&a_rs, a_src).unwrap();
+    fs::write(&b_rs, b_src).unwrap();
+
+    rsym_index::index_workspace(&rsym_index::IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+        threads: 2,
+    })
+    .unwrap();
+
+    let engine = Arc::new(NavEngine::open(&world_path).unwrap());
+
+    // 1. Without `inlay_hint_resolve_location`, `data` is omitted.
+    let mut state_no_loc = make_test_server_state(
+        &ws,
+        &world_path,
+        &shards,
+        Some(Arc::clone(&engine)),
+        ClientCaps::default(),
+    );
+    let a_uri = path_to_uri(&a_rs).unwrap();
+    let b_uri = path_to_uri(&b_rs).unwrap();
+    let snap_no_loc = build_query_snapshot(&mut state_no_loc);
+    let cancel = AtomicBool::new(false);
+    let mut cache0 = EphemeralLineCache::new();
+    let hints_no_loc = dispatch_request(
+        &snap_no_loc,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": a_uri },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 5, "character": 0 } }
+        }),
+        &mut cache0,
+        &cancel,
+    )
+    .expect("inlayHint without resolve loc");
+    assert!(
+        hints_no_loc
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h.get("data").is_none()),
+        "must not attach resolve data when client did not negotiate label.location: {hints_no_loc}"
+    );
+
+    // 2. With `inlay_hint_resolve_location == true`, editing UNRELATED file B bumps global
+    //    `overlay_gen` but MUST NOT invalidate resolving hints emitted for file A!
+    let caps = ClientCaps {
+        inlay_hint_resolve_location: true,
+        ..Default::default()
+    };
+    let mut state = make_test_server_state(&ws, &world_path, &shards, Some(engine), caps);
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": a_uri, "version": 1, "text": a_src } }),
+        ),
+    );
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": b_uri, "version": 1, "text": b_src } }),
+        ),
+    );
+    let snap1 = build_query_snapshot(&mut state);
+    let mut cache1 = EphemeralLineCache::with_open_texts(Arc::clone(&snap1.open_texts));
+    let hints_a = dispatch_request(
+        &snap1,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": a_uri },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 5, "character": 0 } }
+        }),
+        &mut cache1,
+        &cancel,
+    )
+    .expect("inlayHint a.rs");
+    let point_hint = hints_a
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["label"] == ": Point")
+        .expect("type hint `: Point`")
+        .clone();
+
+    // Edit unrelated `src/b.rs`!
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": b_uri, "version": 2 },
+                "contentChanges": [{ "text": "pub fn run_b() -> u32 { 42 }\n" }]
+            }),
+        ),
+    );
+    let snap2 = build_query_snapshot(&mut state);
+    assert_ne!(snap1.overlay_gen, snap2.overlay_gen);
+    let mut cache2 = EphemeralLineCache::with_open_texts(Arc::clone(&snap2.open_texts));
+    let resolved_after_b = dispatch_request(
+        &snap2,
+        "inlayHint/resolve",
+        point_hint.clone(),
+        &mut cache2,
+        &cancel,
+    )
+    .expect("inlayHint/resolve after unrelated edit");
+    assert!(
+        resolved_after_b["label"]
+            .as_array()
+            .is_some_and(|parts| parts
+                .iter()
+                .any(|p| p["value"] == "Point" && p["location"].is_object())),
+        "editing unrelated file B must NOT invalidate resolving hints in file A: {resolved_after_b}"
+    );
+
+    // Editing `src/a.rs` itself MUST invalidate the old hint from `src/a.rs`!
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": a_uri, "version": 2 },
+                "contentChanges": [{ "text": "pub fn run_a() {}\n" }]
+            }),
+        ),
+    );
+    let snap3 = build_query_snapshot(&mut state);
+    let mut cache3 = EphemeralLineCache::with_open_texts(Arc::clone(&snap3.open_texts));
+    let resolved_after_a = dispatch_request(
+        &snap3,
+        "inlayHint/resolve",
+        point_hint,
+        &mut cache3,
+        &cancel,
+    )
+    .expect("inlayHint/resolve after editing file A");
+    assert!(
+        resolved_after_a["label"].is_string(),
+        "editing file A itself must reject stale hint resolve: {resolved_after_a}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_and_watcher_coalescing_preserves_create_delete_manifest_and_reuses_identical_world() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-save-coalesce-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let manifest = ws.join("Cargo.toml");
+    let lib_rs = ws.join("src/lib.rs");
+    fs::write(
+        &manifest,
+        "[package]\nname = \"coal_ws\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_rs, "pub fn one() -> u32 { 1 }\n").unwrap();
+
+    rsym_index::index_workspace(&rsym_index::IndexOptions {
+        manifest_path: manifest.clone(),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+        threads: 2,
+    })
+    .unwrap();
+
+    let engine = Arc::new(NavEngine::open(&world_path).unwrap());
+    let mut state = make_test_server_state(
+        &ws,
+        &world_path,
+        &shards,
+        Some(Arc::clone(&engine)),
+        ClientCaps::default(),
+    );
+    refresh_freshness_from_stamp(&mut state);
+    let lib_uri = path_to_uri(&lib_rs).unwrap();
+    let manifest_uri = path_to_uri(&manifest).unwrap();
+
+    // 1. Modify `src/lib.rs` on disk, send `didSave` -> triggers reindex + diagnostics.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&lib_rs, "pub fn one() -> u32 { 2 }\n").unwrap();
+    let act_save = handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didSave".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri } }),
+        ),
+    );
+    assert!(act_save.reindex && act_save.diagnostics);
+
+    // 2. Duplicate watcher echo (`type: 2`, Changed) for the exact same `(path, mtime, len)` -> COALESCED!
+    let act_echo = handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeWatchedFiles".to_owned(),
+            json!({ "changes": [{ "uri": lib_uri, "type": 2 }] }),
+        ),
+    );
+    assert!(
+        !act_echo.reindex && !act_echo.diagnostics,
+        "watcher echo with identical signature must coalesce after didSave"
+    );
+
+    // 3. Create (`type: 1`), Delete (`type: 3`), and Manifest (`Cargo.toml`) are STRICTLY preserved!
+    let act_create = handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeWatchedFiles".to_owned(),
+            json!({ "changes": [{ "uri": lib_uri, "type": 1 }] }),
+        ),
+    );
+    assert!(act_create.reindex);
+    let act_delete = handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeWatchedFiles".to_owned(),
+            json!({ "changes": [{ "uri": lib_uri, "type": 3 }] }),
+        ),
+    );
+    assert!(act_delete.reindex);
+    let act_manifest = handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeWatchedFiles".to_owned(),
+            json!({ "changes": [{ "uri": manifest_uri, "type": 2 }] }),
+        ),
+    );
+    assert!(act_manifest.reindex);
+
+    // 4. `handle_index_done` with an identical world checksum skips unconditional engine swap
+    //    and preserves `world_gen` and dirty document overlays!
+    let (srv_conn, _cli_conn) = Connection::memory();
+    let dirty_key = canonical_key(&lib_rs);
+    let dirty_text: Arc<str> = Arc::from("pub fn unsaved_edit() {}\n");
+    let parsed_of = engine.parse_overlay_file(&lib_rs, Arc::clone(&dirty_text));
+    state.docs.insert(
+        dirty_key,
+        OpenDocument {
+            uri: lib_uri.clone(),
+            path: lib_rs.clone(),
+            text: dirty_text,
+            is_dirty: true,
+            parsed: parsed_of,
+            line_index: None,
+        },
+    );
+    let gen_before = state.world_gen;
+    let same_eng = Arc::new(NavEngine::open(&world_path).unwrap());
+    let retired = handle_index_done(
+        &srv_conn,
+        &mut state,
+        Ok(IndexSuccess {
+            engine: same_eng,
+            world_sig: world_file_sig(&world_path),
+            completeness: IndexCompleteness::Full,
+            degraded_world_path: None,
+            degraded_reason: None,
+            error_category: None,
+            ws_manifest_snapshot: Vec::new(),
+            verified_file_sigs: None,
+            summary_msg: "Up to date".to_owned(),
+        }),
+    );
+    assert!(
+        retired.is_none(),
+        "no-op refresh must not replace active engine"
+    );
+    assert_eq!(
+        state.world_gen, gen_before,
+        "no-op refresh must NOT bump world_gen"
+    );
+    assert!(
+        state
+            .docs
+            .get(&canonical_key(&lib_rs))
+            .unwrap()
+            .parsed
+            .is_some(),
+        "no-op refresh must NOT wipe cached dirty overlay"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_stale_for_uri_evicts_queued_jobs_preventing_queue_saturation() {
+    let sched = QueryScheduler::new();
+    let mk_hover = |id: i32, uri: &str| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let snap = QuerySnapshot {
+            ws_root: Arc::new(PathBuf::new()),
+            world_path: Arc::new(PathBuf::new()),
+            world_file_sig: None,
+            cargo_cfg: Arc::new(CargoConfig::default()),
+            engine: None,
+            world_gen: 1,
+            overlay_gen: 1,
+            inlay_hints_enabled: true,
+            inlay_parameter_names: false,
+            outline_active_only: true,
+            max_references: DEFAULT_MAX_REFERENCES,
+            max_incoming_calls: DEFAULT_MAX_INCOMING_CALLS,
+            client_caps: ClientCaps::default(),
+            active_cfg: Arc::new(CfgOptions::host_fallback()),
+            dirty_overlay: Arc::new(DirtyOverlay::new()),
+            pending_dirty_docs: Arc::new(Vec::new()),
+            open_texts: Arc::new(FxHashMap::default()),
+            doc_versions: Arc::new(FxHashMap::default()),
+            client_versions: Arc::new(FxHashMap::default()),
+            compiler_quick_fixes: Arc::new(FxHashMap::default()),
+            stale_disk_files: Arc::new(FxHashSet::default()),
+            stale_crate_dirs: Arc::new(Vec::new()),
+        };
+        QueryJob {
+            req: Request::new(
+                RequestId::from(id),
+                "textDocument/hover".to_owned(),
+                Value::Null,
+            ),
+            snapshot: snap,
+            cancel,
+            priority: QueryPriority::High,
+            doc_uri: Some(uri.to_owned()),
+        }
+    };
+
+    // Fill queue to exact 128-job cap; 129th must fail with "queue full".
+    for i in 0..MAX_QUEUED_JOBS as i32 {
+        sched.try_push(mk_hover(i, "file:///burst.rs")).unwrap();
+    }
+    assert!(sched.try_push(mk_hover(999, "file:///burst.rs")).is_err());
+
+    // Edit `file:///burst.rs` -> immediately evicts ALL 128 queued hover jobs and frees capacity!
+    let evicted = sched.cancel_stale_for_uri("file:///burst.rs");
+    assert_eq!(evicted.len(), MAX_QUEUED_JOBS);
+    assert!(!sched.high_pending.load(Ordering::Acquire));
+
+    // Pushing another full batch succeeds immediately without saturation!
+    for i in 1000..(1000 + MAX_QUEUED_JOBS as i32) {
+        sched.try_push(mk_hover(i, "file:///burst.rs")).unwrap();
+    }
+    // Single explicit `$/cancelRequest` eviction removes exact job once.
+    assert!(sched.cancel_queued_by_id(&RequestId::from(1005)));
+    assert!(!sched.cancel_queued_by_id(&RequestId::from(1005)));
+}
+
+#[test]
+fn lightweight_snapshot_defers_overlay_parse_to_worker_cache_and_skips_when_canceled() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-worker-ov-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"w_ov\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    let a_rs = ws.join("src/a.rs");
+    let b_rs = ws.join("src/b.rs");
+    fs::write(&lib_rs, "pub mod a;\npub mod b;\n").unwrap();
+    fs::write(&a_rs, "pub fn a0() {}\n").unwrap();
+    fs::write(&b_rs, "pub fn b0() {}\n").unwrap();
+
+    rsym_index::index_workspace(&rsym_index::IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+        threads: 2,
+    })
+    .unwrap();
+
+    let engine = Arc::new(NavEngine::open(&world_path).unwrap());
+    let mut state = make_test_server_state(
+        &ws,
+        &world_path,
+        &shards,
+        Some(engine),
+        ClientCaps::default(),
+    );
+    let a_uri = path_to_uri(&a_rs).unwrap();
+    let b_uri = path_to_uri(&b_rs).unwrap();
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": a_uri, "version": 1, "text": "pub fn a1() {}\n" } }),
+        ),
+    );
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": b_uri, "version": 1, "text": "pub fn b1() {}\n" } }),
+        ),
+    );
+
+    // Main loop snapshot does ZERO overlay parsing!
+    let mut snap1 = build_lightweight_query_snapshot(&mut state);
+    assert!(snap1.dirty_overlay.is_empty());
+    assert_eq!(snap1.pending_dirty_docs.len(), 2);
+    assert!(state.docs.values().all(|d| d.parsed.is_none()));
+
+    // Canceled worker job skips parsing entirely!
+    let mut wcache = WorkerOverlayCache::default();
+    let canceled = AtomicBool::new(true);
+    wcache.materialize(&mut snap1, &canceled);
+    assert!(snap1.dirty_overlay.is_empty());
+
+    // Uncanceled worker job parses and caches both dirty overlays!
+    let active = AtomicBool::new(false);
+    wcache.materialize(&mut snap1, &active);
+    let b1 = Arc::clone(snap1.dirty_overlay.find_by_path(&b_rs).unwrap());
+    assert_eq!(
+        snap1.dirty_overlay.find_by_path(&a_rs).unwrap().defs[0].name,
+        "a1"
+    );
+
+    // Edit only `a.rs` -> worker cache reuses exact `Arc<OverlayFile>` for unchanged `b.rs`!
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": a_uri, "version": 2 },
+                "contentChanges": [{ "text": "pub fn a2() {}\n" }]
+            }),
+        ),
+    );
+    let mut snap2 = build_lightweight_query_snapshot(&mut state);
+    wcache.materialize(&mut snap2, &active);
+    let b2 = snap2.dirty_overlay.find_by_path(&b_rs).unwrap();
+    assert!(Arc::ptr_eq(&b1, b2));
+    assert_eq!(
+        snap2.dirty_overlay.find_by_path(&a_rs).unwrap().defs[0].name,
+        "a2"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_engine_for_published_report_rejects_mismatched_gen_metadata() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-pub-gen-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let manifest = ws.join("Cargo.toml");
+    let lib_rs = ws.join("src/lib.rs");
+    fs::write(
+        &manifest,
+        "[package]\nname = \"pub_gen\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_rs, "pub fn v1() {}\n").unwrap();
+
+    let opts = rsym_index::IndexOptions {
+        manifest_path: manifest.clone(),
+        world_path: world_path.clone(),
+        shards_dir: shards,
+        include_std: false,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+        threads: 2,
+    };
+    let rep_a = rsym_index::index_workspace(&opts).unwrap();
+    let sig_a = world_file_sig(&world_path).unwrap();
+
+    // Concurrent writer publishes generation B with a different file & signature.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&lib_rs, "pub fn v1() {}\npub fn v2() -> u32 { 2 }\n").unwrap();
+    let _rep_b = rsym_index::index_workspace(&opts).unwrap();
+    let sig_b = world_file_sig(&world_path).unwrap();
+    assert_ne!(sig_a, sig_b);
+
+    // Calling `open_engine_for_published_report` with stale Generation A's `expected_sig` and
+    // Generation A's `verified_file_sigs` must NEVER attach Gen A's sigs to Gen B!
+    let stale_sigs = vec![(canonical_key(&lib_rs), (1, 1, 1))];
+    let plan_a = rsym_index::VerifiedWorldPlan {
+        host_cfg_raw: rep_a.host_cfg_raw,
+        ws_crate_features: rep_a.ws_crate_features,
+        ws_manifest_snapshot: rep_a.ws_manifest_snapshot.clone(),
+    };
+    let opened = open_engine_for_published_report(
+        &opts,
+        Some(sig_a),
+        Some(plan_a),
+        rep_a.ws_manifest_snapshot,
+        Some(stale_sigs),
+    )
+    .expect("fallback opens verified generation B");
+    assert_eq!(
+        opened.world_sig, sig_b,
+        "must report generation B's actual sig"
+    );
+    assert!(
+        opened.verified_file_sigs.is_none(),
+        "must discard generation A's verified_file_sigs when opening generation B"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn effective_diagnostics_suppresses_stale_cargo_on_dirty_doc_and_logs_truncation() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-stale-diag-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("lib.rs");
+    fs::write(&file, "pub fn a() {}\n").unwrap();
+    let uri = path_to_uri(&file).unwrap();
+    let key = canonical_key(&file);
+
+    let mut state = make_test_server_state(
+        &dir,
+        &dir.join(".rsym/world.ridx"),
+        &dir.join("shards"),
+        None,
+        ClientCaps::default(),
+    );
+    state.cargo_diags.insert(
+        uri.clone(),
+        vec![Diagnostic {
+            range: Range::default(),
+            severity: 1,
+            code: Some("E0308".to_owned()),
+            source: "rustc",
+            message: "stale error".to_owned(),
+            related_information: Vec::new(),
+            data: None,
+        }],
+    );
+    // Clean doc shows Cargo diagnostic.
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": uri, "version": 1, "text": "pub fn a() {}\n" } }),
+        ),
+    );
+    assert_eq!(effective_diagnostics_for_uri(&state, &uri).len(), 1);
+
+    // Editing doc bumps `doc_versions[key]` past `cargo_diag_doc_versions[key]` -> suppresses stale Cargo diag!
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "contentChanges": [{ "text": "pub fn a() -> u32 { 1 }\n" }]
+            }),
+        ),
+    );
+    assert!(
+        effective_diagnostics_for_uri(&state, &uri).is_empty(),
+        "stale Cargo diagnostics must be suppressed once open document changes"
+    );
+    assert!(state.doc_versions.contains_key(&key));
+
+    // Completeness/truncation notice formatting.
+    assert!(
+        format_bg_completeness_notice(
+            "textDocument/references",
+            "maxReferences",
+            200,
+            10,
+            false,
+            &[]
+        )
+        .is_none()
+    );
+    let notice = format_bg_completeness_notice(
+        "textDocument/references",
+        "maxReferences",
+        200,
+        200,
+        true,
+        &["oversized_body".to_owned()],
+    )
+    .expect("truncation notice");
+    assert!(notice.contains("maxReferences") && notice.contains("oversized_body"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_impl_header_spans_handles_comments_raw_strings_and_generics() {
+    let src = concat!(
+        "const S: &str = r#\"impl Fake { fn a() -> Self {} }\"#;\n",
+        "/* outer /* impl Commented { fn b() -> Self {} } */ */\n",
+        "pub struct Foo<const N: usize>;\n",
+        "pub fn plain(_x: Foo<1>) {}\n",
+        "impl<const N: usize> Foo<{ N + 1 }> where [(); 1 > 0]: {\n",
+        "    pub fn make() -> Self { loop {} }\n",
+        "}\n",
+    );
+    let headers = scan_impl_header_spans(src);
+    assert_eq!(
+        headers.len(),
+        1,
+        "must find only the real impl header: {headers:?}"
+    );
+    let (s, e) = headers[0];
+    let header_slice = &src[s as usize..e as usize];
+    assert!(header_slice.starts_with("impl<const N: usize> Foo<{ N + 1 }>"));
+    let plain_foo_off = src.find("Foo<1>").unwrap() as u32;
+    assert!(
+        !(plain_foo_off >= s && plain_foo_off < e),
+        "non-impl-header Foo hit must not match impl header span"
+    );
+
+    // Regression: const-generic `{ 1 < 2 }` BEFORE `for Foo` must NOT corrupt angle depth!
+    let const_cmp_src = concat!(
+        "pub struct Bar<const B: bool>;\n",
+        "pub struct Foo;\n",
+        "impl From<Bar<{ 1 < 2 }>> for Foo {\n",
+        "    fn from(_: Bar<{ 1 < 2 }>) -> Self { Self }\n",
+        "}\n",
+    );
+    let cmp_headers = scan_impl_header_spans(const_cmp_src);
+    assert_eq!(cmp_headers.len(), 1, "headers={cmp_headers:?}");
+    let foo_off = const_cmp_src.find("for Foo").unwrap() as u32 + 4;
+    let cache = FileImplHeaderCache::from_source(const_cmp_src);
+    assert_eq!(
+        cache.enclosing_header_idx(foo_off),
+        Some(0),
+        "for Foo after const-generic `{{ 1 < 2 }}` must be inside impl header"
+    );
+
+    // Regression: nested header intervals `[(0, 100), (10, 20)]` must NOT break early at `(10, 20)`!
+    let nested_cache = FileImplHeaderCache::from_headers(vec![(0, 100), (10, 20)]);
+    assert_eq!(
+        nested_cache.enclosing_header_idx(50),
+        Some(0),
+        "offset 50 inside outer (0, 100) must not be skipped due to shorter inner (10, 20)"
+    );
+}
+
+#[test]
+fn watcher_fast_index_then_didsave_coalesces_and_failure_clears_observed() {
+    let dir = std::env::temp_dir().join(format!(
+        "rsym-lsp-watcher-fast-coalesce-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"wf_ws\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_rs, "pub fn alpha() -> u32 { 1 }\n").unwrap();
+
+    let opts = rsym_index::IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        threads: 2,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+    };
+    rsym_index::index_workspace(&opts).unwrap();
+
+    let engine = Arc::new(NavEngine::open(&world_path).unwrap());
+    let mut state = make_test_server_state(
+        &ws,
+        &world_path,
+        &shards,
+        Some(engine),
+        ClientCaps::default(),
+    );
+    refresh_freshness_from_stamp(&mut state);
+    let lib_uri = path_to_uri(&lib_rs).unwrap();
+    let lib_key = canonical_key_tolerant(&lib_rs);
+
+    // 1. Modify file on disk -> watcher fires FIRST.
+    std::thread::sleep(Duration::from_millis(20));
+    let updated_src = "pub fn alpha() -> u32 { 2 }\n";
+    fs::write(&lib_rs, updated_src).unwrap();
+    let new_sig = stat_file_sig(&lib_key).unwrap();
+    assert!(record_watched_file_changes(
+        &mut state,
+        &[crate::proto::FileEvent {
+            uri: lib_uri.clone(),
+            r#type: 2,
+        }],
+    ));
+
+    // 2. Fast incremental watcher refresh completes BEFORE trailing `didSave` arrives!
+    rsym_index::index_workspace(&opts).unwrap();
+    let new_eng = Arc::new(NavEngine::open(&world_path).unwrap());
+    let (srv_conn, _cli_conn) = Connection::memory();
+    handle_index_done(
+        &srv_conn,
+        &mut state,
+        Ok(IndexSuccess {
+            engine: new_eng,
+            world_sig: world_file_sig(&world_path),
+            completeness: rsym_index::IndexCompleteness::Full,
+            degraded_world_path: None,
+            degraded_reason: None,
+            error_category: None,
+            ws_manifest_snapshot: Vec::new(),
+            verified_file_sigs: Some(vec![(lib_key.clone(), new_sig)]),
+            summary_msg: "Refreshed".to_owned(),
+        }),
+    );
+
+    // 3. Trailing `didSave` for the exact same signature MUST coalesce even though
+    //    `observed_disk_changes` was pruned by `handle_index_done`!
+    let save_action = handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didSave".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri } }),
+        ),
+    );
+    assert!(
+        !save_action.reindex && !save_action.diagnostics,
+        "trailing didSave after completed watcher refresh must coalesce"
+    );
+
+    // 4. Failed index clears `observed_disk_changes` so a retry/subsequent watcher is never suppressed.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&lib_rs, "pub fn alpha() -> u32 { 3 }\n").unwrap();
+    assert!(record_watched_file_changes(
+        &mut state,
+        &[crate::proto::FileEvent {
+            uri: lib_uri.clone(),
+            r#type: 2,
+        }],
+    ));
+    handle_index_done(
+        &srv_conn,
+        &mut state,
+        Err(IndexFailure {
+            category: rsym_index::IndexErrorCategory::Unknown,
+            summary: "transient failure".to_owned(),
+        }),
+    );
+    assert!(
+        record_watched_file_changes(
+            &mut state,
+            &[crate::proto::FileEvent {
+                uri: lib_uri,
+                r#type: 2,
+            }],
+        ),
+        "watcher event after failed index must not be suppressed"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_cargo_diag_doc_versions_excludes_unsaved_dirty_files() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-cargo-dirty-ver-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    let other_rs = ws.join("src/other.rs");
+    fs::write(&lib_rs, "pub fn a() {}\n").unwrap();
+    fs::write(&other_rs, "pub fn b() {}\n").unwrap();
+
+    let mut state = make_test_server_state(&ws, &world_path, &shards, None, ClientCaps::default());
+    let lib_uri = path_to_uri(&lib_rs).unwrap();
+    let other_uri = path_to_uri(&other_rs).unwrap();
+    let lib_key = canonical_key(&lib_rs);
+    let other_key = canonical_key(&other_rs);
+
+    // Open both files, edit `lib.rs` WITHOUT saving, edit + write `other.rs` to disk (saved).
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri, "version": 1, "text": "pub fn a() {}\n" } }),
+        ),
+    );
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": "pub fn a() -> u32 { 1 }\n" }]
+            }),
+        ),
+    );
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": other_uri, "version": 1, "text": "pub fn b() {}\n" } }),
+        ),
+    );
+    let other_v2 = "pub fn b() -> u32 { 2 }\n";
+    fs::write(&other_rs, other_v2).unwrap();
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": other_uri, "version": 2 },
+                "contentChanges": [{ "text": other_v2 }]
+            }),
+        ),
+    );
+
+    let captured = capture_cargo_diag_doc_versions(&state);
+    assert!(
+        !captured.contains_key(&lib_key),
+        "unsaved dirty lib.rs must NOT be captured as analyzed by Cargo"
+    );
+    assert_eq!(
+        captured.get(&other_key),
+        state.doc_versions.get(&other_key),
+        "saved other.rs matching disk MUST be captured"
+    );
+
+    // Simulate Cargo returning disk-v1 error for `lib.rs` + disk-v2 error for `other.rs`.
+    let fake_diag = crate::proto::Diagnostic {
+        range: Range {
+            start: Position {
+                line: 0,
+                character: 0,
+            },
+            end: Position {
+                line: 0,
+                character: 3,
+            },
+        },
+        severity: 1,
+        code: None,
+        source: "rustc",
+        message: "disk err".to_owned(),
+        related_information: Vec::new(),
+        data: None,
+    };
+    state
+        .cargo_diags
+        .insert(lib_uri.clone(), vec![fake_diag.clone()]);
+    state.cargo_diags.insert(other_uri.clone(), vec![fake_diag]);
+    state.cargo_diag_doc_versions = captured;
+
+    assert!(
+        effective_diagnostics_for_uri(&state, &lib_uri).is_empty(),
+        "stale disk Cargo diagnostics must be suppressed on unsaved dirty lib.rs"
+    );
+    assert_eq!(
+        effective_diagnostics_for_uri(&state, &other_uri).len(),
+        1,
+        "fresh Cargo diagnostics must remain visible on saved other.rs"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn worker_overlay_cache_ignores_out_of_order_regression_and_clears_on_clean() {
+    let dir =
+        std::env::temp_dir().join(format!("rsym-lsp-worker-cache-mono-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"wcm_ws\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_rs, "pub fn base() -> u32 { 0 }\n").unwrap();
+    rsym_index::index_workspace(&rsym_index::IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        threads: 2,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+    })
+    .unwrap();
+
+    let engine = Arc::new(NavEngine::open(&world_path).unwrap());
+    let mut state = make_test_server_state(
+        &ws,
+        &world_path,
+        &shards,
+        Some(engine),
+        ClientCaps::default(),
+    );
+    let lib_uri = path_to_uri(&lib_rs).unwrap();
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri, "version": 1, "text": "pub fn base() -> u32 { 0 }\n" } }),
+        ),
+    );
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": "pub fn v1_only() -> u32 { 1 }\n" }]
+            }),
+        ),
+    );
+    let mut snap_old = build_lightweight_query_snapshot(&mut state);
+
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didChange".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri, "version": 3 },
+                "contentChanges": [{ "text": "pub fn v2_newest() -> u32 { 2 }\n" }]
+            }),
+        ),
+    );
+    let mut snap_new = build_lightweight_query_snapshot(&mut state);
+
+    let mut cache = WorkerOverlayCache::default();
+    let cancel = AtomicBool::new(false);
+
+    // 1. Newer high-priority request runs FIRST.
+    cache.materialize(&mut snap_new, &cancel);
+    assert_eq!(cache.files.len(), 1);
+    let cached_v2 = Arc::clone(&cache.files.values().next().unwrap().2);
+
+    // 2. Older background request runs SECOND: must still materialize its own v1 overlay WITHOUT
+    //    clobbering `cache.files` or `cache.last_overlay` for v2!
+    cache.materialize(&mut snap_old, &cancel);
+    assert!(snap_old.dirty_overlay.find_by_path(&lib_rs).is_some());
+    assert!(
+        Arc::ptr_eq(&cache.files.values().next().unwrap().2, &cached_v2),
+        "older snapshot must not clobber newer cached OverlayFile"
+    );
+
+    // 3. Closing the last dirty doc clears `dirty_docs_snapshot` immediately, and the next query
+    //    releases `WorkerOverlayCache.files` & `last_overlay`!
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didClose".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri } }),
+        ),
+    );
+    assert!(
+        state.dirty_docs_snapshot.is_empty(),
+        "didClose of last dirty doc must release dirty_docs_snapshot immediately"
+    );
+    let mut snap_clean = build_lightweight_query_snapshot(&mut state);
+    cache.materialize(&mut snap_clean, &cancel);
+    assert!(
+        cache.files.is_empty() && cache.last_overlay.is_none(),
+        "WorkerOverlayCache must drop stale dirty overlays once dirty set is empty"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn did_change_configuration_string_outline_and_cargo_features_reset_all_features() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-cfg-edge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let mut state = make_test_server_state(&ws, &world_path, &shards, None, ClientCaps::default());
+    // String `"outline": "all"` must work live.
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({ "settings": { "outline": "all" } }),
+        ),
+    );
+    assert!(!state.outline_active_only);
+
+    // Switching cargo.features from `"all"` -> `["feat_a"]` must clear sticky `all_features`!
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({ "settings": { "cargo": { "features": "all" } } }),
+        ),
+    );
+    assert!(state.cargo_cfg.all_features);
+
+    let act = handle_notification(
+        &mut state,
+        Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({ "settings": { "cargo": { "features": ["feat_a"] } } }),
+        ),
+    );
+    assert!(act.reindex);
+    assert!(
+        !state.cargo_cfg.all_features,
+        "explicit feature list must clear previous `features: \"all\"`"
+    );
+    assert_eq!(state.cargo_cfg.features, vec!["feat_a".to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lsp_wire_e2e_truncation_log_live_config_refresh_and_progress_rejection() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-wire-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"wire_ws\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let lib_src = concat!(
+        "pub fn ping() -> u32 { 1 }\n",
+        "#[cfg(feature = \"never_on\")]\n",
+        "pub fn gated_sym() -> u32 { 2 }\n",
+        "pub fn c1() -> u32 { ping() + ping() + ping() + ping() }\n",
+    );
+    fs::write(&lib_rs, lib_src).unwrap();
+
+    rsym_index::index_workspace(&rsym_index::IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        threads: 2,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+    })
+    .unwrap();
+
+    let (srv_conn, cli_conn) = Connection::memory();
+    let cfg = LspConfig {
+        manifest_path: Some(ws.join("Cargo.toml")),
+        world_path: Some(world_path),
+        shards_dir: Some(shards),
+        include_std: false,
+        threads: 2,
+        diagnostics: false,
+        diagnostics_forced_off: true,
+        syntax_diagnostics: false,
+        syntax_diagnostics_forced_off: true,
+        allow_proc_macros: false,
+        proc_macros_forced_off: true,
+        isolate_indexer: false,
+        cargo_cfg: CargoConfig::default(),
+    };
+    let srv_thread = std::thread::spawn(move || run_with_connection(&srv_conn, cfg));
+
+    let root_uri = path_to_uri(&ws).unwrap();
+    let lib_uri = path_to_uri(&lib_rs).unwrap();
+
+    // Initialize with `maxReferences: 2`, `workspace.inlayHint.refreshSupport: true`, and
+    // `window.workDoneProgress: true` (we will explicitly reject `window/workDoneProgress/create`).
+    cli_conn
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(1),
+            "initialize".to_owned(),
+            json!({
+                "rootUri": root_uri,
+                "initializationOptions": { "maxReferences": 2 },
+                "capabilities": {
+                    "window": { "workDoneProgress": true },
+                    "workspace": { "inlayHint": { "refreshSupport": true } }
+                }
+            }),
+        )))
+        .unwrap();
+    let init_resp = cli_conn
+        .receiver
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(matches!(init_resp, Message::Response(r) if r.error.is_none()));
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "initialized".to_owned(),
+            json!({}),
+        )))
+        .unwrap();
+
+    // Wait for `window/workDoneProgress/create` and REJECT it to verify suppression of future progress.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut rejected_prog = false;
+    while Instant::now() < deadline {
+        match cli_conn.receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(Message::Request(req)) if req.method == "window/workDoneProgress/create" => {
+                cli_conn
+                    .sender
+                    .send(Message::Response(Response::new_err(
+                        req.id,
+                        ErrorCode::MethodNotFound as i32,
+                        "progress unsupported".to_owned(),
+                    )))
+                    .unwrap();
+                rejected_prog = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        rejected_prog,
+        "expected initial workDoneProgress/create request"
+    );
+
+    // 1. `textDocument/references` with `maxReferences: 2` on `ping` (4 call sites) -> truncated +
+    //    must emit `window/logMessage` mentioning `maxReferences`!
+    cli_conn
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(2),
+            "textDocument/references".to_owned(),
+            json!({
+                "textDocument": { "uri": lib_uri },
+                "position": { "line": 0, "character": 8 },
+                "context": { "includeDeclaration": false }
+            }),
+        )))
+        .unwrap();
+    let mut saw_refs_resp = false;
+    let mut saw_trunc_log = false;
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 && (!saw_refs_resp || !saw_trunc_log) {
+        match cli_conn.receiver.recv_timeout(Duration::from_millis(300)) {
+            Ok(Message::Response(r)) if r.id == RequestId::from(2) => {
+                let arr = r.result.unwrap();
+                assert_eq!(arr.as_array().unwrap().len(), 2);
+                saw_refs_resp = true;
+            }
+            Ok(Message::Notification(n)) if n.method == "window/logMessage" => {
+                let msg = n.params["message"].as_str().unwrap_or("");
+                if msg.contains("maxReferences") && msg.contains("truncated") {
+                    saw_trunc_log = true;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(saw_refs_resp, "expected references response");
+    assert!(
+        saw_trunc_log,
+        "truncated references MUST emit window/logMessage over the wire"
+    );
+
+    // 2. `workspace/didChangeConfiguration` toggling `outline: "all"` and `inlayHints.parameterNames: true`:
+    //    must emit `workspace/inlayHint/refresh` and expose `gated_sym` in `documentSymbol`!
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "workspace/didChangeConfiguration".to_owned(),
+            json!({
+                "settings": {
+                    "outline": "all",
+                    "inlayHints": { "parameterNames": true }
+                }
+            }),
+        )))
+        .unwrap();
+    cli_conn
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(3),
+            "textDocument/documentSymbol".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri } }),
+        )))
+        .unwrap();
+
+    let mut saw_inlay_refresh = false;
+    let mut saw_gated_sym = false;
+    let deadline3 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline3 && (!saw_inlay_refresh || !saw_gated_sym) {
+        match cli_conn.receiver.recv_timeout(Duration::from_millis(300)) {
+            Ok(Message::Request(req)) if req.method == "workspace/inlayHint/refresh" => {
+                cli_conn
+                    .sender
+                    .send(Message::Response(Response::new_ok(req.id, Value::Null)))
+                    .unwrap();
+                saw_inlay_refresh = true;
+            }
+            Ok(Message::Response(r)) if r.id == RequestId::from(3) => {
+                let syms = r.result.unwrap();
+                saw_gated_sym = syms
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["name"] == "gated_sym");
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_inlay_refresh,
+        "didChangeConfiguration toggling inlayHints must send workspace/inlayHint/refresh"
+    );
+    assert!(
+        saw_gated_sym,
+        "didChangeConfiguration setting outline='all' must immediately reveal cfg-gated symbols"
+    );
+
+    // 3. After progress rejection, a subsequent `didSave` MUST NOT emit `window/workDoneProgress/create`
+    //    or `$/progress`!
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&lib_rs, format!("{lib_src}pub fn extra() -> u32 {{ 3 }}\n")).unwrap();
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "textDocument/didSave".to_owned(),
+            json!({ "textDocument": { "uri": lib_uri } }),
+        )))
+        .unwrap();
+    cli_conn
+        .sender
+        .send(Message::Request(Request::new(
+            RequestId::from(4),
+            "shutdown".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    let mut saw_progress_after_reject = false;
+    let deadline4 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline4 {
+        match cli_conn.receiver.recv_timeout(Duration::from_millis(300)) {
+            Ok(Message::Request(req)) if req.method == "window/workDoneProgress/create" => {
+                saw_progress_after_reject = true;
+            }
+            Ok(Message::Notification(n)) if n.method == "$/progress" => {
+                saw_progress_after_reject = true;
+            }
+            Ok(Message::Response(r)) if r.id == RequestId::from(4) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        !saw_progress_after_reject,
+        "rejected workDoneProgress/create must suppress subsequent progress messages"
+    );
+    cli_conn
+        .sender
+        .send(Message::Notification(Notification::new(
+            "exit".to_owned(),
+            Value::Null,
+        )))
+        .unwrap();
+    let _ = srv_thread.join();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inlay_hint_resolve_handles_overlay_slot_shift_and_rejects_cross_file_collision() {
+    let dir =
+        std::env::temp_dir().join(format!("rsym-lsp-inlay-slot-shift-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    let a_rs = ws.join("src/a.rs");
+    let b_rs = ws.join("src/b.rs");
+    let c_rs = ws.join("src/c.rs");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"slot_ws\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_rs, "pub mod a;\npub mod b;\npub mod c;\n").unwrap();
+    fs::write(
+        &a_rs,
+        "pub fn use_widget() { let w = crate::b::make_widget(); let _ = w; }\n",
+    )
+    .unwrap();
+    fs::write(&b_rs, "pub fn make_widget() -> u32 { 1 }\n").unwrap();
+    fs::write(&c_rs, "pub fn scratch() {}\n").unwrap();
+
+    rsym_index::index_workspace(&rsym_index::IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        threads: 2,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+    })
+    .unwrap();
+
+    let engine = Arc::new(NavEngine::open(&world_path).unwrap());
+    let caps = ClientCaps::from_init_params(&json!({
+        "capabilities": {
+            "textDocument": {
+                "inlayHint": { "resolveSupport": { "properties": ["label.location"] } }
+            }
+        }
+    }));
+    let mut state = make_test_server_state(&ws, &world_path, &shards, Some(engine), caps);
+    let a_uri = path_to_uri(&a_rs).unwrap();
+    let b_uri = path_to_uri(&b_rs).unwrap();
+    let c_uri = path_to_uri(&c_rs).unwrap();
+
+    // Open and dirty `c.rs` FIRST (slot 0), then `b.rs` with overlay `pub fn make_widget(count: u32)`
+    // (slot 1), then `a.rs` calling `b::make_widget(7)` so the parameter inlay hint targets an overlay def!
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": c_uri, "version": 1, "text": "pub fn make_widget(count: u32) -> u32 { count }\n" } }),
+        ),
+    );
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": b_uri, "version": 1, "text": "pub struct Widget;\npub fn make_widget(count: u32) -> Widget { let _ = count; Widget }\n" } }),
+        ),
+    );
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didOpen".to_owned(),
+            json!({ "textDocument": { "uri": a_uri, "version": 1, "text": "pub fn use_widget() {\n    let w = crate::b::make_widget(7);\n    let _ = w;\n}\n" } }),
+        ),
+    );
+
+    let snap1 = build_query_snapshot(&mut state);
+    let cancel = AtomicBool::new(false);
+    let hints_resp = handle_request(
+        &snap1,
+        Request::new(
+            RequestId::from(1),
+            "textDocument/inlayHint".to_owned(),
+            json!({
+                "textDocument": { "uri": a_uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 4, "character": 0 }
+                }
+            }),
+        ),
+        &cancel,
+    );
+    let hints = hints_resp.result.unwrap();
+    let param_hint = hints
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["data"]["targetDefIdx"].is_u64())
+        .cloned()
+        .unwrap_or_else(|| panic!("expected overlay targetDefIdx inlay hint in {hints}"));
+
+    // Close `c.rs` so `b.rs` shifts dense overlay slots from slot 1 -> slot 0 while unedited!
+    handle_notification(
+        &mut state,
+        Notification::new(
+            "textDocument/didClose".to_owned(),
+            json!({ "textDocument": { "uri": c_uri } }),
+        ),
+    );
+    let snap2 = build_query_snapshot(&mut state);
+    let resolved = handle_request(
+        &snap2,
+        Request::new(
+            RequestId::from(2),
+            "inlayHint/resolve".to_owned(),
+            param_hint.clone(),
+        ),
+        &cancel,
+    )
+    .result
+    .unwrap();
+    let parts = resolved["label"]
+        .as_array()
+        .expect("hint must still resolve across unrelated overlay slot shift");
+    let link_uri = parts
+        .iter()
+        .find_map(|p| p.pointer("/location/uri").and_then(Value::as_str))
+        .expect("expected resolved location URI");
+    assert_eq!(
+        canonical_key(&uri_to_path(link_uri).unwrap()),
+        canonical_key(&b_rs),
+        "resolved inlay hint MUST link to b.rs, never another file"
+    );
+
+    // Synthetic cross-file collision: point `targetUri` at `c.rs` while `localDef` points to `b.rs`.
+    let mut forged = param_hint;
+    forged["data"]["targetUri"] = json!(c_uri);
+    forged["data"]["targetDocVersion"] = json!(0);
+    forged["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("targetDefIdx");
+    let rejected = handle_request(
+        &snap2,
+        Request::new(RequestId::from(3), "inlayHint/resolve".to_owned(), forged),
+        &cancel,
+    )
+    .result
+    .unwrap();
+    assert!(
+        rejected["label"].is_string(),
+        "cross-file overlay slot collision MUST be refused: {rejected}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_freshness_from_stamp_ignores_concurrent_generation_b() {
+    let dir = std::env::temp_dir().join(format!("rsym-lsp-stamp-gen-guard-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    let shards = dir.join("shards");
+    let world_path = ws.join(".rsym/world.ridx");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"sg_ws\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_rs, "pub fn gen_a() -> u32 { 1 }\n").unwrap();
+
+    let opts = rsym_index::IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: shards.clone(),
+        include_std: false,
+        threads: 2,
+        allow_proc_macros: false,
+        cargo_cfg: CargoConfig::default(),
+    };
+    rsym_index::index_workspace(&opts).unwrap();
+    let eng_a = Arc::new(NavEngine::open(&world_path).unwrap());
+    let mut state = make_test_server_state(
+        &ws,
+        &world_path,
+        &shards,
+        Some(eng_a),
+        ClientCaps::default(),
+    );
+    refresh_freshness_from_stamp(&mut state);
+    let lib_key = canonical_key_tolerant(&lib_rs);
+    let sig_a_lib = state.indexed_file_sigs.get(&lib_key).copied().unwrap();
+
+    // Concurrent writer publishes Generation B with updated `lib.rs` on disk while `state` still holds Gen A!
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&lib_rs, "pub fn gen_b() -> u32 { 2 }\npub fn extra() {}\n").unwrap();
+    rsym_index::index_workspace(&opts).unwrap();
+    assert_ne!(world_file_sig(&world_path), state.world_file_sig);
+
+    // `refresh_freshness_from_stamp` MUST NOT pair Generation B's stamp sigs onto Generation A's engine!
+    refresh_freshness_from_stamp(&mut state);
+    assert_eq!(
+        state.indexed_file_sigs.get(&lib_key).copied(),
+        Some(sig_a_lib),
+        "Generation B's file signatures must NEVER overwrite Generation A's indexed_file_sigs"
     );
 
     let _ = fs::remove_dir_all(&dir);

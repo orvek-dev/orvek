@@ -195,6 +195,97 @@ pub struct TextDocumentContentChangeEvent {
     pub text: String,
 }
 
+/// Compact `Vec<u32>` UTF-8 line-start byte table maintained incrementally across LSP ranged edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalLineIndex {
+    line_starts: Vec<u32>,
+}
+
+impl IncrementalLineIndex {
+    /// Build a compact line-start table in a single forward scan over `doc`.
+    pub fn new(doc: &str) -> Self {
+        let bytes = doc.as_bytes();
+        let mut line_starts = Vec::with_capacity(bytes.len() / 32 + 16);
+        line_starts.push(0);
+        let mut off = 0usize;
+        while let Some(rel) = bytes[off..].iter().position(|&b| b == b'\n') {
+            off += rel + 1;
+            line_starts.push(off as u32);
+        }
+        Self { line_starts }
+    }
+
+    #[inline]
+    pub fn line_starts(&self) -> &[u32] {
+        &self.line_starts
+    }
+
+    #[inline]
+    fn utf16_pos_to_byte(&self, doc: &str, pos: Position) -> usize {
+        let line = pos.line as usize;
+        let Some(&start_u32) = self.line_starts.get(line) else {
+            return doc.len();
+        };
+        let mut line_start = (start_u32 as usize).min(doc.len());
+        while line_start > 0 && !doc.is_char_boundary(line_start) {
+            line_start -= 1;
+        }
+        let mut line_end = self
+            .line_starts
+            .get(line + 1)
+            .map_or(doc.len(), |&v| (v as usize).min(doc.len()))
+            .max(line_start);
+        while line_end > line_start && !doc.is_char_boundary(line_end) {
+            line_end -= 1;
+        }
+        utf16_col_in_line(&doc[line_start..line_end], line_start, pos.character)
+    }
+
+    /// Resolve both endpoints of an LSP UTF-16 `Range` in `O(1)` line lookup + local UTF-16 scan.
+    #[inline]
+    pub fn utf16_range_to_clamped_bytes(&self, doc: &str, range: Range) -> (usize, usize) {
+        let start = self.utf16_pos_to_byte(doc, range.start).min(doc.len());
+        let end = self
+            .utf16_pos_to_byte(doc, range.end)
+            .min(doc.len())
+            .max(start);
+        (start, end)
+    }
+
+    /// Update line-start offsets incrementally after replacing `start_byte..end_byte` with `replacement`.
+    pub fn apply_edit(&mut self, start_byte: usize, end_byte: usize, replacement: &str) {
+        let delta = replacement.len() as isize - (end_byte - start_byte) as isize;
+        let rm_start = self
+            .line_starts
+            .partition_point(|&s| (s as usize) <= start_byte);
+        let rm_end =
+            rm_start + self.line_starts[rm_start..].partition_point(|&s| (s as usize) <= end_byte);
+
+        let rbytes = replacement.as_bytes();
+        if rm_start == rm_end && !rbytes.contains(&b'\n') {
+            if delta != 0 {
+                for s in &mut self.line_starts[rm_end..] {
+                    *s = (*s as isize + delta) as u32;
+                }
+            }
+            return;
+        }
+
+        if delta != 0 {
+            for s in &mut self.line_starts[rm_end..] {
+                *s = (*s as isize + delta) as u32;
+            }
+        }
+        let mut inserted = Vec::new();
+        let mut roff = 0usize;
+        while let Some(rel) = rbytes[roff..].iter().position(|&b| b == b'\n') {
+            roff += rel + 1;
+            inserted.push((start_byte + roff) as u32);
+        }
+        self.line_starts.splice(rm_start..rm_end, inserted);
+    }
+}
+
 /// Apply an LSP `TextDocumentContentChangeEvent` (either incremental UTF-16 `range` replacement
 /// or full-document sync when `range` is `None`) to `doc`.
 pub fn apply_content_change(doc: &str, change: &TextDocumentContentChangeEvent) -> String {
@@ -219,8 +310,90 @@ pub fn apply_content_change_in_place(doc: &mut String, change: TextDocumentConte
     doc.replace_range(start..end, &change.text);
 }
 
-/// Apply a batch of LSP `TextDocumentContentChangeEvent`s without cloning `initial` up front
-/// and without allocating a full-file `LineIndex`.
+/// Apply a batch of LSP `TextDocumentContentChangeEvent`s while maintaining an optional
+/// persistent [`IncrementalLineIndex`] in `O(k * log L)` instead of rescanning from byte 0.
+pub fn apply_content_changes_with_index(
+    initial: Option<&str>,
+    line_index: &mut Option<IncrementalLineIndex>,
+    changes: Vec<TextDocumentContentChangeEvent>,
+) -> String {
+    if changes.is_empty() {
+        return initial.unwrap_or("").to_owned();
+    }
+    if let Some(last_full_idx) = changes.iter().rposition(|c| c.range.is_none()) {
+        *line_index = None;
+        let mut iter = changes.into_iter().skip(last_full_idx);
+        let mut buf = iter.next().map(|c| c.text).unwrap_or_default();
+        let mut peekable = iter.peekable();
+        if peekable.peek().is_some() && buf.len() <= u32::MAX as usize {
+            *line_index = Some(IncrementalLineIndex::new(&buf));
+        }
+        for change in peekable {
+            let Some(range) = change.range else {
+                *line_index = None;
+                buf = change.text;
+                continue;
+            };
+            let (start, end) = match line_index.as_ref() {
+                Some(idx) => idx.utf16_range_to_clamped_bytes(&buf, range),
+                None => utf16_range_to_clamped_bytes(&buf, range),
+            };
+            buf.replace_range(start..end, &change.text);
+            if buf.len() <= u32::MAX as usize {
+                if let Some(idx) = line_index.as_mut() {
+                    idx.apply_edit(start, end, &change.text);
+                }
+            } else {
+                *line_index = None;
+            }
+        }
+        return buf;
+    }
+
+    let init = initial.unwrap_or("");
+    if line_index.is_none() && init.len() <= u32::MAX as usize {
+        *line_index = Some(IncrementalLineIndex::new(init));
+    }
+    let mut iter = changes.into_iter();
+    let first = iter.next().expect("non-empty changes");
+    let first_range = first.range.expect("all changes are ranged");
+    let (start, end) = match line_index.as_ref() {
+        Some(idx) => idx.utf16_range_to_clamped_bytes(init, first_range),
+        None => utf16_range_to_clamped_bytes(init, first_range),
+    };
+    let mut buf = String::with_capacity(init.len().saturating_sub(end - start) + first.text.len());
+    buf.push_str(&init[..start]);
+    buf.push_str(&first.text);
+    buf.push_str(&init[end..]);
+    if buf.len() <= u32::MAX as usize {
+        if let Some(idx) = line_index.as_mut() {
+            idx.apply_edit(start, end, &first.text);
+        }
+    } else {
+        *line_index = None;
+    }
+
+    for change in iter {
+        let range = change.range.expect("all changes are ranged");
+        let (start, end) = match line_index.as_ref() {
+            Some(idx) => idx.utf16_range_to_clamped_bytes(&buf, range),
+            None => utf16_range_to_clamped_bytes(&buf, range),
+        };
+        buf.replace_range(start..end, &change.text);
+        if buf.len() <= u32::MAX as usize {
+            if let Some(idx) = line_index.as_mut() {
+                idx.apply_edit(start, end, &change.text);
+            }
+        } else {
+            *line_index = None;
+        }
+    }
+    buf
+}
+
+/// Apply a batch of LSP `TextDocumentContentChangeEvent`s without cloning `initial` up front.
+/// For multi-edit batches (`changes.len() >= 2`), builds a temporary [`IncrementalLineIndex`]
+/// so ranged edits remain `O(n + k * log L)` instead of `O(k * n)`.
 pub fn apply_content_changes(
     initial: Option<&str>,
     changes: Vec<TextDocumentContentChangeEvent>,
@@ -228,21 +401,12 @@ pub fn apply_content_changes(
     if changes.is_empty() {
         return initial.unwrap_or("").to_owned();
     }
-    if let Some(last_full_idx) = changes.iter().rposition(|c| c.range.is_none()) {
-        let mut iter = changes.into_iter().skip(last_full_idx);
-        let mut buf = iter.next().map(|c| c.text).unwrap_or_default();
-        for change in iter {
-            apply_content_change_in_place(&mut buf, change);
-        }
-        return buf;
+    if changes.len() >= 2 {
+        let mut idx = None;
+        return apply_content_changes_with_index(initial, &mut idx, changes);
     }
-    let mut iter = changes.into_iter();
-    let first = iter.next().expect("non-empty changes");
-    let mut buf = apply_content_change(initial.unwrap_or(""), &first);
-    for change in iter {
-        apply_content_change_in_place(&mut buf, change);
-    }
-    buf
+    let first = changes.into_iter().next().expect("single change");
+    apply_content_change(initial.unwrap_or(""), &first)
 }
 
 fn utf16_col_in_line(line_slice: &str, line_start: usize, utf16_col: u32) -> usize {
@@ -383,10 +547,18 @@ pub struct Hover {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ParameterLabel {
+    /// `[start, end]` UTF-16 offsets inside `SignatureInformation.label` (LSP 3.17).
+    Offsets([u32; 2]),
+    /// Plain parameter substring fallback when client does not advertise `labelOffsetSupport`.
+    Simple(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParameterInformation {
-    /// `[start, end]` UTF-16 offsets inside `SignatureInformation.label` (LSP 3.17).
-    pub label: [u32; 2],
+    pub label: ParameterLabel,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -434,9 +606,48 @@ pub struct CompletionItemData {
     pub byte_offset: Option<u32>,
     pub crate_id: u16,
     pub local_def: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_name: Option<String>,
     pub expected_kind: &'static str,
     #[serde(skip_serializing_if = "is_false")]
     pub needs_import: bool,
+}
+
+/// Extract the canonical symbol identifier name from a possibly decorated completion display label
+/// (e.g. `"await.foo"` -> `"foo"`, `"await.r#type"` -> `"type"`, `"r#match"` -> `"match"`,
+/// `"iter().map"` -> `"map"`, `"println!()"` -> `"println"`, `"vec![]"` -> `"vec"`,
+/// `"Vec<…>"` -> `"Vec"`, `"Point{}"` -> `"Point"`).
+pub fn canonical_completion_expected_name(label: &str) -> &str {
+    let s = label
+        .strip_prefix("await.")
+        .or_else(|| label.strip_prefix("iter()."))
+        .or_else(|| label.strip_prefix("into_iter()."))
+        .unwrap_or(label);
+    let s = s
+        .rsplit_once('.')
+        .map_or(s, |(_, rhs)| if rhs.is_empty() { s } else { rhs });
+    let s = s.trim_end_matches("::");
+    let s = s
+        .rsplit_once("::")
+        .map_or(s, |(_, rhs)| if rhs.is_empty() { s } else { rhs });
+    let mut s = s;
+    loop {
+        let next = s
+            .strip_suffix("(...)")
+            .or_else(|| s.strip_suffix("(..)"))
+            .or_else(|| s.strip_suffix("()"))
+            .or_else(|| s.strip_suffix("{}"))
+            .or_else(|| s.strip_suffix("[]"))
+            .or_else(|| s.strip_suffix("<…>"))
+            .or_else(|| s.strip_suffix("<...>"))
+            .or_else(|| s.strip_suffix("<>"))
+            .or_else(|| s.strip_suffix('!'));
+        match next {
+            Some(trimmed) if !trimmed.is_empty() => s = trimmed,
+            _ => break,
+        }
+    }
+    s.strip_prefix("r#").unwrap_or(s)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -561,6 +772,9 @@ pub fn completion_result_to_lsp(
                 "snippet" => "snippet",
                 _ => "",
             };
+            let canonical_name = canonical_completion_expected_name(&c.label);
+            let expected_name = (!canonical_name.is_empty() && canonical_name != c.label)
+                .then(|| canonical_name.to_owned());
             let data = c.def_id.map(|gid| CompletionItemData {
                 world_gen,
                 overlay_gen: rsym_resolve::is_overlay_def(gid.local_def).then_some(overlay_gen),
@@ -569,6 +783,7 @@ pub fn completion_result_to_lsp(
                 byte_offset: c.needs_import.then_some(byte_offset),
                 crate_id: gid.crate_id,
                 local_def: gid.local_def,
+                expected_name,
                 expected_kind: canonical_expected_kind,
                 needs_import: c.needs_import,
             });
@@ -715,20 +930,40 @@ fn str_byte_to_utf16(s: &str, byte_off: u32) -> u32 {
     s[..safe].encode_utf16().count() as u32
 }
 
-/// Convert `rsym_resolve::SignatureHelpInfo` into an LSP 3.17 `SignatureHelp` payload.
-pub fn signature_help_to_lsp(info: SignatureHelpInfo) -> SignatureHelp {
+/// Convert `rsym_resolve::SignatureHelpInfo` into an LSP 3.17 `SignatureHelp` payload,
+/// honoring client `labelOffsetSupport` and `documentationFormat` capabilities.
+pub fn signature_help_to_lsp_with_caps(
+    info: SignatureHelpInfo,
+    label_offset_support: bool,
+    markdown_doc: bool,
+) -> SignatureHelp {
     let parameters: Vec<ParameterInformation> = info
         .parameters
         .iter()
-        .map(|p| ParameterInformation {
-            label: [
-                str_byte_to_utf16(&info.label, p.byte_start),
-                str_byte_to_utf16(&info.label, p.byte_end),
-            ],
+        .map(|p| {
+            let label = if label_offset_support {
+                ParameterLabel::Offsets([
+                    str_byte_to_utf16(&info.label, p.byte_start),
+                    str_byte_to_utf16(&info.label, p.byte_end),
+                ])
+            } else if !p.label.is_empty() {
+                ParameterLabel::Simple(p.label.clone())
+            } else {
+                let s = (p.byte_start as usize).min(info.label.len());
+                let e = (p.byte_end as usize).min(info.label.len()).max(s);
+                let s = info.label.floor_char_boundary(s);
+                let e = info.label.floor_char_boundary(e);
+                ParameterLabel::Simple(info.label[s..e].to_owned())
+            };
+            ParameterInformation { label }
         })
         .collect();
     let documentation = info.doc.map(|value| MarkupContent {
-        kind: "markdown",
+        kind: if markdown_doc {
+            "markdown"
+        } else {
+            "plaintext"
+        },
         value,
     });
     let active_parameter = info.active_parameter;
@@ -742,6 +977,11 @@ pub fn signature_help_to_lsp(info: SignatureHelpInfo) -> SignatureHelp {
         active_signature: 0,
         active_parameter,
     }
+}
+
+/// Convert `rsym_resolve::SignatureHelpInfo` into an LSP 3.17 `SignatureHelp` payload.
+pub fn signature_help_to_lsp(info: SignatureHelpInfo) -> SignatureHelp {
+    signature_help_to_lsp_with_caps(info, true, true)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1688,6 +1928,191 @@ mod tests {
         assert_eq!(
             apply_content_changes(Some(init), full_batch),
             "fn next() {}"
+        );
+    }
+
+    #[test]
+    fn incremental_line_index_32_eof_edits_speed_and_utf16_crlf_correctness() {
+        // Construct a ~470 KB buffer with ~13,500 lines plus CRLF and non-BMP surrogate pairs near EOF.
+        let mut base = String::with_capacity(480 * 1024);
+        for i in 0..13_500u32 {
+            base.push_str(&format!("pub fn item_{i:05}(x: u32) -> u32 {{ x + 1 }}\n"));
+        }
+        base.push_str("let eof_emoji = \"🚀🦀\";\r\n");
+        base.push_str("fn tail_marker() -> u32 { 0 }\r\n");
+        assert!(base.len() >= 470_000, "len={}", base.len());
+
+        let emoji_line = 13_500u32;
+        let tail_line = 13_501u32;
+
+        // Build 32 ranged edits near EOF including multi-line inserts, deletes, CRLF, and emoji UTF-16 cols.
+        let make_32_edits = || -> Vec<TextDocumentContentChangeEvent> {
+            let mut edits = Vec::with_capacity(32);
+            // Edit 0: replace `🦀` (UTF-16 cols 19..21 after `"🚀`) with `🎉` (also 2 UTF-16 units)
+            edits.push(TextDocumentContentChangeEvent {
+                range: Some(Range {
+                    start: Position {
+                        line: emoji_line,
+                        character: 19,
+                    },
+                    end: Position {
+                        line: emoji_line,
+                        character: 21,
+                    },
+                }),
+                text: "🎉".to_owned(),
+            });
+            // Edit 1: insert a CRLF line right after `tail_marker`
+            edits.push(TextDocumentContentChangeEvent {
+                range: Some(Range {
+                    start: Position {
+                        line: tail_line + 1,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: tail_line + 1,
+                        character: 0,
+                    },
+                }),
+                text: "fn extra() {}\r\n".to_owned(),
+            });
+            // Edits 2..31: 30 sequential edits near EOF inserting/replacing on the newly added line
+            for step in 0..30u32 {
+                let col = 11 + step;
+                edits.push(TextDocumentContentChangeEvent {
+                    range: Some(Range {
+                        start: Position {
+                            line: tail_line + 1,
+                            character: col,
+                        },
+                        end: Position {
+                            line: tail_line + 1,
+                            character: col,
+                        },
+                    }),
+                    text: "a".to_owned(),
+                });
+            }
+            edits
+        };
+
+        // Reference baseline via full-file `apply_content_change_in_place` (byte-0 scan).
+        let mut expected = base.clone();
+        for ev in make_32_edits() {
+            apply_content_change_in_place(&mut expected, ev);
+        }
+
+        // Verify persistent `IncrementalLineIndex` matches reference bit-for-bit across 32 edits.
+        let mut line_index = Some(IncrementalLineIndex::new(&base));
+        let mut actual =
+            apply_content_changes_with_index(Some(&base), &mut line_index, make_32_edits());
+        assert_eq!(actual, expected);
+        assert_eq!(
+            line_index.as_ref().unwrap().line_starts(),
+            IncrementalLineIndex::new(&actual).line_starts(),
+            "incremental line_starts table must match fresh full scan"
+        );
+
+        // Also test multi-line deletion removing CRLF newline near EOF.
+        let del_edit = vec![TextDocumentContentChangeEvent {
+            range: Some(Range {
+                start: Position {
+                    line: tail_line,
+                    character: 26,
+                },
+                end: Position {
+                    line: tail_line + 1,
+                    character: 3,
+                },
+            }),
+            text: "/* merged */ ".to_owned(),
+        }];
+        let mut expected_del = expected.clone();
+        apply_content_change_in_place(&mut expected_del, del_edit[0].clone());
+        actual = apply_content_changes_with_index(Some(&actual), &mut line_index, del_edit);
+        assert_eq!(actual, expected_del);
+        assert_eq!(
+            line_index.as_ref().unwrap().line_starts(),
+            IncrementalLineIndex::new(&actual).line_starts()
+        );
+
+        // Speed check: 32 ranged edits near EOF of a 470 KB buffer with a pre-built persistent
+        // `IncrementalLineIndex` must be O(k * log L) — fast (< 2 ms P95 in release, and < 5 ms
+        // even in unoptimized debug builds).
+        let init_idx = IncrementalLineIndex::new(&base);
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let mut idx = Some(init_idx.clone());
+            let edits = make_32_edits();
+            let t0 = std::time::Instant::now();
+            let out = apply_content_changes_with_index(Some(&base), &mut idx, edits);
+            let elapsed = t0.elapsed();
+            assert_eq!(out.len(), expected.len());
+            samples.push(elapsed);
+        }
+        samples.sort();
+        let p95 = samples[18];
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_millis(5)
+        } else {
+            std::time::Duration::from_millis(2)
+        };
+        assert!(
+            p95 < limit,
+            "32 ranged EOF edits on 470 KB buffer took P95={p95:?} (limit={limit:?})"
+        );
+    }
+
+    #[test]
+    fn canonical_completion_expected_name_and_signature_help_fallbacks() {
+        assert_eq!(canonical_completion_expected_name("foo"), "foo");
+        assert_eq!(canonical_completion_expected_name("await.foo"), "foo");
+        assert_eq!(canonical_completion_expected_name("await.r#type"), "type");
+        assert_eq!(canonical_completion_expected_name("r#match"), "match");
+        assert_eq!(canonical_completion_expected_name("iter().map"), "map");
+        assert_eq!(
+            canonical_completion_expected_name("into_iter().collect"),
+            "collect"
+        );
+        assert_eq!(canonical_completion_expected_name("println!"), "println");
+        assert_eq!(canonical_completion_expected_name("println!()"), "println");
+        assert_eq!(canonical_completion_expected_name("vec![]"), "vec");
+        assert_eq!(canonical_completion_expected_name("Vec<…>"), "Vec");
+        assert_eq!(canonical_completion_expected_name("Point{}"), "Point");
+        assert_eq!(
+            canonical_completion_expected_name("Enum::Variant()"),
+            "Variant"
+        );
+
+        let info = SignatureHelpInfo {
+            label: "fn demo(a: i32, b: &str)".to_owned(),
+            doc: Some("Run demo.".to_owned()),
+            parameters: vec![
+                rsym_resolve::SignatureParamInfo {
+                    label: "a: i32".to_owned(),
+                    byte_start: 8,
+                    byte_end: 14,
+                },
+                rsym_resolve::SignatureParamInfo {
+                    label: "b: &str".to_owned(),
+                    byte_start: 16,
+                    byte_end: 23,
+                },
+            ],
+            active_parameter: 1,
+        };
+        let plain =
+            serde_json::to_value(signature_help_to_lsp_with_caps(info.clone(), false, false))
+                .unwrap();
+        assert_eq!(plain["signatures"][0]["documentation"]["kind"], "plaintext");
+        assert_eq!(plain["signatures"][0]["parameters"][0]["label"], "a: i32");
+        assert_eq!(plain["signatures"][0]["parameters"][1]["label"], "b: &str");
+
+        let rich = serde_json::to_value(signature_help_to_lsp_with_caps(info, true, true)).unwrap();
+        assert_eq!(rich["signatures"][0]["documentation"]["kind"], "markdown");
+        assert_eq!(
+            rich["signatures"][0]["parameters"][0]["label"],
+            serde_json::json!([8, 14])
         );
     }
 }

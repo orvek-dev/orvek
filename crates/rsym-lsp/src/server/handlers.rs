@@ -342,7 +342,7 @@ pub(super) fn handle_navigation_request(
                 offset,
                 Some(&src),
                 overlay_opt,
-                200,
+                snap.max_references,
                 Some(cancel),
                 false,
                 line_cache,
@@ -452,18 +452,31 @@ pub(super) fn handle_hover_and_sig_help(
             if is_stale_disk_def(snap, &info.def) {
                 return Ok(Value::Null);
             }
-            let mut md = String::new();
+            let use_markdown = snap.client_caps.hover_markdown;
+            let mut body = String::new();
             if info.def.kind == "local" {
-                md.push_str("```rust\n");
-                md.push_str(&info.def.signature);
-                md.push_str("\n```");
+                if use_markdown {
+                    body.push_str("```rust\n");
+                    body.push_str(&info.def.signature);
+                    body.push_str("\n```");
+                } else {
+                    body.push_str(&info.def.signature);
+                }
             } else if info.def.kind == "primitive" {
-                md.push_str("```rust\n");
-                md.push_str(&info.def.signature);
-                md.push_str("\n```");
-                if let Some(doc) = &info.doc {
-                    md.push_str("\n\n---\n\n");
-                    md.push_str(&format_hover_doc_markdown(doc));
+                if use_markdown {
+                    body.push_str("```rust\n");
+                    body.push_str(&info.def.signature);
+                    body.push_str("\n```");
+                    if let Some(doc) = &info.doc {
+                        body.push_str("\n\n---\n\n");
+                        body.push_str(&format_hover_doc_markdown(doc));
+                    }
+                } else {
+                    body.push_str(&info.def.signature);
+                    if let Some(doc) = &info.doc {
+                        body.push_str("\n\n");
+                        body.push_str(doc);
+                    }
                 }
             } else {
                 let display_path =
@@ -474,23 +487,43 @@ pub(super) fn handle_hover_and_sig_help(
                     } else {
                         format!("{}::{}", info.def.crate_name, info.def.module_path)
                     };
-                md.push_str(&format!("`{display_path}`"));
-                if let Some(container) = &info.container {
-                    md.push_str(&format!(" — `{container}`"));
-                }
-                md.push_str("\n\n```rust\n");
-                if !info.def.signature.is_empty() {
-                    md.push_str(&info.def.signature);
+                if use_markdown {
+                    body.push_str(&format!("`{display_path}`"));
+                    if let Some(container) = &info.container {
+                        body.push_str(&format!(" — `{container}`"));
+                    }
+                    body.push_str("\n\n```rust\n");
+                    if !info.def.signature.is_empty() {
+                        body.push_str(&info.def.signature);
+                    } else {
+                        body.push_str(&format!("{} {}", info.def.kind, info.def.name));
+                    }
+                    if let Some(inst) = &info.instantiated_type {
+                        body.push_str(&format!("\n// instantiated: {inst}"));
+                    }
+                    body.push_str("\n```");
+                    if let Some(doc) = &info.doc {
+                        body.push_str("\n\n---\n\n");
+                        body.push_str(&format_hover_doc_markdown(doc));
+                    }
                 } else {
-                    md.push_str(&format!("{} {}", info.def.kind, info.def.name));
-                }
-                if let Some(inst) = &info.instantiated_type {
-                    md.push_str(&format!("\n// instantiated: {inst}"));
-                }
-                md.push_str("\n```");
-                if let Some(doc) = &info.doc {
-                    md.push_str("\n\n---\n\n");
-                    md.push_str(&format_hover_doc_markdown(doc));
+                    body.push_str(&display_path);
+                    if let Some(container) = &info.container {
+                        body.push_str(&format!(" - {container}"));
+                    }
+                    body.push_str("\n\n");
+                    if !info.def.signature.is_empty() {
+                        body.push_str(&info.def.signature);
+                    } else {
+                        body.push_str(&format!("{} {}", info.def.kind, info.def.name));
+                    }
+                    if let Some(inst) = &info.instantiated_type {
+                        body.push_str(&format!("\n// instantiated: {inst}"));
+                    }
+                    if let Some(doc) = &info.doc {
+                        body.push_str("\n\n");
+                        body.push_str(doc);
+                    }
                 }
             }
             let range = info.span.and_then(|(bs, be)| {
@@ -500,8 +533,12 @@ pub(super) fn handle_hover_and_sig_help(
             });
             let hover = Hover {
                 contents: MarkupContent {
-                    kind: "markdown",
-                    value: md,
+                    kind: if use_markdown {
+                        "markdown"
+                    } else {
+                        "plaintext"
+                    },
+                    value: body,
                 },
                 range,
             };
@@ -527,7 +564,12 @@ pub(super) fn handle_hover_and_sig_help(
             ) else {
                 return Ok(Value::Null);
             };
-            Ok(serde_json::to_value(signature_help_to_lsp(info)).unwrap_or(Value::Null))
+            Ok(serde_json::to_value(signature_help_to_lsp_with_caps(
+                info,
+                snap.client_caps.signature_label_offsets,
+                snap.client_caps.signature_doc_markdown,
+            ))
+            .unwrap_or(Value::Null))
         }
 
         _ => unreachable!(),
@@ -631,8 +673,8 @@ pub(super) fn handle_completion_and_rename(
             let (_, cur_b, ident_end) = rsym_resolve::ident_span_at(&src, offset);
             let need_line_idx =
                 ident_end > cur_b || res.items.iter().any(|it| it.text_edit.is_some());
-            let owned_line_idx = need_line_idx.then(|| LineIndex::new(&src));
-            let list = completion_result_to_lsp(
+            let mut owned_line_idx = need_line_idx.then(|| LineIndex::new(&src));
+            let mut list = completion_result_to_lsp(
                 res,
                 snap.world_gen,
                 snap.overlay_gen,
@@ -644,6 +686,129 @@ pub(super) fn handle_completion_and_rename(
                 snap.client_caps.completion_insert_replace_support,
                 owned_line_idx.as_ref().map(|idx| (src.as_ref(), idx)),
             );
+            // For clients that do NOT advertise `completionItem.resolveSupport` for
+            // `additionalTextEdits`, compute safe eager auto-import up front for a small bounded
+            // set of top candidates so minimal clients still receive working auto-imports.
+            if !snap.client_caps.completion_resolve_additional_edits {
+                const MAX_EAGER_AUTO_IMPORTS: usize = 8;
+                let mut eager_computed = 0usize;
+                for it in &mut list.items {
+                    if eager_computed >= MAX_EAGER_AUTO_IMPORTS || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(ref mut data) = it.data else {
+                        continue;
+                    };
+                    if !data.needs_import {
+                        continue;
+                    }
+                    eager_computed += 1;
+                    let gid = GlobalDefId {
+                        crate_id: data.crate_id,
+                        local_def: data.local_def,
+                    };
+                    let ename = data
+                        .expected_name
+                        .as_deref()
+                        .unwrap_or_else(|| canonical_completion_expected_name(&it.label));
+                    if let Some(edit) = engine.compute_auto_import_edit_at(
+                        &path,
+                        gid,
+                        ename,
+                        offset,
+                        Some(&src),
+                        overlay_opt,
+                    ) {
+                        if let Some(qpath) = edit.qualified_path {
+                            if it.text_edit.is_none() {
+                                let idx =
+                                    owned_line_idx.get_or_insert_with(|| LineIndex::new(&src));
+                                let (start_b, cur_b, end_b) =
+                                    rsym_resolve::ident_span_at(&src, offset);
+                                let (sl, sc) = idx.utf16_line_col(&src, start_b);
+                                let (cl, cc) = idx.utf16_line_col(&src, cur_b);
+                                let (el, ec) = idx.utf16_line_col(&src, end_b);
+                                let qpath_insert = rsym_resolve::format_qualified_path_insert(
+                                    &src, start_b, &qpath,
+                                );
+                                let (new_text, keep_snippet_fmt) = match it.insert_text.as_deref() {
+                                    Some(ins) if ins.starts_with(ename) => {
+                                        (format!("{qpath_insert}{}", &ins[ename.len()..]), true)
+                                    }
+                                    _ => (qpath_insert, false),
+                                };
+                                it.insert_text = None;
+                                if !keep_snippet_fmt {
+                                    it.insert_text_format = None;
+                                }
+                                if it.filter_text.is_none() {
+                                    it.filter_text = Some(it.label.clone());
+                                }
+                                it.text_edit =
+                                    Some(if snap.client_caps.completion_insert_replace_support {
+                                        CompletionItemTextEdit::InsertReplace(InsertReplaceEdit {
+                                            new_text,
+                                            insert: Range {
+                                                start: Position {
+                                                    line: sl,
+                                                    character: sc,
+                                                },
+                                                end: Position {
+                                                    line: cl,
+                                                    character: cc,
+                                                },
+                                            },
+                                            replace: Range {
+                                                start: Position {
+                                                    line: sl,
+                                                    character: sc,
+                                                },
+                                                end: Position {
+                                                    line: el,
+                                                    character: ec,
+                                                },
+                                            },
+                                        })
+                                    } else {
+                                        CompletionItemTextEdit::Edit(TextEdit {
+                                            range: Range {
+                                                start: Position {
+                                                    line: sl,
+                                                    character: sc,
+                                                },
+                                                end: Position {
+                                                    line: el,
+                                                    character: ec,
+                                                },
+                                            },
+                                            new_text,
+                                        })
+                                    });
+                            }
+                            data.needs_import = false;
+                            data.byte_offset = None;
+                        } else {
+                            let end_line = edit.replace_end_line.unwrap_or(edit.insert_line);
+                            let end_col = edit.replace_end_col.unwrap_or(edit.insert_col);
+                            it.additional_text_edits = Some(vec![TextEdit {
+                                range: Range {
+                                    start: Position {
+                                        line: edit.insert_line,
+                                        character: edit.insert_col,
+                                    },
+                                    end: Position {
+                                        line: end_line,
+                                        character: end_col,
+                                    },
+                                },
+                                new_text: edit.new_text,
+                            }]);
+                            data.needs_import = false;
+                            data.byte_offset = None;
+                        }
+                    }
+                }
+            }
             Ok(serde_json::to_value(list)
                 .unwrap_or_else(|_| json!({ "isIncomplete": false, "items": [] })))
         }
@@ -676,10 +841,14 @@ pub(super) fn handle_completion_and_rename(
                     }
                     _ => true,
                 };
-                let expected_name = data
-                    .get("expectedName")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.get("label").and_then(Value::as_str));
+                let expected_name =
+                    data.get("expectedName")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            item.get("label")
+                                .and_then(Value::as_str)
+                                .map(canonical_completion_expected_name)
+                        });
                 let expected_kind = data.get("expectedKind").and_then(Value::as_str);
                 let needs_import = data
                     .get("needsImport")
@@ -708,23 +877,39 @@ pub(super) fn handle_completion_and_rename(
                     if let Some(ref detail) = info.detail {
                         obj.insert("detail".to_owned(), Value::String(detail.clone()));
                     }
-                    let mut md = String::new();
+                    let use_markdown = snap.client_caps.completion_doc_markdown;
+                    let mut doc_body = String::new();
                     if let Some(ref c) = info.container {
-                        md.push_str(&format!("`{c}`\n\n"));
+                        if use_markdown {
+                            doc_body.push_str(&format!("`{c}`\n\n"));
+                        } else {
+                            doc_body.push_str(&format!("{c}\n\n"));
+                        }
                     }
                     if let Some(ref sig) = info.detail {
-                        md.push_str(&format!("```rust\n{sig}\n```"));
+                        if use_markdown {
+                            doc_body.push_str(&format!("```rust\n{sig}\n```"));
+                        } else {
+                            doc_body.push_str(sig);
+                        }
                     }
                     if let Some(ref doc) = info.doc {
-                        if !md.is_empty() {
-                            md.push_str("\n\n---\n\n");
+                        if !doc_body.is_empty() {
+                            if use_markdown {
+                                doc_body.push_str("\n\n---\n\n");
+                            } else {
+                                doc_body.push_str("\n\n");
+                            }
                         }
-                        md.push_str(doc);
+                        doc_body.push_str(doc);
                     }
-                    if !md.is_empty() {
+                    if !doc_body.is_empty() {
                         obj.insert(
                             "documentation".to_owned(),
-                            json!({ "kind": "markdown", "value": md }),
+                            json!({
+                                "kind": if use_markdown { "markdown" } else { "plaintext" },
+                                "value": doc_body
+                            }),
                         );
                     }
                     if needs_import
@@ -1023,11 +1208,12 @@ pub(super) fn handle_inlay_hints(
             let Some(engine) = &snap.engine else {
                 return Ok(json!([]));
             };
-            let Some((path, _key, src, line_idx)) =
+            let Some((path, key, src, line_idx)) =
                 load_doc_text_and_index(snap, &p.text_document.uri)
             else {
                 return Ok(json!([]));
             };
+            let doc_ver = snap.doc_versions.get(&key).copied().unwrap_or(0);
             let start_byte = line_idx
                 .offset_from_utf16(&src, p.range.start.line, p.range.start.character)
                 .unwrap_or(0);
@@ -1051,25 +1237,60 @@ pub(super) fn handle_inlay_hints(
                 .map(|h| {
                     let (line, character) = line_idx.utf16_line_col(&src, h.byte_offset);
                     let is_param = h.kind == "parameter";
-                    let data = if let Some(gid) = h.target_def {
-                        Some(json!({
-                            "worldGen": snap.world_gen,
-                            "overlayGen": snap.overlay_gen,
-                            "crateId": gid.crate_id,
-                            "localDef": gid.local_def,
-                            "kind": h.kind,
-                            "paramName": h.target_param,
-                            "resolveLoc": emit_resolve_data,
-                        }))
+                    let data = if !emit_resolve_data {
+                        None
+                    } else if let Some(gid) = h.target_def {
+                        if is_overlay_def(gid.local_def) {
+                            let (target_uri, target_doc_ver, target_name, target_def_idx) = snap
+                                .dirty_overlay
+                                .get_def(gid)
+                                .map(|(of, odef)| {
+                                    let tkey = canonical_key(&of.path);
+                                    let tver = snap.doc_versions.get(&tkey).copied().unwrap_or(0);
+                                    (
+                                        path_to_uri(&of.path),
+                                        tver,
+                                        Some(odef.name.clone()),
+                                        Some(odef.idx),
+                                    )
+                                })
+                                .unwrap_or((None, 0, None, None));
+                            Some(json!({
+                                "worldGen": snap.world_gen,
+                                "sourceUri": p.text_document.uri,
+                                "docVersion": doc_ver,
+                                "crateId": gid.crate_id,
+                                "localDef": gid.local_def,
+                                "targetUri": target_uri,
+                                "targetDocVersion": target_doc_ver,
+                                "targetName": target_name,
+                                "targetDefIdx": target_def_idx,
+                                "kind": h.kind,
+                                "paramName": h.target_param,
+                                "resolveLoc": true,
+                            }))
+                        } else {
+                            Some(json!({
+                                "worldGen": snap.world_gen,
+                                "sourceUri": p.text_document.uri,
+                                "docVersion": doc_ver,
+                                "crateId": gid.crate_id,
+                                "localDef": gid.local_def,
+                                "kind": h.kind,
+                                "paramName": h.target_param,
+                                "resolveLoc": true,
+                            }))
+                        }
                     } else if let Some(type_path) = h.target_type_head {
                         Some(json!({
                             "worldGen": snap.world_gen,
-                            "overlayGen": snap.overlay_gen,
+                            "sourceUri": p.text_document.uri,
+                            "docVersion": doc_ver,
                             "uri": p.text_document.uri,
                             "byteOffset": h.byte_offset,
                             "typePath": type_path,
                             "kind": h.kind,
-                            "resolveLoc": emit_resolve_data,
+                            "resolveLoc": true,
                         }))
                     } else {
                         None
@@ -1098,6 +1319,21 @@ pub(super) fn handle_inlay_hints(
             if data.get("worldGen").and_then(Value::as_u64) != Some(snap.world_gen) {
                 return Ok(serde_json::to_value(hint).unwrap_or(Value::Null));
             }
+            // Scope invalidation strictly to `(sourceUri, docVersion, worldGen)` so editing an
+            // unrelated file B never invalidates resolving inlay hints in file A.
+            if let (Some(src_uri), Some(item_doc_ver)) = (
+                data.get("sourceUri")
+                    .or_else(|| data.get("uri"))
+                    .and_then(Value::as_str),
+                data.get("docVersion").and_then(Value::as_u64),
+            ) {
+                let cur_doc_ver = uri_to_path(src_uri)
+                    .and_then(|p| snap.doc_versions.get(&canonical_key(&p)).copied())
+                    .unwrap_or(0);
+                if item_doc_ver != cur_doc_ver {
+                    return Ok(serde_json::to_value(hint).unwrap_or(Value::Null));
+                }
+            }
             let def_opt = if let (Some(cid), Some(ldef)) = (
                 data.get("crateId").and_then(Value::as_u64),
                 data.get("localDef").and_then(Value::as_u64),
@@ -1106,18 +1342,65 @@ pub(super) fn handle_inlay_hints(
                     crate_id: cid as u16,
                     local_def: ldef as u32,
                 };
-                if is_overlay_def(gid.local_def)
-                    && data.get("overlayGen").and_then(Value::as_u64) != Some(snap.overlay_gen)
-                {
-                    return Ok(serde_json::to_value(hint).unwrap_or(Value::Null));
+                if is_overlay_def(gid.local_def) {
+                    let target_path_opt = data
+                        .get("targetUri")
+                        .and_then(Value::as_str)
+                        .and_then(uri_to_path);
+                    let target_key_opt = target_path_opt.as_deref().map(canonical_key);
+                    if let (Some(target_key), Some(tver)) = (
+                        target_key_opt.as_ref(),
+                        data.get("targetDocVersion").and_then(Value::as_u64),
+                    ) {
+                        let cur_tver = snap.doc_versions.get(target_key).copied().unwrap_or(0);
+                        if tver != cur_tver {
+                            return Ok(serde_json::to_value(hint).unwrap_or(Value::Null));
+                        }
+                    } else if let Some(og) = data.get("overlayGen").and_then(Value::as_u64)
+                        && og != snap.overlay_gen
+                    {
+                        return Ok(serde_json::to_value(hint).unwrap_or(Value::Null));
+                    }
+                    // Prefer path-stable overlay lookup via `(targetPath, targetDefIdx)` so dense
+                    // `DirtyOverlay` slot shifts from closing/opening unrelated files neither break
+                    // resolution nor collide across files!
+                    let eff_gid = if let (Some(target_path), Some(def_idx)) = (
+                        target_path_opt.as_deref(),
+                        data.get("targetDefIdx").and_then(Value::as_u64),
+                    ) && let Some(of) =
+                        snap.dirty_overlay.find_by_path(target_path)
+                        && of.crate_id == gid.crate_id
+                    {
+                        of.global_def_id(def_idx as u32)
+                    } else {
+                        gid
+                    };
+                    let resolved =
+                        engine.resolve_def_by_id_with_overlay(eff_gid, overlay_opt, line_cache);
+                    resolved.filter(|d| {
+                        let name_ok = data
+                            .get("targetName")
+                            .and_then(Value::as_str)
+                            .is_none_or(|exp| d.name == exp);
+                        let file_ok = target_key_opt
+                            .as_ref()
+                            .is_none_or(|tkey| canonical_key(Path::new(&d.location.file)) == *tkey);
+                        name_ok && file_ok
+                    })
+                } else {
+                    let resolved =
+                        engine.resolve_def_by_id_with_overlay(gid, overlay_opt, line_cache);
+                    resolved.filter(|d| !is_stale_disk_def(snap, d))
                 }
-                engine.resolve_def_by_id_with_overlay(gid, overlay_opt, line_cache)
             } else if let (Some(uri_s), Some(byte_off), Some(type_path)) = (
                 data.get("uri").and_then(Value::as_str),
                 data.get("byteOffset").and_then(Value::as_u64),
                 data.get("typePath").and_then(Value::as_str),
             ) {
-                if data.get("overlayGen").and_then(Value::as_u64) != Some(snap.overlay_gen) {
+                // Legacy fallback only when `docVersion` is absent from synthetic data.
+                if data.get("docVersion").is_none()
+                    && data.get("overlayGen").and_then(Value::as_u64) != Some(snap.overlay_gen)
+                {
                     return Ok(serde_json::to_value(hint).unwrap_or(Value::Null));
                 }
                 uri_to_path(uri_s).and_then(|path| {
@@ -1360,7 +1643,7 @@ pub(super) fn handle_symbols_and_call_hierarchy(
                     .incoming_calls_report_for_def_with_overlay_cancel_cache(
                         gid,
                         overlay_opt,
-                        100,
+                        snap.max_incoming_calls,
                         Some(cancel),
                         line_cache,
                     )
@@ -1377,7 +1660,7 @@ pub(super) fn handle_symbols_and_call_hierarchy(
                             byte_off,
                             src_override,
                             overlay_opt,
-                            100,
+                            snap.max_incoming_calls,
                             Some(cancel),
                             line_cache,
                         )

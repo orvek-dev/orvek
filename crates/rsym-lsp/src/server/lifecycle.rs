@@ -63,40 +63,115 @@ pub(super) fn open_verified_engine(
     allow_proc_macros: bool,
     cargo_cfg: &CargoConfig,
 ) -> VerifiedOpen {
-    match rsym_index::check_world_identity(
-        world_path,
-        manifest_path,
-        include_std,
-        allow_proc_macros,
-        cargo_cfg,
-    ) {
-        rsym_index::WorldIdentityCheck::Compatible { world_sig, plan } => {
-            let Ok(eng) = NavEngine::open(world_path) else {
-                return VerifiedOpen::Unavailable;
-            };
-            // Re-stat AFTER opening to ensure another client did not atomically swap `world.ridx`
-            // during `NavEngine::open`.
-            if world_file_sig(world_path) != Some(world_sig) {
+    const MAX_OPEN_RETRIES: usize = 3;
+    for _ in 0..MAX_OPEN_RETRIES {
+        match rsym_index::check_world_identity(
+            world_path,
+            manifest_path,
+            include_std,
+            allow_proc_macros,
+            cargo_cfg,
+        ) {
+            rsym_index::WorldIdentityCheck::Compatible { world_sig, plan } => {
+                let Ok(eng) = NavEngine::open(world_path) else {
+                    continue;
+                };
+                // Re-stat AFTER opening and verify the mapped byte length matches `world_sig.0`
+                // so another client cannot atomically swap `world.ridx` mid-open and pair
+                // generation A metadata with generation B bytes.
+                if world_file_sig(world_path) != Some(world_sig)
+                    || eng.world().byte_len() as u64 != world_sig.0
+                {
+                    continue;
+                }
+                // Bind the minimal active cfg/feature table immediately to this engine instance so
+                // subsequent edits remain isolated even if another client overwrites `.rsym/plan.json`.
+                let manifest_snap = if let Some(vp) = plan {
+                    let snap = vp.ws_manifest_snapshot.clone();
+                    attach_verified_world_plan(&eng, vp, cargo_cfg);
+                    snap
+                } else if let Some(vp) =
+                    rsym_index::read_verified_world_plan_for_sig(world_path, world_sig)
+                {
+                    let snap = vp.ws_manifest_snapshot.clone();
+                    attach_verified_world_plan(&eng, vp, cargo_cfg);
+                    snap
+                } else {
+                    Vec::new()
+                };
+                return VerifiedOpen::Loaded(Arc::new(eng), world_sig, manifest_snap);
+            }
+            rsym_index::WorldIdentityCheck::Incompatible { world_sig } => {
+                return VerifiedOpen::Incompatible(world_sig);
+            }
+            rsym_index::WorldIdentityCheck::PendingOrMissing => {
                 return VerifiedOpen::Unavailable;
             }
-            // Bind the minimal active cfg/feature table immediately to this engine instance so
-            // subsequent edits remain isolated even if another client overwrites `.rsym/plan.json`.
-            let manifest_snap = if let Some(vp) = plan {
-                let snap = vp.ws_manifest_snapshot.clone();
-                attach_verified_world_plan(&eng, vp, cargo_cfg);
-                snap
-            } else {
-                ensure_engine_world_cfg_loaded(&eng, world_path, Some(world_sig), cargo_cfg);
-                rsym_index::read_verified_world_plan_for_sig(world_path, world_sig)
-                    .map(|vp| vp.ws_manifest_snapshot)
-                    .unwrap_or_default()
-            };
-            VerifiedOpen::Loaded(Arc::new(eng), world_sig, manifest_snap)
         }
-        rsym_index::WorldIdentityCheck::Incompatible { world_sig } => {
-            VerifiedOpen::Incompatible(world_sig)
+    }
+    VerifiedOpen::Unavailable
+}
+
+pub(super) struct VerifiedPublishedWorld {
+    pub(super) engine: Arc<NavEngine>,
+    pub(super) world_sig: FileSig,
+    pub(super) ws_manifest_snapshot: Vec<WsCrateManifestSnapshot>,
+    pub(super) verified_file_sigs: Option<Vec<(PathBuf, FileSig)>>,
+}
+
+/// Unified verified-open routine for ALL post-index publication paths (in-process fast-only,
+/// in-process full/incremental, and isolated child). Verifies that the mapped `MmapWorld`
+/// matches the report's expected `world_sig` before attaching report metadata; on concurrent
+/// generation replacement, falls back to `open_verified_engine` and NEVER pairs generation A
+/// metadata/signatures with generation B bytes.
+pub(super) fn open_engine_for_published_report(
+    opts: &IndexOptions,
+    expected_sig: Option<FileSig>,
+    report_plan: Option<rsym_index::VerifiedWorldPlan>,
+    report_manifest_snapshot: Vec<WsCrateManifestSnapshot>,
+    report_verified_sigs: Option<Vec<(PathBuf, FileSig)>>,
+) -> Option<VerifiedPublishedWorld> {
+    if let (Some(exp_sig), Some(vp)) = (expected_sig, report_plan)
+        && world_file_sig(&opts.world_path) == Some(exp_sig)
+        && let Ok(eng) = NavEngine::open(&opts.world_path)
+        && world_file_sig(&opts.world_path) == Some(exp_sig)
+        && eng.world().byte_len() as u64 == exp_sig.0
+    {
+        let snap = if vp.ws_manifest_snapshot.is_empty() {
+            report_manifest_snapshot
+        } else {
+            vp.ws_manifest_snapshot.clone()
+        };
+        attach_verified_world_plan(&eng, vp, &opts.cargo_cfg);
+        return Some(VerifiedPublishedWorld {
+            engine: Arc::new(eng),
+            world_sig: exp_sig,
+            ws_manifest_snapshot: snap,
+            verified_file_sigs: report_verified_sigs,
+        });
+    }
+
+    match open_verified_engine(
+        &opts.world_path,
+        &opts.manifest_path,
+        opts.include_std,
+        opts.allow_proc_macros,
+        &opts.cargo_cfg,
+    ) {
+        VerifiedOpen::Loaded(eng, actual_sig, snap) => {
+            let same_gen = expected_sig == Some(actual_sig);
+            Some(VerifiedPublishedWorld {
+                engine: eng,
+                world_sig: actual_sig,
+                ws_manifest_snapshot: if same_gen && !report_manifest_snapshot.is_empty() {
+                    report_manifest_snapshot
+                } else {
+                    snap
+                },
+                verified_file_sigs: if same_gen { report_verified_sigs } else { None },
+            })
         }
-        rsym_index::WorldIdentityCheck::PendingOrMissing => VerifiedOpen::Unavailable,
+        _ => None,
     }
 }
 
@@ -141,9 +216,24 @@ pub(super) fn maybe_reload_external_world(state: &mut ServerState) -> Option<Arc
         &state.cargo_cfg,
     ) {
         VerifiedOpen::Loaded(new_engine, sig, manifest_snap) => {
+            let same_world_hash = state.engine_state == EngineState::Full
+                && state.active_degraded_world.is_none()
+                && state
+                    .engine
+                    .as_ref()
+                    .is_some_and(|cur| cur.world().checksum() == new_engine.world().checksum());
+            if same_world_hash {
+                state.world_file_sig = Some(sig);
+                state.rejected_world_sig = None;
+                refresh_freshness_from_stamp(state);
+                prune_observed_disk_changes(state);
+                return None;
+            }
+            let non_ws_dirs = non_workspace_crate_dirs(new_engine.world());
             let old_engine = state.engine.replace(new_engine);
             let had_degraded = state.active_degraded_world.is_some();
             state.engine_state = EngineState::Full;
+            state.non_ws_crate_dirs = non_ws_dirs;
             state.full_manifest_snapshot = manifest_snap;
             let retired = if had_degraded {
                 drop(old_engine);
@@ -159,6 +249,7 @@ pub(super) fn maybe_reload_external_world(state: &mut ServerState) -> Option<Arc
             state.rejected_world_sig = None;
             state.world_gen = state.world_gen.wrapping_add(1);
             refresh_freshness_from_stamp(state);
+            prune_observed_disk_changes(state);
             reconcile_docs_after_world_swap(state);
             retired
         }
@@ -168,6 +259,27 @@ pub(super) fn maybe_reload_external_world(state: &mut ServerState) -> Option<Arc
         }
         VerifiedOpen::Unavailable => None,
     }
+}
+
+pub(super) fn prune_observed_disk_changes(state: &mut ServerState) {
+    state
+        .observed_disk_changes
+        .retain(|k, v| state.indexed_file_sigs.get(k) != Some(v));
+}
+
+/// Capture document versions ONLY for open files whose live buffer matches disk (clean or just
+/// saved), so stale disk-based Cargo diagnostics are NEVER falsely treated as matching an unsaved
+/// dirty buffer when another file is saved.
+pub(super) fn capture_cargo_diag_doc_versions(state: &ServerState) -> FxHashMap<PathBuf, u64> {
+    let mut versions = FxHashMap::default();
+    for (key, doc) in &state.docs {
+        if (!doc.is_dirty || file_matches_text(&doc.path, &doc.text))
+            && let Some(&ver) = state.doc_versions.get(key)
+        {
+            versions.insert(key.clone(), ver);
+        }
+    }
+    versions
 }
 
 pub(super) fn reconcile_docs_after_world_swap(state: &mut ServerState) {
@@ -190,20 +302,46 @@ pub(super) fn reconcile_docs_after_world_swap(state: &mut ServerState) {
     state.dirty_overlay_stale = true;
 }
 
+/// Reconcile only open dirty buffers whose disk content now matches their in-memory text
+/// without wiping `parsed` overlays for other dirty buffers (used on no-op world refreshes).
+pub(super) fn reconcile_clean_docs_without_world_swap(state: &mut ServerState) {
+    let mut cleaned_keys: Vec<PathBuf> = Vec::new();
+    for (key, doc) in &mut state.docs {
+        if doc.is_dirty && file_matches_text(&doc.path, &doc.text) {
+            doc.is_dirty = false;
+            doc.parsed = None;
+            cleaned_keys.push(key.clone());
+        }
+    }
+    if !cleaned_keys.is_empty() {
+        let versions = Arc::make_mut(&mut state.doc_versions);
+        for key in cleaned_keys {
+            versions.remove(&key);
+        }
+        state.dirty_overlay_stale = true;
+    }
+}
+
 /// Zero-parse lightweight snapshot for pure-text / skeleton LSP requests (`foldingRange`,
 /// `selectionRange`, `matchingBrace`, `openCargoToml`, `runnables`, `codeLens`).
 pub(super) fn build_text_snapshot(state: &ServerState) -> QuerySnapshot {
     QuerySnapshot {
         ws_root: Arc::clone(&state.ws_root),
+        world_path: Arc::new(state.world_path.clone()),
+        world_file_sig: state.world_file_sig,
+        cargo_cfg: Arc::new(state.cargo_cfg.clone()),
         engine: None,
         world_gen: state.world_gen,
         overlay_gen: state.overlay_gen,
         inlay_hints_enabled: state.inlay_hints_enabled,
         inlay_parameter_names: state.inlay_parameter_names,
         outline_active_only: state.outline_active_only,
+        max_references: state.max_references,
+        max_incoming_calls: state.max_incoming_calls,
         client_caps: state.client_caps,
         active_cfg: Arc::clone(&state.active_cfg),
         dirty_overlay: Arc::clone(&state.dirty_overlay),
+        pending_dirty_docs: Arc::new(Vec::new()),
         open_texts: Arc::clone(&state.open_texts),
         doc_versions: Arc::clone(&state.doc_versions),
         client_versions: Arc::clone(&state.client_versions),
@@ -213,8 +351,59 @@ pub(super) fn build_text_snapshot(state: &ServerState) -> QuerySnapshot {
     }
 }
 
-/// Lazily parse ONLY open documents whose buffer differs from disk (`is_dirty == true`),
-/// then construct an immutable `QuerySnapshot` for the bounded query worker.
+/// Main-loop non-blocking snapshot builder: captures lightweight immutable `(Arc<str>, version)`
+/// dirty document descriptors with ZERO skeleton parsing and ZERO disk I/O so the stdio loop
+/// never blocks on semantic work; the single query worker materializes missing overlays into its
+/// persistent `WorkerOverlayCache`.
+pub(super) fn build_lightweight_query_snapshot(state: &mut ServerState) -> QuerySnapshot {
+    if state.dirty_overlay_stale {
+        let mut dirty_list: Vec<PendingDirtyDoc> = Vec::new();
+        for (key, doc) in &state.docs {
+            if !doc.is_dirty {
+                continue;
+            }
+            let doc_version = state.doc_versions.get(key).copied().unwrap_or(0);
+            dirty_list.push(PendingDirtyDoc {
+                key: key.clone(),
+                path: doc.path.clone(),
+                text: Arc::clone(&doc.text),
+                doc_version,
+            });
+        }
+        state.dirty_docs_snapshot = Arc::new(dirty_list);
+        state.overlay_gen = state.overlay_gen.wrapping_add(1);
+        state.dirty_overlay_stale = false;
+    }
+
+    QuerySnapshot {
+        ws_root: Arc::clone(&state.ws_root),
+        world_path: Arc::new(state.world_path.clone()),
+        world_file_sig: state.world_file_sig,
+        cargo_cfg: Arc::new(state.cargo_cfg.clone()),
+        engine: state.engine.as_ref().map(Arc::clone),
+        world_gen: state.world_gen,
+        overlay_gen: state.overlay_gen,
+        inlay_hints_enabled: state.inlay_hints_enabled,
+        inlay_parameter_names: state.inlay_parameter_names,
+        outline_active_only: state.outline_active_only,
+        max_references: state.max_references,
+        max_incoming_calls: state.max_incoming_calls,
+        client_caps: state.client_caps,
+        active_cfg: Arc::clone(&state.active_cfg),
+        dirty_overlay: Arc::new(DirtyOverlay::new()),
+        pending_dirty_docs: Arc::clone(&state.dirty_docs_snapshot),
+        open_texts: Arc::clone(&state.open_texts),
+        doc_versions: Arc::clone(&state.doc_versions),
+        client_versions: Arc::clone(&state.client_versions),
+        compiler_quick_fixes: Arc::clone(&state.compiler_quick_fixes),
+        stale_disk_files: Arc::clone(&state.stale_disk_files),
+        stale_crate_dirs: Arc::clone(&state.stale_crate_dirs),
+    }
+}
+
+/// Synchronously parse dirty documents into `DirtyOverlay` and construct an immutable
+/// `QuerySnapshot` (retained for direct synchronous unit-test verification).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_query_snapshot(state: &mut ServerState) -> QuerySnapshot {
     if state.dirty_overlay_stale {
         let mut rebuilt = DirtyOverlay::new();
@@ -274,15 +463,21 @@ pub(super) fn build_query_snapshot(state: &mut ServerState) -> QuerySnapshot {
 
     QuerySnapshot {
         ws_root: Arc::clone(&state.ws_root),
+        world_path: Arc::new(state.world_path.clone()),
+        world_file_sig: state.world_file_sig,
+        cargo_cfg: Arc::new(state.cargo_cfg.clone()),
         engine: state.engine.as_ref().map(Arc::clone),
         world_gen: state.world_gen,
         overlay_gen: state.overlay_gen,
         inlay_hints_enabled: state.inlay_hints_enabled,
         inlay_parameter_names: state.inlay_parameter_names,
         outline_active_only: state.outline_active_only,
+        max_references: state.max_references,
+        max_incoming_calls: state.max_incoming_calls,
         client_caps: state.client_caps,
         active_cfg: Arc::clone(&state.active_cfg),
         dirty_overlay: Arc::clone(&state.dirty_overlay),
+        pending_dirty_docs: Arc::new(Vec::new()),
         open_texts: Arc::clone(&state.open_texts),
         doc_versions: Arc::clone(&state.doc_versions),
         client_versions: Arc::clone(&state.client_versions),
@@ -460,6 +655,7 @@ pub(super) fn parse_init_options(
         }
         if let Some(mode) = opts
             .pointer("/outline/mode")
+            .or_else(|| opts.get("outline").filter(|v| v.is_string()))
             .or_else(|| opts.get("outlineMode"))
             .and_then(Value::as_str)
         {
@@ -530,6 +726,28 @@ pub(super) fn parse_init_options(
         outline_active_only,
         cargo_cfg.normalized(),
     )
+}
+
+pub(super) fn parse_limit_init_options(init_params: &Value) -> (usize, usize) {
+    let mut max_refs = DEFAULT_MAX_REFERENCES;
+    let mut max_incoming = DEFAULT_MAX_INCOMING_CALLS;
+    if let Some(opts) = init_params.get("initializationOptions") {
+        if let Some(v) = opts
+            .get("maxReferences")
+            .or_else(|| opts.pointer("/limits/references"))
+            .and_then(Value::as_u64)
+        {
+            max_refs = v as usize;
+        }
+        if let Some(v) = opts
+            .get("maxIncomingCalls")
+            .or_else(|| opts.pointer("/limits/incomingCalls"))
+            .and_then(Value::as_u64)
+        {
+            max_incoming = v as usize;
+        }
+    }
+    (max_refs, max_incoming)
 }
 
 pub(super) fn resolve_workspace_root(
@@ -801,6 +1019,14 @@ pub(super) fn apply_verified_file_sigs_fast(
 #[cold]
 #[inline(never)]
 pub(super) fn refresh_freshness_from_stamp(state: &mut ServerState) {
+    let Some(expected_sig) = state.world_file_sig else {
+        return;
+    };
+    if world_file_sig(&state.world_path) != Some(expected_sig) {
+        // Another writer already replaced `world.ridx` on disk; never pair Generation B's stamp
+        // or current disk mtimes with Generation A's loaded engine.
+        return;
+    }
     let audit = rsym_index::audit_world_stamp(
         &state.world_path,
         &state.manifest_path,
@@ -808,6 +1034,9 @@ pub(super) fn refresh_freshness_from_stamp(state: &mut ServerState) {
         state.allow_proc_macros,
         &state.cargo_cfg,
     );
+    if world_file_sig(&state.world_path) != Some(expected_sig) {
+        return;
+    }
     if audit.stamp_valid {
         let (sigs, stale_files, stale_dirs) =
             freshness_state_from_audit(&audit, state.engine.as_deref().map(NavEngine::world));
@@ -872,10 +1101,6 @@ pub(super) fn record_watched_file_changes(
     changes: &[crate::proto::FileEvent],
 ) -> bool {
     let mut relevant = false;
-    let non_ws_dirs = state
-        .engine
-        .as_deref()
-        .map(|e| non_workspace_crate_dirs(e.world()));
     for ev in changes {
         let Some(path) = uri_to_path(&ev.uri) else {
             continue;
@@ -900,35 +1125,75 @@ pub(super) fn record_watched_file_changes(
         if !is_rs && !is_manifest {
             continue;
         }
-        relevant = true;
         let key = canonical_key_tolerant(&path);
         let cur_sig = stat_file_sig(&key);
         let recorded = state.indexed_file_sigs.get(&key).copied();
-        if is_rs {
-            let changed = match recorded {
-                Some(rec) => cur_sig != Some(rec),
-                None => state
-                    .engine
-                    .as_deref()
-                    .is_some_and(|e| world_contains_source_path(e.world(), &key)),
-            };
-            if changed {
-                Arc::make_mut(&mut state.stale_disk_files).insert(key);
+        let is_create_or_delete = matches!(ev.r#type, 1 | 3) || cur_sig.is_none();
+
+        if is_manifest {
+            // Always preserve manifest/toolchain/config changes (never coalesce away).
+            relevant = true;
+            if let Some(sig) = cur_sig {
+                state.observed_disk_changes.insert(key.clone(), sig);
+            } else {
+                state.observed_disk_changes.remove(&key);
             }
-        } else if file_name == Some("Cargo.toml")
-            && recorded.is_none_or(|rec| cur_sig != Some(rec))
-            && let Some(parent) = key.parent()
-        {
-            let dir_key = canonical_key_tolerant(parent);
-            if non_ws_dirs
-                .as_ref()
-                .is_some_and(|dirs| dirs.contains(&dir_key))
+            if file_name == Some("Cargo.toml")
+                && recorded.is_none_or(|rec| cur_sig != Some(rec))
+                && let Some(parent) = key.parent()
             {
-                let stale_dirs = Arc::make_mut(&mut state.stale_crate_dirs);
-                if !stale_dirs.contains(&dir_key) {
-                    stale_dirs.push(dir_key);
+                let dir_key = canonical_key_tolerant(parent);
+                if state.non_ws_crate_dirs.contains(&dir_key) {
+                    let stale_dirs = Arc::make_mut(&mut state.stale_crate_dirs);
+                    if !stale_dirs.contains(&dir_key) {
+                        stale_dirs.push(dir_key);
+                    }
                 }
             }
+            continue;
+        }
+
+        // `.rs` source file event:
+        if is_create_or_delete {
+            // Strictly preserve creates, deletes, and renames (delete + create).
+            relevant = true;
+            if let Some(sig) = cur_sig {
+                state.observed_disk_changes.insert(key.clone(), sig);
+                state.watcher_observed_sigs.insert(key.clone(), sig);
+            } else {
+                state.observed_disk_changes.remove(&key);
+                state.watcher_observed_sigs.remove(&key);
+            }
+            let track_stale = recorded.is_some()
+                || state
+                    .engine
+                    .as_deref()
+                    .is_some_and(|e| world_contains_source_path(e.world(), &key));
+            if track_stale {
+                Arc::make_mut(&mut state.stale_disk_files).insert(key);
+            }
+            continue;
+        }
+
+        // Ordinary modify event (`type == 0 | 2`) with a live on-disk signature:
+        // coalesce duplicate echoes of an already-indexed signature OR an already-scheduled
+        // `didSave`/watcher change with the exact same `(len, mtime_sec, mtime_nsec)`.
+        let sig = cur_sig.expect("cur_sig is Some when !is_create_or_delete");
+        if recorded == Some(sig) || state.observed_disk_changes.get(&key) == Some(&sig) {
+            continue;
+        }
+        state.observed_disk_changes.insert(key.clone(), sig);
+        state.watcher_observed_sigs.insert(key.clone(), sig);
+        relevant = true;
+        let changed = match recorded {
+            Some(rec) => sig != rec,
+            None => state
+                .engine
+                .as_deref()
+                .is_some_and(|e| world_contains_source_path(e.world(), &key)),
+        };
+        if changed {
+            Arc::make_mut(&mut state.stale_disk_files).insert(key);
         }
     }
     relevant
@@ -976,9 +1241,41 @@ pub(super) fn handle_index_done(
     let mut retired_engine = None;
     match res {
         Ok(ok) if ok.completeness == IndexCompleteness::Full => {
+            let same_world_hash = state.engine_state == EngineState::Full
+                && state.active_degraded_world.is_none()
+                && state
+                    .engine
+                    .as_ref()
+                    .is_some_and(|cur| cur.world().checksum() == ok.engine.world().checksum());
+            if same_world_hash {
+                // No-op refresh: keep the active engine, avoid bumping `world_gen`, and preserve
+                // dirty overlays & deferred completion/inlay resolve tokens!
+                if !ok.ws_manifest_snapshot.is_empty() {
+                    state.full_manifest_snapshot = ok.ws_manifest_snapshot;
+                }
+                if ok.world_sig.is_some() {
+                    state.world_file_sig = ok.world_sig;
+                }
+                state.rejected_world_sig = None;
+                state.retry_attempt = 0;
+                state.next_retry_at = None;
+                state.last_error_notice_key = None;
+                if let Some(verified_sigs) = ok.verified_file_sigs {
+                    apply_verified_file_sigs_fast(state, verified_sigs);
+                } else {
+                    refresh_freshness_from_stamp(state);
+                }
+                prune_observed_disk_changes(state);
+                reconcile_clean_docs_without_world_swap(state);
+                drop(ok.engine);
+                send_progress_end(connection, state, &ok.summary_msg);
+                return None;
+            }
+            let non_ws_dirs = non_workspace_crate_dirs(ok.engine.world());
             let old_degraded = state.active_degraded_world.take();
             let old_engine = state.engine.replace(ok.engine);
             state.engine_state = EngineState::Full;
+            state.non_ws_crate_dirs = non_ws_dirs;
             state.full_manifest_snapshot = ok.ws_manifest_snapshot;
             state.world_file_sig = ok.world_sig;
             state.rejected_world_sig = None;
@@ -991,6 +1288,7 @@ pub(super) fn handle_index_done(
             } else {
                 refresh_freshness_from_stamp(state);
             }
+            prune_observed_disk_changes(state);
             reconcile_docs_after_world_swap(state);
             if let Some(p) = old_degraded {
                 drop(old_engine);
@@ -998,7 +1296,7 @@ pub(super) fn handle_index_done(
             } else {
                 retired_engine = old_engine;
             }
-            send_progress_end(connection, &ok.summary_msg);
+            send_progress_end(connection, state, &ok.summary_msg);
         }
         Ok(ok) => {
             // Degraded `WorkspaceOnly` snapshot from offline `--no-deps`.
@@ -1041,13 +1339,16 @@ pub(super) fn handle_index_done(
                 );
                 send_progress_end(
                     connection,
+                    state,
                     &format!("Stale index ({}): {reason}", cat.label()),
                 );
                 notify_index_status_once(connection, state, EngineState::StaleFull, cat, notice, 2);
             } else {
+                let non_ws_dirs = non_workspace_crate_dirs(ok.engine.world());
                 let old_degraded = state.active_degraded_world.take();
                 let old_engine = state.engine.replace(ok.engine);
                 state.engine_state = EngineState::WorkspaceOnly;
+                state.non_ws_crate_dirs = non_ws_dirs;
                 state.active_degraded_world = ok.degraded_world_path;
                 // Record any pre-existing canonical `world.ridx` signature as already observed so
                 // `maybe_reload_external_world` never regresses back to a stale on-disk snapshot,
@@ -1055,6 +1356,7 @@ pub(super) fn handle_index_done(
                 state.world_file_sig = world_file_sig(&state.world_path);
                 state.world_gen = state.world_gen.wrapping_add(1);
                 refresh_freshness_from_workspace_only(state);
+                prune_observed_disk_changes(state);
                 reconcile_docs_after_world_swap(state);
                 if let Some(p) = old_degraded {
                     drop(old_engine);
@@ -1068,7 +1370,7 @@ pub(super) fn handle_index_done(
                     "rsym degraded to workspace-only mode ({}): {reason}. External dependencies are unavailable; run `{CMD_RETRY_INDEX}` after fixing dependencies.",
                     cat.label()
                 );
-                send_progress_end(connection, &ok.summary_msg);
+                send_progress_end(connection, state, &ok.summary_msg);
                 notify_index_status_once(
                     connection,
                     state,
@@ -1086,6 +1388,8 @@ pub(super) fn handle_index_done(
             }
         }
         Err(fail) => {
+            state.observed_disk_changes.clear();
+            state.watcher_observed_sigs.clear();
             if matches!(
                 state.engine_state,
                 EngineState::Full | EngineState::StaleFull
@@ -1099,6 +1403,7 @@ pub(super) fn handle_index_done(
                 );
                 send_progress_end(
                     connection,
+                    state,
                     &format!(
                         "Index error ({}): {} (stale index retained)",
                         fail.category.label(),
@@ -1126,6 +1431,7 @@ pub(super) fn handle_index_done(
                 );
                 send_progress_end(
                     connection,
+                    state,
                     &format!(
                         "Index error ({}): {} ({scope_note})",
                         fail.category.label(),
@@ -1152,18 +1458,45 @@ pub(super) fn handle_index_done(
     retired_engine
 }
 
-pub(super) fn spawn_background_index(
-    connection: &Connection,
-    state: &mut ServerState,
-    tx: &Sender<IndexDone>,
-    allow_degraded_reuse: bool,
-) {
-    state.indexing_in_flight = true;
-    state.index_gen = state.index_gen.wrapping_add(1);
-    let index_gen = state.index_gen;
+pub(super) fn handle_server_request_response(state: &mut ServerState, resp: Response) {
+    let Some(kind) = state.pending_server_reqs.remove(&resp.id) else {
+        return;
+    };
+    if let Some(err) = resp.error {
+        match kind {
+            ServerRequestKind::WorkDoneProgressCreate => {
+                // Client explicitly rejected `window/workDoneProgress/create`; suppress subsequent
+                // progress requests/notifications cleanly.
+                state.work_done_progress_active = false;
+            }
+            ServerRequestKind::RegisterCapability => {
+                state.watch_registration_failed = true;
+                eprintln!(
+                    "rsym-lsp: client rejected dynamic file-watcher registration ({}: {})",
+                    err.code, err.message
+                );
+            }
+            ServerRequestKind::InlayHintRefresh => {}
+        }
+    }
+}
+
+pub(super) fn send_progress_begin(connection: &Connection, state: &mut ServerState, message: &str) {
+    if !state.work_done_progress_active {
+        return;
+    }
     state.progress_seq += 1;
+    let req_id = RequestId::from(format!("rsym-prog-{}", state.progress_seq));
+    if state.pending_server_reqs.len() >= 128 {
+        state
+            .pending_server_reqs
+            .retain(|_, k| *k == ServerRequestKind::RegisterCapability);
+    }
+    state
+        .pending_server_reqs
+        .insert(req_id.clone(), ServerRequestKind::WorkDoneProgressCreate);
     let create_req = Request::new(
-        RequestId::from(format!("rsym-prog-{}", state.progress_seq)),
+        req_id,
         "window/workDoneProgress/create".to_owned(),
         json!({ "token": PROGRESS_TOKEN }),
     );
@@ -1174,9 +1507,21 @@ pub(super) fn spawn_background_index(
             "$/progress".to_owned(),
             json!({
                 "token": PROGRESS_TOKEN,
-                "value": { "kind": "begin", "title": "rsym", "message": "Indexing workspace..." }
+                "value": { "kind": "begin", "title": "rsym", "message": message }
             }),
         )));
+}
+
+pub(super) fn spawn_background_index(
+    connection: &Connection,
+    state: &mut ServerState,
+    tx: &Sender<IndexDone>,
+    allow_degraded_reuse: bool,
+) {
+    state.indexing_in_flight = true;
+    state.index_gen = state.index_gen.wrapping_add(1);
+    let index_gen = state.index_gen;
+    send_progress_begin(connection, state, "Indexing workspace...");
 
     // Re-read `<ws_root>/.rsym.toml` before launching background indexing so live edits to
     // `.rsym.toml` take effect immediately without restarting `rsym-lsp`.
@@ -1185,6 +1530,7 @@ pub(super) fn spawn_background_index(
     if refreshed_cfg != state.cargo_cfg {
         state.cargo_cfg = refreshed_cfg;
         state.active_cfg = build_in_process_cfg(&state.cargo_cfg);
+        state.diag_runner.set_cargo_cfg(state.cargo_cfg.clone());
     }
 
     let opts = IndexOptions {
@@ -1222,61 +1568,35 @@ pub(super) fn spawn_background_index(
                                 "Refreshed {} crates ({} defs) in {} ms",
                                 report.crates_total, report.defs, report.wall_ms
                             );
-                            if let Some(sig) = report.world_sig
-                                && let Ok(eng) = NavEngine::open(&opts.world_path)
-                            {
-                                attach_verified_world_plan(
-                                    &eng,
-                                    rsym_index::VerifiedWorldPlan {
-                                        host_cfg_raw: report.host_cfg_raw,
-                                        ws_crate_features: report.ws_crate_features,
-                                        ws_manifest_snapshot: report.ws_manifest_snapshot.clone(),
-                                    },
-                                    &opts.cargo_cfg,
-                                );
+                            let report_plan = Some(rsym_index::VerifiedWorldPlan {
+                                host_cfg_raw: report.host_cfg_raw,
+                                ws_crate_features: report.ws_crate_features,
+                                ws_manifest_snapshot: report.ws_manifest_snapshot.clone(),
+                            });
+                            if let Some(verified) = open_engine_for_published_report(
+                                &opts,
+                                report.world_sig,
+                                report_plan,
+                                report.ws_manifest_snapshot,
+                                report.verified_file_sigs,
+                            ) {
                                 Ok(IndexSuccess {
-                                    engine: Arc::new(eng),
-                                    world_sig: Some(sig),
+                                    engine: verified.engine,
+                                    world_sig: Some(verified.world_sig),
                                     completeness: IndexCompleteness::Full,
                                     degraded_world_path: None,
                                     degraded_reason: None,
                                     error_category: None,
-                                    ws_manifest_snapshot: report.ws_manifest_snapshot,
-                                    verified_file_sigs: report.verified_file_sigs,
+                                    ws_manifest_snapshot: verified.ws_manifest_snapshot,
+                                    verified_file_sigs: verified.verified_file_sigs,
                                     summary_msg,
                                 })
                             } else {
-                                match open_verified_engine(
-                                    &opts.world_path,
-                                    &opts.manifest_path,
-                                    opts.include_std,
-                                    opts.allow_proc_macros,
-                                    &opts.cargo_cfg,
-                                ) {
-                                    VerifiedOpen::Loaded(eng, sig, snap) => Ok(IndexSuccess {
-                                        engine: eng,
-                                        world_sig: Some(sig),
-                                        completeness: IndexCompleteness::Full,
-                                        degraded_world_path: None,
-                                        degraded_reason: None,
-                                        error_category: None,
-                                        ws_manifest_snapshot: if report
-                                            .ws_manifest_snapshot
-                                            .is_empty()
-                                        {
-                                            snap
-                                        } else {
-                                            report.ws_manifest_snapshot
-                                        },
-                                        verified_file_sigs: report.verified_file_sigs,
-                                        summary_msg,
-                                    }),
-                                    _ => run_isolated_indexer_child(
-                                        &opts,
-                                        &degraded_world,
-                                        allow_degraded_reuse,
-                                    ),
-                                }
+                                run_isolated_indexer_child(
+                                    &opts,
+                                    &degraded_world,
+                                    allow_degraded_reuse,
+                                )
                             }
                         }
                         Ok(None) | Err(_) => {
@@ -1314,6 +1634,7 @@ pub(super) fn open_degraded_engine(
     ws_crate_features: Vec<(u16, Vec<String>)>,
     cargo_cfg: &CargoConfig,
 ) -> Result<Arc<NavEngine>, IndexFailure> {
+    let sig_before = world_file_sig(degraded_path);
     let eng = NavEngine::open(degraded_path).map_err(|e| {
         let raw = format!("index write error opening degraded snapshot: {e}");
         IndexFailure {
@@ -1321,6 +1642,16 @@ pub(super) fn open_degraded_engine(
             summary: sanitize_error_summary(&raw),
         }
     })?;
+    let sig_after = world_file_sig(degraded_path);
+    if sig_before.is_none()
+        || sig_before != sig_after
+        || sig_before.is_some_and(|s| eng.world().byte_len() as u64 != s.0)
+    {
+        return Err(IndexFailure {
+            category: IndexErrorCategory::Unknown,
+            summary: "degraded snapshot changed concurrently while opening".to_owned(),
+        });
+    }
     attach_verified_world_plan(
         &eng,
         rsym_index::VerifiedWorldPlan {
@@ -1387,54 +1718,30 @@ pub(super) fn run_in_process_indexer(
         "{mode} {} crates ({} defs) in {} ms",
         report.crates_total, report.defs, report.wall_ms
     );
-    if report.incremental
-        && let Some(sig) = report.world_sig
-        && let Ok(eng) = NavEngine::open(&opts.world_path)
-    {
-        attach_verified_world_plan(
-            &eng,
-            rsym_index::VerifiedWorldPlan {
-                host_cfg_raw: report.host_cfg_raw,
-                ws_crate_features: report.ws_crate_features,
-                ws_manifest_snapshot: report.ws_manifest_snapshot.clone(),
-            },
-            &opts.cargo_cfg,
-        );
-        return Ok(IndexSuccess {
-            engine: Arc::new(eng),
-            world_sig: Some(sig),
-            completeness: IndexCompleteness::Full,
-            degraded_world_path: None,
-            degraded_reason: None,
-            error_category: None,
-            ws_manifest_snapshot: report.ws_manifest_snapshot,
-            verified_file_sigs: report.verified_file_sigs,
-            summary_msg,
-        });
-    }
-    match open_verified_engine(
-        &opts.world_path,
-        &opts.manifest_path,
-        opts.include_std,
-        opts.allow_proc_macros,
-        &opts.cargo_cfg,
+    let report_plan = report.incremental.then(|| rsym_index::VerifiedWorldPlan {
+        host_cfg_raw: report.host_cfg_raw,
+        ws_crate_features: report.ws_crate_features,
+        ws_manifest_snapshot: report.ws_manifest_snapshot.clone(),
+    });
+    match open_engine_for_published_report(
+        opts,
+        report.world_sig,
+        report_plan,
+        report.ws_manifest_snapshot,
+        report.verified_file_sigs,
     ) {
-        VerifiedOpen::Loaded(eng, sig, snap) => Ok(IndexSuccess {
-            engine: eng,
-            world_sig: Some(sig),
+        Some(verified) => Ok(IndexSuccess {
+            engine: verified.engine,
+            world_sig: Some(verified.world_sig),
             completeness: IndexCompleteness::Full,
             degraded_world_path: None,
             degraded_reason: None,
             error_category: None,
-            ws_manifest_snapshot: if report.ws_manifest_snapshot.is_empty() {
-                snap
-            } else {
-                report.ws_manifest_snapshot
-            },
-            verified_file_sigs: report.verified_file_sigs,
+            ws_manifest_snapshot: verified.ws_manifest_snapshot,
+            verified_file_sigs: verified.verified_file_sigs,
             summary_msg,
         }),
-        _ => Err(IndexFailure {
+        None => Err(IndexFailure {
             category: IndexErrorCategory::Unknown,
             summary: "indexed world replaced concurrently by another configuration".to_owned(),
         }),
@@ -1457,6 +1764,8 @@ pub(super) struct IndexerChildSummary {
     pub(super) completeness: IndexCompleteness,
     #[serde(default)]
     pub(super) effective_world_path: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) world_sig: Option<FileSig>,
     #[serde(default)]
     pub(super) degraded_reason: Option<String>,
     #[serde(default)]
@@ -1601,32 +1910,32 @@ pub(super) fn run_isolated_indexer_child(
     } else {
         "Indexed workspace".to_owned()
     };
-    let parsed_snap = parsed_opt
-        .map(|p| p.ws_manifest_snapshot)
-        .unwrap_or_default();
-    match open_verified_engine(
-        &opts.world_path,
-        &opts.manifest_path,
-        opts.include_std,
-        opts.allow_proc_macros,
-        &opts.cargo_cfg,
-    ) {
-        VerifiedOpen::Loaded(eng, sig, snap) => Ok(IndexSuccess {
-            engine: eng,
-            world_sig: Some(sig),
+    let (expected_sig, child_plan, parsed_snap) = match parsed_opt {
+        Some(p) => {
+            let has_cfg = p.host_cfg_raw.is_some();
+            let ws_manifest_snapshot = p.ws_manifest_snapshot;
+            let plan = has_cfg.then(|| rsym_index::VerifiedWorldPlan {
+                host_cfg_raw: p.host_cfg_raw,
+                ws_crate_features: p.ws_crate_features,
+                ws_manifest_snapshot: ws_manifest_snapshot.clone(),
+            });
+            (p.world_sig, plan, ws_manifest_snapshot)
+        }
+        None => (None, None, Vec::new()),
+    };
+    match open_engine_for_published_report(opts, expected_sig, child_plan, parsed_snap, None) {
+        Some(verified) => Ok(IndexSuccess {
+            engine: verified.engine,
+            world_sig: Some(verified.world_sig),
             completeness: IndexCompleteness::Full,
             degraded_world_path: None,
             degraded_reason: None,
             error_category: None,
-            ws_manifest_snapshot: if parsed_snap.is_empty() {
-                snap
-            } else {
-                parsed_snap
-            },
+            ws_manifest_snapshot: verified.ws_manifest_snapshot,
             verified_file_sigs: None,
             summary_msg,
         }),
-        _ => Err(IndexFailure {
+        None => Err(IndexFailure {
             category: IndexErrorCategory::Unknown,
             summary: "indexed world replaced concurrently by another configuration".to_owned(),
         }),
@@ -1638,26 +1947,17 @@ pub(super) fn send_progress_instant(
     state: &mut ServerState,
     message: &str,
 ) {
-    state.progress_seq += 1;
-    let create_req = Request::new(
-        RequestId::from(format!("rsym-prog-{}", state.progress_seq)),
-        "window/workDoneProgress/create".to_owned(),
-        json!({ "token": PROGRESS_TOKEN }),
-    );
-    let _ = connection.sender.send(Message::Request(create_req));
-    let _ = connection
-        .sender
-        .send(Message::Notification(Notification::new(
-            "$/progress".to_owned(),
-            json!({
-                "token": PROGRESS_TOKEN,
-                "value": { "kind": "begin", "title": "rsym", "message": "Checking index..." }
-            }),
-        )));
-    send_progress_end(connection, message);
+    if !state.work_done_progress_active {
+        return;
+    }
+    send_progress_begin(connection, state, "Checking index...");
+    send_progress_end(connection, state, message);
 }
 
-pub(super) fn send_progress_end(connection: &Connection, message: &str) {
+pub(super) fn send_progress_end(connection: &Connection, state: &ServerState, message: &str) {
+    if !state.work_done_progress_active {
+        return;
+    }
     let _ = connection
         .sender
         .send(Message::Notification(Notification::new(
@@ -1675,12 +1975,256 @@ pub(super) struct NotificationAction {
     pub(super) diagnostics: bool,
     pub(super) closed_doc: Option<(PathBuf, String, usize)>,
     pub(super) cancel_syntax_key: Option<PathBuf>,
+    pub(super) cancel_all_syntax: bool,
+    pub(super) refresh_inlay_hints: bool,
+    pub(super) republish_diag_uris: Vec<String>,
 }
 
 pub(super) fn is_rust_source_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+}
+
+pub(super) fn handle_did_change_configuration(
+    state: &mut ServerState,
+    params: Value,
+) -> NotificationAction {
+    let mut action = NotificationAction::default();
+    let Some(raw_settings) = params.get("settings") else {
+        return action;
+    };
+    let opts = raw_settings
+        .get("rsym")
+        .filter(|v| v.is_object())
+        .unwrap_or(raw_settings);
+    if !opts.is_object() {
+        return action;
+    }
+
+    // 1. Outline mode (`outline.mode` / `outline` / `outlineMode`).
+    if let Some(mode) = opts
+        .pointer("/outline/mode")
+        .or_else(|| opts.get("outline").filter(|v| v.is_string()))
+        .or_else(|| opts.get("outlineMode"))
+        .and_then(Value::as_str)
+    {
+        if mode.eq_ignore_ascii_case("all") {
+            state.outline_active_only = false;
+        } else if mode.eq_ignore_ascii_case("active") {
+            state.outline_active_only = true;
+        }
+    }
+
+    // 2. Inlay hints (`inlayHints`, `inlayHints.enabled`/`enable`, `inlayHints.parameterNames`).
+    let prev_inlay = state.inlay_hints_enabled;
+    let prev_inlay_params = state.inlay_parameter_names;
+    if let Some(ih) = opts.get("inlayHints") {
+        if let Some(b) = ih.as_bool() {
+            state.inlay_hints_enabled = b;
+        } else if ih.is_object() {
+            if let Some(b) = ih
+                .get("enabled")
+                .or_else(|| ih.get("enable"))
+                .and_then(Value::as_bool)
+            {
+                state.inlay_hints_enabled = b;
+            }
+            if let Some(b) = ih.get("parameterNames").and_then(Value::as_bool) {
+                state.inlay_parameter_names = b;
+            }
+        }
+    }
+    if state.inlay_hints_enabled != prev_inlay || state.inlay_parameter_names != prev_inlay_params {
+        action.refresh_inlay_hints = true;
+    }
+
+    // 3. Configurable result caps (`maxReferences`, `maxIncomingCalls`).
+    if let Some(v) = opts
+        .get("maxReferences")
+        .or_else(|| opts.pointer("/limits/references"))
+        .and_then(Value::as_u64)
+    {
+        state.max_references = v as usize;
+    }
+    if let Some(v) = opts
+        .get("maxIncomingCalls")
+        .or_else(|| opts.pointer("/limits/incomingCalls"))
+        .and_then(Value::as_u64)
+    {
+        state.max_incoming_calls = v as usize;
+    }
+
+    // 4. Real-time syntax diagnostics (`syntaxDiagnostics`), honoring CLI hard override.
+    if let Some(sd) = opts.get("syntaxDiagnostics") {
+        let requested = sd.as_bool().or_else(|| {
+            sd.get("enable")
+                .or_else(|| sd.get("enabled"))
+                .and_then(Value::as_bool)
+        });
+        if let Some(b) = requested
+            && (!b || !state.syntax_diagnostics_forced_off)
+            && b != state.syntax_diagnostics_enabled
+        {
+            state.syntax_diagnostics_enabled = b;
+            if !b {
+                action.cancel_all_syntax = true;
+                state.syntax_rt.pending.clear();
+                state.syntax_rt.last_checked_sig.clear();
+                for (uri, _) in state.syntax_diags.drain() {
+                    action.republish_diag_uris.push(uri);
+                }
+            } else {
+                let now = Instant::now();
+                for (key, doc) in &state.docs {
+                    if is_rust_source_path(&doc.path) {
+                        state.syntax_rt.pending.insert(
+                            key.clone(),
+                            PendingSyntaxCheck {
+                                uri: doc.uri.clone(),
+                                scheduled_at: now,
+                                due_at: now,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Opt-in Cargo diagnostics (`diagnostics`, `check.command`, `checkOnSave.command`),
+    //    strictly honoring CLI `--no-diagnostics` trust boundary.
+    let prev_diag_enabled = state.diag_runner.is_enabled();
+    let prev_check_cmd = state.diag_runner.check_cmd().to_owned();
+    let mut new_diag_enabled = prev_diag_enabled;
+    let mut new_check_cmd = prev_check_cmd.clone();
+    if let Some(cmd) = opts
+        .pointer("/check/command")
+        .or_else(|| opts.pointer("/checkOnSave/command"))
+        .and_then(Value::as_str)
+    {
+        new_check_cmd = normalize_check_cmd(cmd);
+    }
+    if let Some(d) = opts.get("diagnostics") {
+        if let Some(b) = d.as_bool() {
+            if !b || !state.diagnostics_forced_off {
+                new_diag_enabled = b;
+            }
+        } else if let Some(s) = d.as_str() {
+            let lower = s.to_ascii_lowercase();
+            if matches!(lower.as_str(), "off" | "0" | "false") {
+                new_diag_enabled = false;
+            } else if !state.diagnostics_forced_off {
+                if lower == "clippy" {
+                    new_diag_enabled = true;
+                    new_check_cmd = "clippy".to_owned();
+                } else if matches!(lower.as_str(), "check" | "on" | "1" | "true") {
+                    new_diag_enabled = true;
+                    new_check_cmd = "check".to_owned();
+                }
+            }
+        } else if let Some(b) = d
+            .get("enable")
+            .or_else(|| d.get("enabled"))
+            .and_then(Value::as_bool)
+            && (!b || !state.diagnostics_forced_off)
+        {
+            new_diag_enabled = b;
+        }
+    }
+    if new_check_cmd != prev_check_cmd {
+        state.diag_runner.set_check_cmd(&new_check_cmd);
+    }
+    if new_diag_enabled != prev_diag_enabled {
+        state.diag_runner.set_enabled(new_diag_enabled);
+        if !new_diag_enabled {
+            state.cargo_diag_doc_versions.clear();
+            state.compiler_quick_fixes = Arc::new(FxHashMap::default());
+            for (uri, _) in state.cargo_diags.drain() {
+                if !action.republish_diag_uris.contains(&uri) {
+                    action.republish_diag_uris.push(uri);
+                }
+            }
+        } else {
+            action.diagnostics = true;
+        }
+    } else if new_diag_enabled && new_check_cmd != prev_check_cmd {
+        action.diagnostics = true;
+    }
+
+    // 6. Proc-macros toggle (`procMacros`), honoring CLI `--no-proc-macros`.
+    if let Some(pm) = opts.get("procMacros") {
+        let requested = pm
+            .as_bool()
+            .or_else(|| pm.get("enable").and_then(Value::as_bool));
+        if let Some(b) = requested
+            && (!b || !state.proc_macros_forced_off)
+            && b != state.allow_proc_macros
+        {
+            state.allow_proc_macros = b;
+            action.reindex = true;
+        }
+    }
+
+    // 7. Cargo target/feature configuration updates (`cargo.*`).
+    if let Some(cargo_obj) = opts.get("cargo").filter(|v| v.is_object()) {
+        let mut next_init = state.init_cargo_cfg.clone();
+        if let Some(t) = cargo_obj.get("target") {
+            next_init.target = t
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        let explicit_all_features = cargo_obj.get("allFeatures").and_then(Value::as_bool);
+        if let Some(b) = explicit_all_features {
+            next_init.all_features = b;
+        }
+        if let Some(b) = cargo_obj.get("noDefaultFeatures").and_then(Value::as_bool) {
+            next_init.no_default_features = b;
+        }
+        if let Some(fv) = cargo_obj.get("features") {
+            next_init.features.clear();
+            if explicit_all_features.is_none() {
+                next_init.all_features = false;
+            }
+            if let Some(s) = fv.as_str() {
+                if s.eq_ignore_ascii_case("all") {
+                    next_init.all_features = true;
+                } else {
+                    for part in s.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            next_init.features.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            } else if let Some(arr) = fv.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        next_init.features.push(s.to_owned());
+                    }
+                }
+            }
+        }
+        let next_init = next_init.normalized();
+        if next_init != state.init_cargo_cfg {
+            state.init_cargo_cfg = next_init;
+            let resolved =
+                rsym_index::resolve_cargo_config_with_file(&state.ws_root, &state.init_cargo_cfg);
+            if resolved != state.cargo_cfg {
+                state.cargo_cfg = resolved;
+                state.active_cfg = build_in_process_cfg(&state.cargo_cfg);
+                state.diag_runner.set_cargo_cfg(state.cargo_cfg.clone());
+                action.reindex = true;
+                if state.diag_runner.is_enabled() {
+                    action.diagnostics = true;
+                }
+            }
+        }
+    }
+
+    action
 }
 
 pub(super) fn handle_notification(
@@ -1732,6 +2276,7 @@ pub(super) fn handle_notification(
                         text,
                         is_dirty,
                         parsed: None,
+                        line_index: None,
                     },
                 );
                 if is_dirty {
@@ -1762,13 +2307,26 @@ pub(super) fn handle_notification(
                         return NotificationAction::default();
                     };
                 let uri = p.text_document.uri;
-                let current = if p.content_changes.iter().any(|c| c.range.is_none()) {
-                    apply_content_changes(None, p.content_changes)
-                } else if let Some(d) = state.docs.get(&key) {
-                    apply_content_changes(Some(d.text.as_ref()), p.content_changes)
+                let (current, new_line_index) = if let Some(doc) = state.docs.get_mut(&key) {
+                    let next = apply_content_changes_with_index(
+                        Some(doc.text.as_ref()),
+                        &mut doc.line_index,
+                        p.content_changes,
+                    );
+                    (next, None)
                 } else {
-                    let disk = fs::read_to_string(&path).ok();
-                    apply_content_changes(disk.as_deref(), p.content_changes)
+                    let disk = if p.content_changes.iter().any(|c| c.range.is_none()) {
+                        None
+                    } else {
+                        fs::read_to_string(&path).ok()
+                    };
+                    let mut idx = None;
+                    let next = apply_content_changes_with_index(
+                        disk.as_deref(),
+                        &mut idx,
+                        p.content_changes,
+                    );
+                    (next, idx)
                 };
                 let text: Arc<str> = Arc::from(current);
                 let doc_ver = state.next_doc_version;
@@ -1804,6 +2362,10 @@ pub(super) fn handle_notification(
                         },
                     );
                 }
+                let mut republish_diag_uris = Vec::new();
+                if state.cargo_diags.contains_key(&uri) {
+                    republish_diag_uris.push(uri.clone());
+                }
                 if let Some(doc) = state.docs.get_mut(&key) {
                     doc.text = text;
                     doc.is_dirty = true;
@@ -1817,12 +2379,14 @@ pub(super) fn handle_notification(
                             text,
                             is_dirty: true,
                             parsed: None,
+                            line_index: new_line_index,
                         },
                     );
                 }
                 state.dirty_overlay_stale = true;
                 return NotificationAction {
                     cancel_syntax_key,
+                    republish_diag_uris,
                     ..NotificationAction::default()
                 };
             }
@@ -1836,22 +2400,15 @@ pub(super) fn handle_notification(
                     .cloned()
                     .or_else(|| uri_to_path(&p.text_document.uri).map(|path| canonical_key(&path)));
                 if let Some(key) = key_opt {
-                    if is_rust_source_path(&key)
-                        && state
-                            .indexed_file_sigs
-                            .get(&key)
-                            .copied()
-                            .is_none_or(|rec| stat_file_sig(&key) != Some(rec))
-                    {
-                        Arc::make_mut(&mut state.stale_disk_files).insert(key.clone());
-                    }
+                    let cur_sig = stat_file_sig(&key);
+                    let is_rs = is_rust_source_path(&key);
                     if state.syntax_diagnostics_enabled
-                        && is_rust_source_path(&key)
+                        && is_rs
                         && let Some(doc) = state.docs.get(&key)
                     {
                         let now = Instant::now();
                         state.syntax_rt.pending.insert(
-                            key,
+                            key.clone(),
                             PendingSyntaxCheck {
                                 uri: doc.uri.clone(),
                                 scheduled_at: now,
@@ -1859,11 +2416,50 @@ pub(super) fn handle_notification(
                             },
                         );
                     }
+                    // Coalesce `didSave` if an identical `(key, cur_sig)` watcher event is already
+                    // in-flight OR already completed indexing this exact save moments ago!
+                    if is_rs && let Some(sig) = cur_sig {
+                        let watcher_in_flight = state.observed_disk_changes.get(&key) == Some(&sig)
+                            && state.indexing_in_flight;
+                        let watcher_already_indexed = state.watcher_observed_sigs.get(&key)
+                            == Some(&sig)
+                            && state.indexed_file_sigs.get(&key) == Some(&sig)
+                            && state.engine_state == EngineState::Full;
+                        if watcher_in_flight || watcher_already_indexed {
+                            if watcher_already_indexed {
+                                state.watcher_observed_sigs.remove(&key);
+                                if let Some(doc) = state.docs.get_mut(&key)
+                                    && doc.is_dirty
+                                    && file_matches_text(&doc.path, &doc.text)
+                                {
+                                    doc.is_dirty = false;
+                                    doc.parsed = None;
+                                    Arc::make_mut(&mut state.doc_versions).remove(&key);
+                                    state.dirty_overlay_stale = true;
+                                }
+                            }
+                            return NotificationAction::default();
+                        }
+                    }
+                    state.watcher_observed_sigs.remove(&key);
+                    if let Some(sig) = cur_sig {
+                        state.observed_disk_changes.insert(key.clone(), sig);
+                    } else {
+                        state.observed_disk_changes.remove(&key);
+                    }
+                    if is_rs
+                        && state
+                            .indexed_file_sigs
+                            .get(&key)
+                            .copied()
+                            .is_none_or(|rec| cur_sig != Some(rec))
+                    {
+                        Arc::make_mut(&mut state.stale_disk_files).insert(key);
+                    }
                     return NotificationAction {
                         reindex: true,
                         diagnostics: true,
-                        closed_doc: None,
-                        cancel_syntax_key: None,
+                        ..NotificationAction::default()
                     };
                 }
             }
@@ -1888,8 +2484,13 @@ pub(super) fn handle_notification(
                             state.dirty_overlay_stale = true;
                         }
                     }
-                    if !state.docs.values().any(|d| d.is_dirty) && !state.dirty_overlay.is_empty() {
+                    if !state.docs.values().any(|d| d.is_dirty)
+                        && (!state.dirty_overlay.is_empty()
+                            || !state.dirty_docs_snapshot.is_empty())
+                    {
                         state.dirty_overlay = Arc::new(DirtyOverlay::new());
+                        state.dirty_docs_snapshot = Arc::new(Vec::new());
+                        state.overlay_gen = state.overlay_gen.wrapping_add(1);
                         state.dirty_overlay_stale = false;
                     }
                     if state.docs.is_empty() {
@@ -1911,10 +2512,8 @@ pub(super) fn handle_notification(
                     }
                     mimalloc_collect();
                     return NotificationAction {
-                        reindex: false,
-                        diagnostics: false,
                         closed_doc: Some((key, uri, closed_bytes)),
-                        cancel_syntax_key: None,
+                        ..NotificationAction::default()
                     };
                 }
             }
@@ -1927,12 +2526,12 @@ pub(super) fn handle_notification(
                 return NotificationAction {
                     reindex: true,
                     diagnostics: true,
-                    closed_doc: None,
-                    cancel_syntax_key: None,
+                    ..NotificationAction::default()
                 };
             }
             NotificationAction::default()
         }
+        "workspace/didChangeConfiguration" => handle_did_change_configuration(state, not.params),
         _ => NotificationAction::default(),
     }
 }

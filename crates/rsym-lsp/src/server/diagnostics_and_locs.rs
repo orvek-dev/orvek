@@ -99,21 +99,43 @@ pub(super) fn effective_diagnostics_for_uri<'a>(
     state: &'a ServerState,
     uri: &str,
 ) -> &'a [Diagnostic] {
-    let is_open_dirty = uri_to_path(uri)
-        .and_then(|p| state.docs.get(&canonical_key(&p)))
-        .is_some_and(|d| d.is_dirty);
     let syntax = state
         .syntax_diags
         .get(uri)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let cargo = state.cargo_diags.get(uri).map(Vec::as_slice).unwrap_or(&[]);
-    if is_open_dirty {
-        if !syntax.is_empty() { syntax } else { cargo }
-    } else if !cargo.is_empty() {
-        cargo
-    } else {
-        syntax
+    let doc_state = uri_to_path(uri).and_then(|p| {
+        let key = canonical_key(&p);
+        let doc = state.docs.get(&key)?;
+        let cur_ver = state.doc_versions.get(&key).copied().unwrap_or(0);
+        let cargo_ver = state
+            .cargo_diag_doc_versions
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        Some((doc.is_dirty, cur_ver != cargo_ver))
+    });
+    match doc_state {
+        Some((true, true)) => {
+            // Document is dirty and its content changed after the active Cargo run started:
+            // suppress stale Cargo diagnostics so outdated squiggles do not flash on edited text.
+            syntax
+        }
+        Some((true, false)) => {
+            if !syntax.is_empty() {
+                syntax
+            } else {
+                cargo
+            }
+        }
+        _ => {
+            if !cargo.is_empty() {
+                cargo
+            } else {
+                syntax
+            }
+        }
     }
 }
 
@@ -194,6 +216,7 @@ pub(super) fn handle_cargo_diagnostics_batch(
 ) {
     state.last_diag_gen = batch.generation;
     state.cargo_diags = batch.per_uri;
+    state.cargo_diag_doc_versions = batch.doc_versions_at_start;
     state.compiler_quick_fixes = Arc::new(batch.quick_fixes);
 
     let mut candidate_uris: FxHashSet<String> = state.diag_uris.clone();
@@ -205,6 +228,286 @@ pub(super) fn handle_cargo_diagnostics_batch(
     }
     for uri in candidate_uris {
         publish_effective_for_uri(connection, state, &uri);
+    }
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Skip Rust comments, string literals, raw string literals, and char literals starting at `i`,
+/// returning `Some(next_index)` if a non-code token was skipped.
+fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    let n = bytes.len();
+    if i >= n {
+        return None;
+    }
+    match bytes[i] {
+        b'/' if i + 1 < n && bytes[i + 1] == b'/' => {
+            let mut j = i + 2;
+            while j < n && bytes[j] != b'\n' {
+                j += 1;
+            }
+            Some(j)
+        }
+        b'/' if i + 1 < n && bytes[i + 1] == b'*' => {
+            let mut j = i + 2;
+            let mut depth = 1u32;
+            while j + 1 < n && depth > 0 {
+                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            Some(j.min(n))
+        }
+        b'"' => {
+            let mut j = i + 1;
+            while j < n {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                } else if bytes[j] == b'"' {
+                    return Some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            Some(n)
+        }
+        b'r' | b'b' | b'c' => {
+            if i > 0 && is_ident_byte(bytes[i - 1]) {
+                return None;
+            }
+            let mut j = i;
+            if bytes[j] == b'b' || bytes[j] == b'c' {
+                j += 1;
+                if j < n && bytes[j] == b'"' {
+                    return skip_rust_non_code(bytes, j);
+                }
+                if j < n && bytes[j] == b'\'' && bytes[i] == b'b' {
+                    return skip_rust_non_code(bytes, j);
+                }
+            }
+            if j < n && bytes[j] == b'r' {
+                let mut k = j + 1;
+                let mut hashes = 0usize;
+                while k < n && bytes[k] == b'#' {
+                    hashes += 1;
+                    k += 1;
+                }
+                if k < n && bytes[k] == b'"' {
+                    k += 1;
+                    while k < n {
+                        if bytes[k] == b'"' {
+                            let mut matched = 0usize;
+                            while matched < hashes
+                                && k + 1 + matched < n
+                                && bytes[k + 1 + matched] == b'#'
+                            {
+                                matched += 1;
+                            }
+                            if matched == hashes {
+                                return Some(k + 1 + hashes);
+                            }
+                        }
+                        k += 1;
+                    }
+                    return Some(n);
+                }
+            }
+            None
+        }
+        b'\'' => {
+            // Distinguish char literals (`'a'`, `'\n'`, `'🦀'`) from lifetimes (`'a`).
+            if i + 1 >= n {
+                return None;
+            }
+            if bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                while j < n && j < i + 16 {
+                    if bytes[j] == b'\'' {
+                        return Some(j + 1);
+                    }
+                    if bytes[j] == b'\n' {
+                        return None;
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+            // Single UTF-8 scalar followed immediately by `'`.
+            if let Ok(rest) = std::str::from_utf8(&bytes[i + 1..])
+                && let Some(ch) = rest.chars().next()
+            {
+                let close = i + 1 + ch.len_utf8();
+                if close < n && bytes[close] == b'\'' {
+                    return Some(close + 1);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Skip a balanced `{ ... }` block (e.g. a const-generic expression `{ 1 < 2 }` inside an `impl`
+/// header's `<...>` or `[...]` clause) while respecting Rust comments/strings/chars so inner
+/// `<`/`>`/`;` tokens never corrupt outer delimiter tracking.
+fn skip_balanced_braces(bytes: &[u8], open_brace: usize) -> usize {
+    let n = bytes.len();
+    let mut j = open_brace + 1;
+    let mut depth = 1u32;
+    while j < n && depth > 0 {
+        if let Some(next) = skip_rust_non_code(bytes, j) {
+            j = next;
+            continue;
+        }
+        match bytes[j] {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Scan a Rust file ONCE (zero AST allocation) to collect candidate `impl ... {` header byte
+/// intervals `[impl_start, body_open_brace)` so `format_refs_response` skips syntax-tree builds
+/// for hits outside any `impl` header.
+pub(super) fn scan_impl_header_spans(src: &str) -> Vec<(u32, u32)> {
+    if !src.contains("Self") || !src.contains("impl") {
+        return Vec::new();
+    }
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut headers = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if let Some(next) = skip_rust_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'i'
+            && i + 4 <= n
+            && &bytes[i..i + 4] == b"impl"
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && !(i >= 2 && bytes[i - 2] == b'r' && bytes[i - 1] == b'#')
+            && (i + 4 == n || !is_ident_byte(bytes[i + 4]))
+        {
+            let impl_start = i;
+            let mut j = i + 4;
+            let mut paren = 0u32;
+            let mut bracket = 0u32;
+            let mut angle = 0u32;
+            let mut first_brace: Option<usize> = None;
+            let mut body_brace: Option<usize> = None;
+            while j < n {
+                if let Some(next) = skip_rust_non_code(bytes, j) {
+                    j = next;
+                    continue;
+                }
+                match bytes[j] {
+                    b'(' => paren += 1,
+                    b')' => {
+                        if paren == 0 {
+                            // E.g. `fn f(x: impl Trait)` closing parameter list.
+                            break;
+                        }
+                        paren -= 1;
+                    }
+                    b'[' => bracket += 1,
+                    b']' => {
+                        if bracket == 0 {
+                            break;
+                        }
+                        bracket -= 1;
+                    }
+                    b'<' => angle += 1,
+                    b'>' => {
+                        // Ignore `->` and `=>` arrows so return types / match arms don't skew `<...>`.
+                        let prev = if j > 0 { bytes[j - 1] } else { 0 };
+                        if prev != b'-' && prev != b'=' {
+                            angle = angle.saturating_sub(1);
+                        }
+                    }
+                    b';' if paren == 0 && bracket == 0 && angle == 0 => {
+                        break;
+                    }
+                    b'{' => {
+                        if first_brace.is_none() {
+                            first_brace = Some(j);
+                        }
+                        if paren == 0 && bracket == 0 && angle == 0 {
+                            body_brace = Some(j);
+                            break;
+                        }
+                        // Skip balanced const-generic `{ ... }` block so internal `<`/`>`/`;`
+                        // comparisons never corrupt outer `<...>` or `[...]` depth.
+                        j = skip_balanced_braces(bytes, j);
+                        continue;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(end) = body_brace.or(first_brace) {
+                headers.push((impl_start as u32, end as u32));
+            }
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    headers
+}
+
+pub(super) struct FileImplHeaderCache {
+    headers: Vec<(u32, u32)>,
+    max_prefix_end: Vec<u32>,
+    resolved_headers: FxHashSet<usize>,
+}
+
+impl FileImplHeaderCache {
+    pub(super) fn from_source(src: &str) -> Self {
+        Self::from_headers(scan_impl_header_spans(src))
+    }
+
+    pub(super) fn from_headers(headers: Vec<(u32, u32)>) -> Self {
+        let mut max_prefix_end = Vec::with_capacity(headers.len());
+        let mut cur_max = 0u32;
+        for &(_, e) in &headers {
+            cur_max = cur_max.max(e);
+            max_prefix_end.push(cur_max);
+        }
+        Self {
+            headers,
+            max_prefix_end,
+            resolved_headers: FxHashSet::default(),
+        }
+    }
+
+    pub(super) fn enclosing_header_idx(&self, byte_off: u32) -> Option<usize> {
+        if self.headers.is_empty() {
+            return None;
+        }
+        let pos = self.headers.partition_point(|&(s, _)| s <= byte_off);
+        for idx in (0..pos).rev() {
+            let (s, e) = self.headers[idx];
+            if byte_off >= s && byte_off < e {
+                return Some(idx);
+            }
+            if self.max_prefix_end[idx] <= byte_off {
+                break;
+            }
+        }
+        None
     }
 }
 
@@ -247,6 +550,9 @@ pub(super) fn format_refs_response(
         .target
         .as_ref()
         .is_some_and(|t| matches!(t.kind.as_str(), "struct" | "enum" | "union"));
+    // Cache per-file `impl` header spans & already-collected `impl` blocks within this single
+    // `format_refs_response` call so we never re-parse a file's syntax tree for every hit.
+    let mut file_impl_cache: FxHashMap<String, FileImplHeaderCache> = FxHashMap::default();
     for h in &report.hits {
         let hit_path = Path::new(&h.file);
         if (!snap.stale_disk_files.is_empty() || !snap.stale_crate_dirs.is_empty())
@@ -269,13 +575,30 @@ pub(super) fn format_refs_response(
                     if include_impl_self_ty
                         && matches!(h.context.as_str(), "type" | "path" | "impl")
                     {
-                        for (ss, sl) in
-                            rsym_resolve::collect_impl_self_ty_tokens_for_header_hit(text, byte_off)
+                        let entry = file_impl_cache
+                            .entry(h.file.clone())
+                            .or_insert_with(|| FileImplHeaderCache::from_source(text));
+                        if let Some(header_idx) = entry.enclosing_header_idx(byte_off)
+                            && !entry.resolved_headers.contains(&header_idx)
                         {
-                            extra_self_locs.push(LspLocation {
-                                uri: uri.clone(),
-                                range: byte_range_to_lsp(text, idx, ss, ss.saturating_add(sl)),
-                            });
+                            let self_tokens =
+                                rsym_resolve::collect_impl_self_ty_tokens_for_header_hit(
+                                    text, byte_off,
+                                );
+                            if !self_tokens.is_empty() {
+                                entry.resolved_headers.insert(header_idx);
+                                for (ss, sl) in self_tokens {
+                                    extra_self_locs.push(LspLocation {
+                                        uri: uri.clone(),
+                                        range: byte_range_to_lsp(
+                                            text,
+                                            idx,
+                                            ss,
+                                            ss.saturating_add(sl),
+                                        ),
+                                    });
+                                }
+                            }
                         }
                     }
                     let (sl, sc) = idx.utf16_line_col(text, byte_off);

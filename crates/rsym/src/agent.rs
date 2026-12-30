@@ -656,10 +656,6 @@ pub fn build_refs_agent_json(
         };
         by_file.entry(rf).or_default().push(entry);
     }
-    let file_groups: Vec<Value> = by_file
-        .into_iter()
-        .map(|(f, list)| json!([f, list]))
-        .collect();
     let truncated = report.truncated;
     let target_val = report
         .target
@@ -682,7 +678,7 @@ pub fn build_refs_agent_json(
         };
     let incomplete = report.incomplete.clone();
 
-    fit_array_budget(
+    fit_refs_file_groups_budget(
         &|arr, trunc| {
             let is_complete = resolution == "unique" && !trunc && incomplete.is_empty();
             let mut m = Map::new();
@@ -708,7 +704,7 @@ pub fn build_refs_agent_json(
             }
             Value::Object(m)
         },
-        &file_groups,
+        by_file,
         truncated,
         ctx.max_bytes,
     )
@@ -1163,38 +1159,200 @@ fn fit_trimmed_outline_node(
     Some((best_val, best_ser))
 }
 
-/// Strictly enforce `max_bytes` without ever producing invalid JSON by shrinking `items`
-/// and setting `truncated = true` when needed.
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn json_encoded_len<T: serde::Serialize + ?Sized>(val: &T) -> usize {
+    let mut counter = JsonByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, val);
+    counter.0
+}
+
+/// Strictly enforce `max_bytes` on grouped reference output (`files: [[path, [hits...]], ...]`)
+/// using exact incremental byte-budget accounting, trimming hits inside the first/boundary file
+/// group whenever a single file group exceeds the remaining budget so we never drop all hits
+/// when individual hits fit.
+fn fit_refs_file_groups_budget(
+    build: &dyn Fn(&[Value], bool) -> Value,
+    by_file: BTreeMap<String, Vec<Value>>,
+    truncated: bool,
+    max_bytes: usize,
+) -> String {
+    if max_bytes == 0 {
+        let groups: Vec<Value> = by_file
+            .into_iter()
+            .map(|(f, list)| json!([f, list]))
+            .collect();
+        return serde_json::to_string(&build(&groups, truncated)).unwrap_or_default();
+    }
+
+    let base_orig = json_encoded_len(&build(&[], truncated));
+    let base_trunc = if truncated {
+        base_orig
+    } else {
+        json_encoded_len(&build(&[], true))
+    };
+
+    if by_file.is_empty() {
+        return if base_orig <= max_bytes {
+            serde_json::to_string(&build(&[], truncated)).unwrap_or_default()
+        } else {
+            enforce_max_bytes(build(&[], true), max_bytes)
+        };
+    }
+
+    if base_trunc > max_bytes {
+        return enforce_max_bytes(build(&[], true), max_bytes);
+    }
+
+    let budget_trunc = max_bytes - base_trunc;
+    let mut kept_groups: Vec<Value> = Vec::with_capacity(by_file.len());
+    let mut used_inner = 0usize;
+    let mut was_trimmed = false;
+
+    for (file_path, file_hits) in by_file {
+        let group_sep = usize::from(!kept_groups.is_empty());
+        // Exact compact JSON shell length for `["<file_path>",[]]`: 5 structural bytes + encoded string.
+        let group_shell = 5 + json_encoded_len(file_path.as_str());
+        if used_inner + group_sep + group_shell > budget_trunc {
+            was_trimmed = true;
+            break;
+        }
+        let mut kept_hits: Vec<Value> = Vec::new();
+        let mut hits_used = 0usize;
+        for hit in file_hits {
+            let hit_sep = usize::from(!kept_hits.is_empty());
+            let hit_len = json_encoded_len(&hit);
+            if used_inner + group_sep + group_shell + hits_used + hit_sep + hit_len <= budget_trunc
+            {
+                hits_used += hit_sep + hit_len;
+                kept_hits.push(hit);
+            } else {
+                was_trimmed = true;
+                break;
+            }
+        }
+        if kept_hits.is_empty() {
+            // Do not emit an empty `["path", []]` group when not even one hit fits.
+            was_trimmed = true;
+            break;
+        }
+        used_inner += group_sep + group_shell + hits_used;
+        kept_groups.push(json!([file_path, kept_hits]));
+        if was_trimmed {
+            break;
+        }
+    }
+
+    if !was_trimmed && base_orig + used_inner <= max_bytes {
+        let out = serde_json::to_string(&build(&kept_groups, truncated)).unwrap_or_default();
+        if out.len() <= max_bytes {
+            return out;
+        }
+    }
+
+    if !was_trimmed {
+        // Exact 1-byte boundary case (`base_orig + used_inner == max_bytes + 1` where
+        // `"truncated":true` is 1 byte shorter than `"truncated":false`): drop one trailing hit
+        // so `truncated: true` honestly reflects at least one omitted hit.
+        if let Some(Value::Array(last_group)) = kept_groups.last_mut()
+            && let Some(Value::Array(hits_arr)) = last_group.get_mut(1)
+        {
+            hits_arr.pop();
+            if hits_arr.is_empty() {
+                kept_groups.pop();
+            }
+        }
+    }
+
+    let out = serde_json::to_string(&build(&kept_groups, true)).unwrap_or_default();
+    if out.len() <= max_bytes {
+        out
+    } else {
+        enforce_max_bytes(build(&[], true), max_bytes)
+    }
+}
+
+/// Strictly enforce `max_bytes` without ever producing invalid JSON using exact single-pass
+/// incremental byte-budget accounting (no repeated binary-search full-envelope serialization).
 fn fit_array_budget(
     build: &dyn Fn(&[Value], bool) -> Value,
     items: &[Value],
     truncated: bool,
     max_bytes: usize,
 ) -> String {
-    let initial = serde_json::to_string(&build(items, truncated)).unwrap_or_default();
-    if max_bytes == 0 || initial.len() <= max_bytes {
-        return initial;
+    if max_bytes == 0 {
+        return serde_json::to_string(&build(items, truncated)).unwrap_or_default();
     }
-    // Binary search largest prefix `0..items.len()` that serializes within `max_bytes`.
-    // Upper bound `items.len().saturating_sub(1)` guarantees `truncated: true` reflects at least
-    // one dropped element even when `initial.len() == max_bytes + 1`.
-    let mut lo = 0usize;
-    let mut hi = items.len().saturating_sub(1);
-    let mut best = serde_json::to_string(&build(&[], true)).unwrap_or_default();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let cand = serde_json::to_string(&build(&items[..mid], true)).unwrap_or_default();
-        if cand.len() <= max_bytes {
-            best = cand;
-            lo = mid;
+
+    let base_orig = json_encoded_len(&build(&[], truncated));
+    let base_trunc = if truncated {
+        base_orig
+    } else {
+        json_encoded_len(&build(&[], true))
+    };
+
+    if items.is_empty() {
+        return if base_orig <= max_bytes {
+            serde_json::to_string(&build(&[], truncated)).unwrap_or_default()
         } else {
-            hi = mid - 1;
+            enforce_max_bytes(build(&[], true), max_bytes)
+        };
+    }
+
+    let mut used_inner = 0usize;
+    let mut fit_trunc = 0usize;
+    let mut all_fit_orig = base_orig <= max_bytes;
+
+    for (i, item) in items.iter().enumerate() {
+        let next_inner = used_inner + usize::from(i > 0) + json_encoded_len(item);
+        let fits_trunc = base_trunc + next_inner <= max_bytes;
+        let fits_orig = base_orig + next_inner <= max_bytes;
+        if fits_trunc {
+            fit_trunc = i + 1;
+        }
+        if !fits_orig {
+            all_fit_orig = false;
+        }
+        used_inner = next_inner;
+        if !all_fit_orig && !fits_trunc {
+            break;
         }
     }
-    if lo == 0 && best.len() > max_bytes {
+
+    if all_fit_orig {
+        let out = serde_json::to_string(&build(items, truncated)).unwrap_or_default();
+        if out.len() <= max_bytes {
+            return out;
+        }
+    }
+
+    if base_trunc > max_bytes {
         return enforce_max_bytes(build(&[], true), max_bytes);
     }
-    best
+
+    // Upper bound `items.len().saturating_sub(1)` guarantees `truncated: true` reflects at least
+    // one dropped element even when `initial.len() == max_bytes + 1`.
+    let keep = fit_trunc.min(items.len().saturating_sub(1));
+    let out = serde_json::to_string(&build(&items[..keep], true)).unwrap_or_default();
+    if out.len() <= max_bytes {
+        out
+    } else {
+        enforce_max_bytes(build(&[], true), max_bytes)
+    }
 }
 
 /// Universally enforce `--max-bytes` on any agent JSON envelope while guaranteeing valid single-line JSON.
@@ -1496,5 +1654,161 @@ mod tests {
         let kept_lines: Vec<u32> = report.hits.iter().map(|h| h.line).collect();
         assert_eq!(kept_lines, vec![2, 3]);
         assert!(report.truncated);
+    }
+
+    #[test]
+    fn refs_agent_json_trims_inside_first_and_boundary_file_group_with_exact_budget() {
+        let mk_hit = |file: &str, line: u32| RefHit {
+            file: format!("/ws/{file}"),
+            line,
+            col: 5,
+            byte_start: 0,
+            byte_len: 0,
+            enclosing_fn: format!("fn_{line:02}"),
+            context: "call".to_owned(),
+            snippet: String::new(),
+        };
+        let target = ResolvedDef {
+            crate_name: "demo".to_owned(),
+            crate_id: 0,
+            local_def: 1,
+            name: "work".to_owned(),
+            kind: "fn".to_owned(),
+            visibility: "pub".to_owned(),
+            signature: "pub fn work()".to_owned(),
+            module_path: "crate".to_owned(),
+            location: rsym_resolve::Location {
+                file: "/ws/src/lib.rs".to_owned(),
+                line: 1,
+                col: 1,
+                end_line: 1,
+                end_col: 14,
+                byte_start: 0,
+                byte_len: 13,
+            },
+        };
+
+        // Case 1: Single huge file group exceeding `--max-bytes 512` MUST trim hits inside the
+        // first file group rather than returning `"files": []`.
+        let single_file_hits: Vec<RefHit> = (1..=60).map(|i| mk_hit("src/big.rs", i)).collect();
+        let report_single = RefsReport {
+            target: Some(target.clone()),
+            confidence: Some(ResolutionConfidence::Exact),
+            candidates: Vec::new(),
+            candidates_pruned: 0,
+            fns_parsed: 60,
+            hits: single_file_hits.clone(),
+            truncated: false,
+            incomplete: Vec::new(),
+        };
+        let full_single =
+            build_refs_agent_json(&make_ctx(0), "unique", &report_single, &single_file_hits);
+        assert!(full_single.len() > 1000);
+
+        let trimmed =
+            build_refs_agent_json(&make_ctx(512), "unique", &report_single, &single_file_hits);
+        assert!(trimmed.len() <= 512, "exceeded 512B: {}", trimmed.len());
+        let v: Value = serde_json::from_str(&trimmed).expect("valid JSON");
+        assert_eq!(v["snapshot"], "1234abcd");
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["complete"], false);
+        assert_eq!(v["incomplete"], json!([]));
+        let files = v["files"].as_array().expect("files array");
+        assert_eq!(
+            files.len(),
+            1,
+            "first file group must not be dropped: {trimmed}"
+        );
+        assert_eq!(files[0][0], "src/big.rs");
+        let kept_hits = files[0][1].as_array().expect("trimmed hits array");
+        assert!(
+            !kept_hits.is_empty() && kept_hits.len() < 60,
+            "must retain partial hits inside first file group: {kept_hits:?}"
+        );
+
+        // Case 2: Small first file group + large second file group -> keeps all hits of file 0
+        // and trims inside file 1!
+        let mut two_file_hits: Vec<RefHit> = vec![mk_hit("src/a.rs", 10), mk_hit("src/a.rs", 12)];
+        two_file_hits.extend((1..=40).map(|i| mk_hit("src/b.rs", i)));
+        let report_two = RefsReport {
+            hits: two_file_hits.clone(),
+            ..report_single.clone()
+        };
+        let out_two = build_refs_agent_json(&make_ctx(600), "unique", &report_two, &two_file_hits);
+        assert!(out_two.len() <= 600, "exceeded 600B: {}", out_two.len());
+        let v2: Value = serde_json::from_str(&out_two).expect("valid JSON");
+        assert_eq!(v2["truncated"], true);
+        assert_eq!(v2["complete"], false);
+        let f2 = v2["files"].as_array().unwrap();
+        assert_eq!(
+            f2.len(),
+            2,
+            "must keep file a and trimmed file b: {out_two}"
+        );
+        assert_eq!(f2[0][1].as_array().unwrap().len(), 2);
+        let b_hits = f2[1][1].as_array().unwrap();
+        assert!(!b_hits.is_empty() && b_hits.len() < 40);
+
+        // Case 3: Exact boundary budgets (tiny, full - 1, full).
+        for budget in [24, 48, 128, 256, full_single.len() - 1, full_single.len()] {
+            let out = build_refs_agent_json(
+                &make_ctx(budget),
+                "unique",
+                &report_single,
+                &single_file_hits,
+            );
+            assert!(
+                out.len() <= budget,
+                "budget={budget} exceeded with {}B: {out}",
+                out.len()
+            );
+            assert_eq!(out.lines().count(), 1);
+            let parsed: Value = serde_json::from_str(&out).expect("valid JSON");
+            if budget == full_single.len() {
+                assert_eq!(parsed["truncated"], false);
+                assert_eq!(parsed["complete"], true);
+            } else {
+                assert_eq!(parsed["truncated"], true);
+                if budget >= 256 {
+                    assert_eq!(parsed["complete"], false);
+                } else if let Some(c) = parsed.get("complete") {
+                    assert_eq!(c, &json!(false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_array_budget_exact_incremental_accounting_respects_all_boundaries() {
+        let items: Vec<Value> = (0..25)
+            .map(|i| json!({ "id": format!("sym_{i:02}"), "line": i + 1 }))
+            .collect();
+        let build = |arr: &[Value], trunc: bool| {
+            json!({
+                "v": 1,
+                "snapshot": "1234abcd",
+                "items": arr,
+                "truncated": trunc,
+            })
+        };
+        let full = fit_array_budget(&build, &items, false, 0);
+        for budget in [24, 48, 96, 180, 300, full.len() - 1, full.len()] {
+            let out = fit_array_budget(&build, &items, false, budget);
+            assert!(
+                out.len() <= budget,
+                "fit_array_budget exceeded budget={budget} with {}B: {out}",
+                out.len()
+            );
+            let v: Value = serde_json::from_str(&out).expect("valid JSON");
+            if budget == full.len() {
+                assert_eq!(v["truncated"], false);
+                assert_eq!(v["items"].as_array().unwrap().len(), 25);
+            } else {
+                assert_eq!(v["truncated"], true);
+                if let Some(arr) = v.get("items").and_then(Value::as_array) {
+                    assert!(arr.len() < 25, "budget={budget} must drop at least 1 item");
+                }
+            }
+        }
     }
 }

@@ -16,20 +16,23 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rsym_index::{
-    CargoConfig, IndexOptions, IndexReport, index_workspace, is_world_fresh_for_config,
-    read_plan_cargo_config, read_verified_world_plan, refresh_workspace_incremental,
-    refresh_workspace_incremental_offline, resolve_cargo_config_with_file,
+    CargoConfig, IndexOptions, IndexReport, current_toolchain_fingerprint, index_workspace,
+    is_world_fresh_for_config, read_plan_cargo_config, read_verified_world_plan_for_sig,
+    refresh_workspace_incremental, refresh_workspace_incremental_offline,
+    resolve_cargo_config_with_file,
 };
 use rsym_lsp::LspConfig;
 use rsym_resolve::{
     AnalysisStatsOptions, AnalysisStatsReport, DEFAULT_MAX_BODY_BYTES, GlobalDefId, ImplFilter,
     NESTED_FN_LOCAL_DEF, NavEngine, OutlineNode, ResolutionConfidence, is_synthetic_local_def,
 };
-use rsym_store::{default_global_shards_dir, mem};
+use rsym_store::{
+    FORMAT_VERSION, SEMANTIC_VERSION, default_global_shards_dir, mem, stat_file_sig, world_file_sig,
+};
 use serde::Serialize;
 use serde_json::json;
 
@@ -744,7 +747,299 @@ fn open_nav_engine(world_path: &Path) -> io::Result<NavEngine> {
     })
 }
 
-fn open_engine_with_freshness(
+struct ParsedStamp {
+    raw_text: String,
+    include_std: bool,
+    proc_macros: Option<bool>,
+}
+
+fn parse_stamp_header_flags(text: &str) -> Option<(bool, Option<bool>)> {
+    let hdr = text.lines().next()?;
+    let mut parts = hdr.split_whitespace();
+    let magic = parts.next()?;
+    let _ver = parts.next()?;
+    if magic == "RSYM_STAMP_V4" {
+        let _sem_ver = parts.next()?;
+        let std_flag = parts.next()?;
+        let pm_flag = parts.next();
+        Some((std_flag != "0", pm_flag.map(|p| p != "0")))
+    } else {
+        let std_flag = parts.next()?;
+        Some((std_flag != "0", None))
+    }
+}
+
+fn stat_dir_sig_local(path: &Path) -> Option<(u64, u32)> {
+    let md = fs::metadata(path).ok()?;
+    if !md.is_dir() {
+        return None;
+    }
+    let dur = md
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Some((dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn resolve_manifest_file_local(manifest_path: &Path) -> PathBuf {
+    if manifest_path.is_dir() {
+        let cargo_toml = manifest_path.join("Cargo.toml");
+        if cargo_toml.is_file() {
+            cargo_toml
+        } else {
+            let rp = manifest_path.join("rust-project.json");
+            if rp.is_file() { rp } else { cargo_toml }
+        }
+    } else {
+        manifest_path.to_path_buf()
+    }
+}
+
+impl ParsedStamp {
+    fn read(world_path: &Path) -> Option<Self> {
+        let mut os = world_path.as_os_str().to_os_string();
+        os.push(".stamp");
+        let raw_text = fs::read_to_string(PathBuf::from(os)).ok()?;
+        let (include_std, proc_macros) = parse_stamp_header_flags(&raw_text)?;
+        Some(Self {
+            raw_text,
+            include_std,
+            proc_macros,
+        })
+    }
+
+    /// Evaluate freshness directly from the single already-read `world.ridx.stamp` text bound to
+    /// the exact verified `world_sig` of the opened `NavEngine` (never re-reads `.stamp`).
+    fn is_fresh_for_world_sig(
+        &self,
+        world_path: &Path,
+        world_sig: (u64, u64, u32),
+        manifest_path: &Path,
+        include_std: bool,
+        require_proc_macros: bool,
+        cargo_cfg: &CargoConfig,
+    ) -> bool {
+        let mut lines = self.raw_text.lines();
+        let Some(hdr_line) = lines.next() else {
+            return false;
+        };
+        let mut parts = hdr_line.split_whitespace();
+        let Some(magic) = parts.next() else {
+            return false;
+        };
+        if magic != "RSYM_STAMP_V4" {
+            // Forward-compatibility fallback if a newer stamp format appears.
+            if magic.starts_with("RSYM_STAMP_V") {
+                return is_world_fresh_for_config(
+                    world_path,
+                    manifest_path,
+                    include_std,
+                    require_proc_macros,
+                    cargo_cfg,
+                );
+            }
+            return false;
+        }
+        let (
+            Some(ver),
+            Some(sem),
+            Some(std_flag),
+            Some(pm_s),
+            Some(wlen_s),
+            Some(wsec_s),
+            Some(wnsec_s),
+            Some(cfg_fp),
+            Some(tc_fp),
+            None,
+        ) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        )
+        else {
+            return false;
+        };
+        let (wlen, wsec, wnsec) = world_sig;
+        if wlen_s.parse::<u64>().ok() != Some(wlen)
+            || wsec_s.parse::<u64>().ok() != Some(wsec)
+            || wnsec_s.parse::<u32>().ok() != Some(wnsec)
+        {
+            return false;
+        }
+        let expected_fp = cargo_cfg.fingerprint_str();
+        if ver != FORMAT_VERSION.to_string()
+            || sem != SEMANTIC_VERSION.to_string()
+            || std_flag != u8::from(include_std).to_string()
+            || (require_proc_macros && pm_s == "0")
+            || cfg_fp != expected_fp
+        {
+            return false;
+        }
+        let manifest = resolve_manifest_file_local(manifest_path);
+        if !manifest.is_file() {
+            return false;
+        }
+        if tc_fp != current_toolchain_fingerprint(&manifest) {
+            return false;
+        }
+
+        let mut entry_count = 0usize;
+        let mut saw_file_or_missing = false;
+        let mut saw_end = false;
+        for line in lines {
+            if saw_end {
+                return false;
+            }
+            if let Some(rest) = line.strip_prefix("F ") {
+                let mut p = rest.splitn(4, ' ');
+                let (Some(len_s), Some(sec_s), Some(nsec_s), Some(path_s)) =
+                    (p.next(), p.next(), p.next(), p.next())
+                else {
+                    return false;
+                };
+                let (Ok(len), Ok(sec), Ok(nsec)) = (
+                    len_s.parse::<u64>(),
+                    sec_s.parse::<u64>(),
+                    nsec_s.parse::<u32>(),
+                ) else {
+                    return false;
+                };
+                if stat_file_sig(Path::new(path_s)) != Some((len, sec, nsec)) {
+                    return false;
+                }
+                entry_count += 1;
+                saw_file_or_missing = true;
+            } else if let Some(rest) = line.strip_prefix("D ") {
+                let mut p = rest.splitn(3, ' ');
+                let (Some(sec_s), Some(nsec_s), Some(path_s)) = (p.next(), p.next(), p.next())
+                else {
+                    return false;
+                };
+                let (Ok(sec), Ok(nsec)) = (sec_s.parse::<u64>(), nsec_s.parse::<u32>()) else {
+                    return false;
+                };
+                if stat_dir_sig_local(Path::new(path_s)) != Some((sec, nsec)) {
+                    return false;
+                }
+                entry_count += 1;
+            } else if let Some(path_s) = line.strip_prefix("M ") {
+                if Path::new(path_s).exists() {
+                    return false;
+                }
+                entry_count += 1;
+                saw_file_or_missing = true;
+            } else if let Some(count_s) = line.strip_prefix("END ") {
+                if count_s.trim().parse::<usize>().ok() != Some(entry_count) {
+                    return false;
+                }
+                saw_end = true;
+            } else {
+                // Unknown stamp record kind: fall back to library auditor.
+                return is_world_fresh_for_config(
+                    world_path,
+                    manifest_path,
+                    include_std,
+                    require_proc_macros,
+                    cargo_cfg,
+                );
+            }
+        }
+        saw_end && saw_file_or_missing && entry_count > 0
+    }
+}
+
+struct OpenedWorld {
+    engine: NavEngine,
+    world_path: PathBuf,
+    world_sig: Option<(u64, u64, u32)>,
+    is_fresh: bool,
+    include_std: bool,
+    proc_macros: bool,
+    active_cargo_cfg: CargoConfig,
+}
+
+fn resolve_active_cargo_cfg(world_path: &Path, manifest_opt: Option<&Path>) -> CargoConfig {
+    let ws_dir_opt = manifest_opt.and_then(Path::parent);
+    match (read_plan_cargo_config(world_path), ws_dir_opt) {
+        (Some(pc), Some(ws)) if pc.is_default() => {
+            resolve_cargo_config_with_file(ws, &CargoConfig::default())
+        }
+        (Some(pc), _) => pc,
+        (None, Some(ws)) => resolve_cargo_config_with_file(ws, &CargoConfig::default()),
+        (None, None) => CargoConfig::default(),
+    }
+}
+
+/// Open `world_path` and bind a single `world.ridx.stamp` read + freshness check to the exact
+/// opened `MmapWorld` generation (`sig_before == sig_after && byte_len == sig.0`), retrying up to
+/// 3 times if a concurrent writer atomically swaps `world.ridx` mid-open.
+fn open_world_bound_once(
+    world_path: &Path,
+    manifest_opt: Option<&Path>,
+) -> io::Result<OpenedWorld> {
+    const MAX_BIND_RETRIES: usize = 3;
+    for attempt in 0..MAX_BIND_RETRIES {
+        let sig_before = world_file_sig(world_path);
+        let engine = open_nav_engine(world_path)?;
+        let stamp = ParsedStamp::read(world_path);
+        let include_std = stamp.as_ref().map(|s| s.include_std).unwrap_or(true);
+        let proc_macros = stamp.as_ref().and_then(|s| s.proc_macros).unwrap_or(false);
+        let active_cargo_cfg = resolve_active_cargo_cfg(world_path, manifest_opt);
+        let sig_after = world_file_sig(world_path);
+
+        if let Some(bound_sig) = sig_before
+            && Some(bound_sig) == sig_after
+            && engine.world().byte_len() as u64 == bound_sig.0
+        {
+            let is_fresh = match manifest_opt {
+                Some(m) => stamp.as_ref().is_some_and(|s| {
+                    s.is_fresh_for_world_sig(
+                        world_path,
+                        bound_sig,
+                        m,
+                        include_std,
+                        false,
+                        &active_cargo_cfg,
+                    )
+                }),
+                None => true,
+            };
+            return Ok(OpenedWorld {
+                engine,
+                world_path: world_path.to_path_buf(),
+                world_sig: Some(bound_sig),
+                is_fresh,
+                include_std,
+                proc_macros,
+                active_cargo_cfg,
+            });
+        }
+        if attempt + 1 == MAX_BIND_RETRIES {
+            // Concurrent writer churn prevented binding a single stable signature; return the
+            // mapped snapshot honestly marked `is_fresh = false`.
+            return Ok(OpenedWorld {
+                engine,
+                world_path: world_path.to_path_buf(),
+                world_sig: None,
+                is_fresh: false,
+                include_std,
+                proc_macros,
+                active_cargo_cfg,
+            });
+        }
+    }
+    unreachable!("MAX_BIND_RETRIES >= 1")
+}
+
+fn open_engine_with_freshness_full(
     explicit_world: Option<&Path>,
     explicit_manifest: Option<&Path>,
     explicit_cache: Option<&Path>,
@@ -752,7 +1047,7 @@ fn open_engine_with_freshness(
     fresh_mode: FreshMode,
     format: OutputFormat,
     max_bytes: usize,
-) -> Result<(NavEngine, PathBuf, bool), CliErr> {
+) -> Result<OpenedWorld, CliErr> {
     // 1. Determine workspace manifest + `world.ridx` path uniformly with `rsym-lsp`.
     let existing_world = find_world_path(explicit_world, hint_file).ok();
     let manifest_opt = resolve_workspace_manifest_opt(
@@ -778,37 +1073,8 @@ fn open_engine_with_freshness(
         )));
     };
 
-    // Detect `include_std` and active single-config target/features from existing `.stamp`/`plan.json`,
-    // refreshing from `.rsym.toml` when no explicit non-default plan config overrides it.
-    let include_std = detect_stamp_include_std(&world_path).unwrap_or(true);
-    let active_cargo_cfg = {
-        let ws_dir_opt = manifest_opt.as_deref().and_then(Path::parent);
-        match (read_plan_cargo_config(&world_path), ws_dir_opt) {
-            (Some(pc), Some(ws)) if pc.is_default() => {
-                resolve_cargo_config_with_file(ws, &CargoConfig::default())
-            }
-            (Some(pc), _) => pc,
-            (None, Some(ws)) => resolve_cargo_config_with_file(ws, &CargoConfig::default()),
-            (None, None) => CargoConfig::default(),
-        }
-    };
-
-    let check_fresh = |wp: &Path| -> bool {
-        if !wp.is_file() {
-            return false;
-        }
-        match &manifest_opt {
-            Some(m) => is_world_fresh_for_config(wp, m, include_std, false, &active_cargo_cfg),
-            None => true,
-        }
-    };
-
     match fresh_mode {
-        FreshMode::Allow => {
-            let engine = open_nav_engine(&world_path)?;
-            let is_fresh = check_fresh(&world_path);
-            Ok((engine, world_path, is_fresh))
-        }
+        FreshMode::Allow => Ok(open_world_bound_once(&world_path, manifest_opt.as_deref())?),
         FreshMode::Check => {
             if !world_path.is_file() {
                 let js = (format == OutputFormat::Agent).then(|| {
@@ -819,9 +1085,9 @@ fn open_engine_with_freshness(
                     js,
                 ));
             }
-            let engine = open_nav_engine(&world_path)?;
-            if !check_fresh(&world_path) {
-                let snap = engine.snapshot_id();
+            let opened = open_world_bound_once(&world_path, manifest_opt.as_deref())?;
+            if !opened.is_fresh {
+                let snap = opened.engine.snapshot_id();
                 let js = (format == OutputFormat::Agent).then(|| {
                     build_stale_json(&snap, &snap, "index stale under --fresh=check", max_bytes)
                 });
@@ -830,13 +1096,29 @@ fn open_engine_with_freshness(
                     js,
                 ));
             }
-            Ok((engine, world_path, true))
+            Ok(opened)
         }
         FreshMode::Auto => {
-            if check_fresh(&world_path) {
-                let engine = open_nav_engine(&world_path)?;
-                return Ok((engine, world_path, true));
-            }
+            let (include_std, active_cargo_cfg) = if world_path.is_file() {
+                match open_world_bound_once(&world_path, manifest_opt.as_deref()) {
+                    Ok(opened) if opened.is_fresh => return Ok(opened),
+                    Ok(opened) => {
+                        let cfg = (opened.include_std, opened.active_cargo_cfg);
+                        drop(opened.engine);
+                        cfg
+                    }
+                    Err(_) => (
+                        detect_stamp_include_std(&world_path).unwrap_or(true),
+                        resolve_active_cargo_cfg(&world_path, manifest_opt.as_deref()),
+                    ),
+                }
+            } else {
+                (
+                    detect_stamp_include_std(&world_path).unwrap_or(true),
+                    resolve_active_cargo_cfg(&world_path, manifest_opt.as_deref()),
+                )
+            };
+
             if let Some(ref manifest) = manifest_opt {
                 let opts = IndexOptions {
                     manifest_path: manifest.clone(),
@@ -851,25 +1133,48 @@ fn open_engine_with_freshness(
                 };
                 match refresh_workspace_isolated_offline(&opts) {
                     Ok(_) => {
-                        let engine = open_nav_engine(&world_path)?;
-                        return Ok((engine, world_path, true));
+                        return Ok(open_world_bound_once(&world_path, manifest_opt.as_deref())?);
                     }
                     Err(e) => {
                         // Never silently crash if an older valid snapshot exists on disk; open it
                         // honestly with `fresh: false`!
                         if world_path.is_file()
-                            && let Ok(engine) = open_nav_engine(&world_path)
+                            && let Ok(mut opened) =
+                                open_world_bound_once(&world_path, manifest_opt.as_deref())
                         {
-                            return Ok((engine, world_path, false));
+                            opened.is_fresh = false;
+                            return Ok(opened);
                         }
                         return Err(CliErr::io(e));
                     }
                 }
             }
-            let engine = open_nav_engine(&world_path)?;
-            Ok((engine, world_path, false))
+            let mut opened = open_world_bound_once(&world_path, manifest_opt.as_deref())?;
+            opened.is_fresh = false;
+            Ok(opened)
         }
     }
+}
+
+fn open_engine_with_freshness(
+    explicit_world: Option<&Path>,
+    explicit_manifest: Option<&Path>,
+    explicit_cache: Option<&Path>,
+    hint_file: Option<&Path>,
+    fresh_mode: FreshMode,
+    format: OutputFormat,
+    max_bytes: usize,
+) -> Result<(NavEngine, PathBuf, bool), CliErr> {
+    let opened = open_engine_with_freshness_full(
+        explicit_world,
+        explicit_manifest,
+        explicit_cache,
+        hint_file,
+        fresh_mode,
+        format,
+        max_bytes,
+    )?;
+    Ok((opened.engine, opened.world_path, opened.is_fresh))
 }
 
 fn refresh_workspace_isolated_offline(opts: &IndexOptions) -> io::Result<()> {
@@ -928,37 +1233,12 @@ fn refresh_workspace_isolated_offline(opts: &IndexOptions) -> io::Result<()> {
 }
 
 fn detect_stamp_include_std(world_path: &Path) -> Option<bool> {
-    let mut os = world_path.as_os_str().to_os_string();
-    os.push(".stamp");
-    let text = fs::read_to_string(PathBuf::from(os)).ok()?;
-    let hdr = text.lines().next()?;
-    let mut parts = hdr.split_whitespace();
-    let magic = parts.next()?;
-    let _ver = parts.next()?;
-    let std_flag = if magic == "RSYM_STAMP_V4" {
-        let _sem_ver = parts.next()?;
-        parts.next()?
-    } else {
-        parts.next()?
-    };
-    Some(std_flag != "0")
+    ParsedStamp::read(world_path).map(|s| s.include_std)
 }
 
+#[cfg(test)]
 fn detect_stamp_proc_macros(world_path: &Path) -> Option<bool> {
-    let mut os = world_path.as_os_str().to_os_string();
-    os.push(".stamp");
-    let text = fs::read_to_string(PathBuf::from(os)).ok()?;
-    let hdr = text.lines().next()?;
-    let mut parts = hdr.split_whitespace();
-    let magic = parts.next()?;
-    if magic != "RSYM_STAMP_V4" {
-        return None;
-    }
-    let _ver = parts.next()?;
-    let _sem_ver = parts.next()?;
-    let _std_flag = parts.next()?;
-    let pm_flag = parts.next()?;
-    Some(pm_flag != "0")
+    ParsedStamp::read(world_path).and_then(|s| s.proc_macros)
 }
 
 #[cold]
@@ -1677,7 +1957,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             samples,
         } => {
             let t_open = Instant::now();
-            let (engine, world_path, is_fresh) = open_engine_with_freshness(
+            let opened = open_engine_with_freshness_full(
                 cli.world.as_deref(),
                 cli.manifest_path.as_deref(),
                 cache_dir.as_deref(),
@@ -1686,13 +1966,19 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 format,
                 max_bytes,
             )?;
+            let engine = opened.engine;
+            let world_path = opened.world_path;
+            let is_fresh = opened.is_fresh;
             let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-            if let Some(vp) = read_verified_world_plan(&world_path)
+            let vp_opt = opened
+                .world_sig
+                .and_then(|sig| read_verified_world_plan_for_sig(&world_path, sig));
+            if let Some(vp) = vp_opt
                 && let Some(ref raw) = vp.host_cfg_raw
             {
                 engine.set_world_cfg_raw(raw, vp.ws_crate_features);
             }
-            let proc_macros_enabled = detect_stamp_proc_macros(&world_path).unwrap_or(false);
+            let proc_macros_enabled = opened.proc_macros;
             let opts = AnalysisStatsOptions {
                 crate_filter: crate_name,
                 top,
@@ -2626,5 +2912,67 @@ mod tests {
         assert!(!is_rsym_lsp_argv0(OsStr::new("rsym")));
         assert!(!is_rsym_lsp_argv0(OsStr::new("/usr/local/bin/rsym")));
         assert!(!is_rsym_lsp_argv0(OsStr::new("rsym-lsp-extra")));
+    }
+
+    #[test]
+    fn parsed_stamp_single_read_binds_to_opened_world_generation() {
+        let dir = std::env::temp_dir().join(format!("rsym-cli-bound-stamp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let shards = dir.join("shards");
+        let world_path = ws.join(".rsym/world.ridx");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let manifest = ws.join("Cargo.toml");
+        let lib_rs = ws.join("src/lib.rs");
+        fs::write(
+            &manifest,
+            "[package]\nname = \"bound_ws\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(&lib_rs, "pub fn alpha() -> u32 { 1 }\n").unwrap();
+
+        let opts = IndexOptions {
+            manifest_path: manifest.clone(),
+            world_path: world_path.clone(),
+            shards_dir: shards,
+            include_std: false,
+            threads: 2,
+            allow_proc_macros: false,
+            cargo_cfg: CargoConfig::default(),
+        };
+        index_workspace(&opts).unwrap();
+
+        assert_eq!(detect_stamp_proc_macros(&world_path), Some(false));
+        let opened = open_world_bound_once(&world_path, Some(&manifest)).unwrap();
+        assert!(opened.is_fresh, "freshly indexed world must bind as fresh");
+        assert_eq!(opened.world_sig, world_file_sig(&world_path));
+        assert!(!opened.include_std);
+        assert!(!opened.proc_macros);
+
+        // Mismatched world_sig (e.g. concurrent generation B) MUST fail single-read stamp check.
+        let stamp = ParsedStamp::read(&world_path).unwrap();
+        let fake_other_sig = (opened.world_sig.unwrap().0 + 1, 0, 0);
+        assert!(
+            !stamp.is_fresh_for_world_sig(
+                &world_path,
+                fake_other_sig,
+                &manifest,
+                false,
+                false,
+                &CargoConfig::default(),
+            ),
+            "stamp bound to generation A must reject generation B world_sig"
+        );
+
+        // Modifying source invalidates freshness on the exact bound world.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&lib_rs, "pub fn alpha() -> u32 { 2 }\npub fn beta() {}\n").unwrap();
+        let stale = open_world_bound_once(&world_path, Some(&manifest)).unwrap();
+        assert!(
+            !stale.is_fresh,
+            "modified workspace source must report stale"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

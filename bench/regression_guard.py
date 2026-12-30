@@ -529,7 +529,7 @@ READING_PROBE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("crates/rsym/src/main.rs", "use clap::{Args, Parser", "Parser"),
     ("crates/rsym/src/main.rs", "NavEngine::open(world_path)", "open"),
     ("crates/rsym/src/main.rs", "resolve_output_format(&cli)", "resolve_output_format"),
-    ("crates/rsym/src/main.rs", "open_nav_engine(&world_path)", "open_nav_engine"),
+    ("crates/rsym/src/main.rs", "open_nav_engine(world_path)?", "open_nav_engine"),
     ("crates/rsym/src/main.rs", "build_error_agent_json(", "build_error_agent_json"),
     ("crates/rsym-resolve/src/engine/mod.rs", "pub struct NavEngine", "NavEngine"),
     ("crates/rsym-resolve/src/engine/mod.rs", "pub fn advise_idle_cold", "advise_idle_cold"),
