@@ -42,8 +42,9 @@ pub use overlay::{
 };
 pub use refs::{
     ResumableIncomingCallsJob, ResumableRefsJob, collect_impl_self_ty_refs_at_cursor,
-    collect_impl_self_ty_tokens_for_header_hit, find_def_name_byte_span,
-    find_fn_param_name_byte_span, find_impl_self_ty_byte_span, is_path_invoked_as_call,
+    collect_impl_self_ty_tokens_for_header_hit, collect_impl_self_ty_tokens_for_header_hits,
+    find_def_name_byte_span, find_fn_param_name_byte_span, find_impl_self_ty_byte_span,
+    is_path_invoked_as_call,
 };
 pub use rename::{WorkspaceRenameEdit, WorkspaceRenameOutcome};
 pub use resolver::{FstKindHint, Resolver};

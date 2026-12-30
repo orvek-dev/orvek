@@ -15,13 +15,13 @@
 //! - a struct field shorthand has a `mut`/`ref` binding modifier that cannot be safely rewritten.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use rsym_parser::{Edition, LexedStr, SyntaxKind};
-use rsym_store::{DefKind, canonicalize_clean};
+use rsym_store::{DefKind, HashingWriter, canonicalize_clean, hash64_str, stat_file_sig};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cursor::token_byte_span_at;
@@ -68,6 +68,454 @@ enum TraitImplLift {
     NotTraitImpl,
     Lifted(ResolvedDef),
     Refused(String),
+}
+
+struct RenameCachedFile {
+    text: Arc<str>,
+    len: usize,
+    content_hash: (u64, u64),
+    is_overlay: bool,
+}
+
+#[inline]
+fn content_hash_128(s: &str) -> (u64, u64) {
+    let h1 = hash64_str(s);
+    // Independent 64-bit mixing hash (splitmix/FNV-1a variant with distinct basis & prime)
+    // so same-length content edits cannot evade verification.
+    let mut h2: u64 = 0x9E37_79B9_7F4A_7C15 ^ (s.len() as u64);
+    for &b in s.as_bytes() {
+        h2 ^= u64::from(b);
+        h2 = h2.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h2 ^= h2 >> 31;
+    }
+    (h1, h2)
+}
+
+#[derive(Default)]
+struct Tail32 {
+    buf: [u8; 32],
+}
+
+impl Write for Tail32 {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len();
+        if n >= 32 {
+            self.buf.copy_from_slice(&data[n - 32..]);
+        } else if n > 0 {
+            self.buf.copy_within(n..32, 0);
+            self.buf[32 - n..].copy_from_slice(data);
+        }
+        Ok(n)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Compute the exact 256-bit BLAKE3 digest of `bytes` using `rsym_store::HashingWriter` with zero
+/// heap allocation (matches `plan.json` per-file `file_hashes` bit-for-bit).
+fn blake3_hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut tail = Tail32::default();
+    let mut hw = HashingWriter::new(&mut tail);
+    let _ = hw.write_bytes(bytes);
+    let _ = hw.finish_with_checksum();
+    tail.buf
+}
+
+fn load_matching_stamp_sigs(
+    world_path: &Path,
+    expected_world_sig: (u64, u64, u32),
+) -> Option<FxHashMap<String, (u64, u64, u32)>> {
+    let mut os = world_path.as_os_str().to_os_string();
+    os.push(".stamp");
+    let text = fs::read_to_string(PathBuf::from(os)).ok()?;
+    let mut lines = text.lines();
+    let hdr = lines.next()?;
+    let mut parts = hdr.split_whitespace();
+    let (
+        Some("RSYM_STAMP_V4"),
+        Some(_ver),
+        Some(_sem),
+        Some(_std_flag),
+        Some(_pm),
+        Some(wlen_s),
+        Some(wsec_s),
+        Some(wnsec_s),
+        Some(_cfg_fp),
+        Some(_tc_fp),
+        None,
+    ) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    )
+    else {
+        return None;
+    };
+    let wsig = (
+        wlen_s.parse::<u64>().ok()?,
+        wsec_s.parse::<u64>().ok()?,
+        wnsec_s.parse::<u32>().ok()?,
+    );
+    if wsig != expected_world_sig {
+        return None;
+    }
+    let mut sigs: FxHashMap<String, (u64, u64, u32)> = FxHashMap::default();
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("F ") {
+            let mut fp = rest.splitn(4, ' ');
+            let (Some(len_s), Some(sec_s), Some(nsec_s), Some(path_s)) =
+                (fp.next(), fp.next(), fp.next(), fp.next())
+            else {
+                continue;
+            };
+            if let (Ok(len), Ok(sec), Ok(nsec)) = (
+                len_s.parse::<u64>(),
+                sec_s.parse::<u64>(),
+                nsec_s.parse::<u32>(),
+            ) {
+                sigs.insert(path_s.to_owned(), (len, sec, nsec));
+            }
+        }
+    }
+    Some(sigs)
+}
+
+/// Minimal zero-dependency JSON cursor for reading `world_sig` and workspace crate
+/// `(files, file_hashes)` BLAKE3 digests from `<world_dir>/plan.json`.
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        let start = self.pos;
+        let mut out: Option<String> = None;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let s = match out {
+                    Some(buf) => buf,
+                    None => std::str::from_utf8(&self.bytes[start..self.pos])
+                        .ok()?
+                        .to_owned(),
+                };
+                self.pos += 1;
+                return Some(s);
+            }
+            if b == b'\\' {
+                let buf = out.get_or_insert_with(|| {
+                    std::str::from_utf8(&self.bytes[start..self.pos])
+                        .unwrap_or("")
+                        .to_owned()
+                });
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => buf.push('"'),
+                    b'\\' => buf.push('\\'),
+                    b'/' => buf.push('/'),
+                    b'b' => buf.push('\u{0008}'),
+                    b'f' => buf.push('\u{000C}'),
+                    b'n' => buf.push('\n'),
+                    b'r' => buf.push('\r'),
+                    b't' => buf.push('\t'),
+                    b'u' => {
+                        let hex =
+                            std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        self.pos += 4;
+                        if let Some(ch) = char::from_u32(code) {
+                            buf.push(ch);
+                        }
+                    }
+                    _ => return None,
+                }
+                continue;
+            }
+            if let Some(ref mut buf) = out {
+                let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
+                let ch = rest.chars().next()?;
+                buf.push(ch);
+                self.pos += ch.len_utf8();
+            } else {
+                self.pos += 1;
+            }
+        }
+        None
+    }
+
+    fn parse_u64(&mut self) -> Option<u64> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse::<u64>()
+            .ok()
+    }
+
+    fn parse_bool(&mut self) -> Option<bool> {
+        self.skip_ws();
+        if self.bytes[self.pos..].starts_with(b"true") {
+            self.pos += 4;
+            Some(true)
+        } else if self.bytes[self.pos..].starts_with(b"false") {
+            self.pos += 5;
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn skip_string(&mut self) -> Option<()> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'\\' {
+                if self.pos >= self.bytes.len() {
+                    return None;
+                }
+                self.pos += 1;
+            } else if b == b'"' {
+                return Some(());
+            }
+        }
+        None
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        let mut depth = 0u32;
+        loop {
+            match self.peek()? {
+                b'"' => self.skip_string()?,
+                b'{' | b'[' => {
+                    self.pos += 1;
+                    depth += 1;
+                    continue;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    self.pos += 1;
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(());
+                    }
+                    continue;
+                }
+                b',' | b':' if depth > 0 => {
+                    self.pos += 1;
+                    continue;
+                }
+                _ => {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len()
+                        && !matches!(
+                            self.bytes[self.pos],
+                            b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n'
+                        )
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos == start {
+                        return None;
+                    }
+                }
+            }
+            if depth == 0 {
+                return Some(());
+            }
+        }
+    }
+}
+
+fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let b = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (b[2 * i] as char).to_digit(16)? as u8;
+        let lo = (b[2 * i + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn load_matching_plan_file_hashes(
+    world_path: &Path,
+    expected_world_sig: (u64, u64, u32),
+) -> Option<FxHashMap<String, [u8; 32]>> {
+    let plan_path = world_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("plan.json");
+    let text = fs::read_to_string(plan_path).ok()?;
+    let mut cur = JsonCursor::new(&text);
+    if !cur.eat(b'{') {
+        return None;
+    }
+    let mut sig_matched = false;
+    let mut hashes: FxHashMap<String, [u8; 32]> = FxHashMap::default();
+    loop {
+        if cur.eat(b'}') {
+            break;
+        }
+        let key = cur.parse_string()?;
+        if !cur.eat(b':') {
+            return None;
+        }
+        match key.as_str() {
+            "world_sig" => {
+                if !cur.eat(b'[') {
+                    return None;
+                }
+                let a = cur.parse_u64()?;
+                if !cur.eat(b',') {
+                    return None;
+                }
+                let b = cur.parse_u64()?;
+                if !cur.eat(b',') {
+                    return None;
+                }
+                let c = cur.parse_u64()? as u32;
+                if !cur.eat(b']') {
+                    return None;
+                }
+                if (a, b, c) != expected_world_sig {
+                    return None;
+                }
+                sig_matched = true;
+            }
+            "crates" => {
+                if !cur.eat(b'[') {
+                    return None;
+                }
+                while !cur.eat(b']') {
+                    if !cur.eat(b'{') {
+                        return None;
+                    }
+                    let mut is_ws = false;
+                    let mut files: Vec<String> = Vec::new();
+                    let mut fhashes: Vec<[u8; 32]> = Vec::new();
+                    while !cur.eat(b'}') {
+                        let ck = cur.parse_string()?;
+                        if !cur.eat(b':') {
+                            return None;
+                        }
+                        match ck.as_str() {
+                            "is_workspace" => {
+                                is_ws = cur.parse_bool()?;
+                            }
+                            "files" => {
+                                if !cur.eat(b'[') {
+                                    return None;
+                                }
+                                while !cur.eat(b']') {
+                                    if !cur.eat(b'[') {
+                                        return None;
+                                    }
+                                    let fpath = cur.parse_string()?;
+                                    // Skip remaining tuple items (len, sec, nsec).
+                                    while !cur.eat(b']') {
+                                        if cur.eat(b',') {
+                                            cur.skip_value()?;
+                                        } else {
+                                            return None;
+                                        }
+                                    }
+                                    files.push(fpath);
+                                    let _ = cur.eat(b',');
+                                }
+                            }
+                            "file_hashes" => {
+                                if !cur.eat(b'[') {
+                                    return None;
+                                }
+                                while !cur.eat(b']') {
+                                    let hex = cur.parse_string()?;
+                                    if let Some(h) = decode_hex32(&hex) {
+                                        fhashes.push(h);
+                                    }
+                                    let _ = cur.eat(b',');
+                                }
+                            }
+                            _ => {
+                                cur.skip_value()?;
+                            }
+                        }
+                        let _ = cur.eat(b',');
+                    }
+                    if is_ws && files.len() == fhashes.len() {
+                        for (p, h) in files.into_iter().zip(fhashes) {
+                            hashes.insert(p, h);
+                        }
+                    }
+                    let _ = cur.eat(b',');
+                }
+            }
+            _ => {
+                cur.skip_value()?;
+            }
+        }
+        let _ = cur.eat(b',');
+    }
+    sig_matched.then_some(hashes)
 }
 
 fn strip_raw_prefix(ident: &str) -> &str {
@@ -362,30 +810,261 @@ impl NavEngine {
         cursor_path: &Path,
         src_override: Option<&str>,
         overlay: Option<&DirtyOverlay>,
-        text_cache: &mut FxHashMap<PathBuf, String>,
-    ) -> Option<String> {
+        text_cache: &mut FxHashMap<PathBuf, RenameCachedFile>,
+    ) -> Option<Arc<str>> {
         let canon = canonicalize_clean(path);
         if let Some(cached) = text_cache.get(&canon) {
-            return Some(cached.clone());
+            return Some(Arc::clone(&cached.text));
         }
         if let Some(s) = src_override
             && canonicalize_clean(cursor_path) == canon
         {
-            text_cache.insert(canon, s.to_owned());
-            return Some(s.to_owned());
+            let text: Arc<str> = Arc::from(s);
+            let content_hash = content_hash_128(&text);
+            let len = text.len();
+            let is_overlay = overlay.is_some_and(|ov| {
+                ov.find_by_path(&canon).is_some() || ov.find_by_path(path).is_some()
+            });
+            text_cache.insert(
+                canon,
+                RenameCachedFile {
+                    text: Arc::clone(&text),
+                    len,
+                    content_hash,
+                    is_overlay,
+                },
+            );
+            return Some(text);
         }
         if let Some(ov) = overlay
             && let Some(of) = ov.find_by_path(&canon).or_else(|| ov.find_by_path(path))
         {
-            let txt = of.src.to_string();
-            text_cache.insert(canon, txt.clone());
-            return Some(txt);
+            let text = Arc::clone(&of.src);
+            let content_hash = content_hash_128(&text);
+            let len = text.len();
+            text_cache.insert(
+                canon,
+                RenameCachedFile {
+                    text: Arc::clone(&text),
+                    len,
+                    content_hash,
+                    is_overlay: true,
+                },
+            );
+            return Some(text);
         }
-        let txt = fs::read_to_string(&canon)
+        let raw = fs::read_to_string(&canon)
             .or_else(|_| fs::read_to_string(path))
             .ok()?;
-        text_cache.insert(canon, txt.clone());
-        Some(txt)
+        let text: Arc<str> = Arc::from(raw);
+        let content_hash = content_hash_128(&text);
+        let len = text.len();
+        text_cache.insert(
+            canon,
+            RenameCachedFile {
+                text: Arc::clone(&text),
+                len,
+                content_hash,
+                is_overlay: false,
+            },
+        );
+        Some(text)
+    }
+
+    fn verify_rename_disk_consistency(
+        &self,
+        target_crate: u16,
+        overlay: Option<&DirtyOverlay>,
+        text_cache: &FxHashMap<PathBuf, RenameCachedFile>,
+        loc_cache: &EphemeralLineCache,
+    ) -> Result<(), String> {
+        if !self.world_generation_unchanged() {
+            return Err(
+                "refused cross-file rename: index world generation changed on disk".to_owned(),
+            );
+        }
+
+        // 1. Verify every non-overlay file touched during rename still has the exact same byte
+        //    length and 128-bit content hash on disk (and agrees with `loc_cache` from `find_refs`).
+        for (canon_path, entry) in text_cache {
+            if entry.is_overlay {
+                continue;
+            }
+            if let Some(loc_txt) = canon_path
+                .to_str()
+                .and_then(|s| loc_cache.get_loaded_text(s))
+                && (loc_txt.len() != entry.len || content_hash_128(&loc_txt) != entry.content_hash)
+            {
+                return Err(format!(
+                    "refused cross-file rename: file `{}` changed between reference scan and edit verification",
+                    canon_path.display()
+                ));
+            }
+            let Ok(fresh) = fs::read_to_string(canon_path) else {
+                return Err(format!(
+                    "refused cross-file rename: file `{}` became unreadable during verification",
+                    canon_path.display()
+                ));
+            };
+            if fresh.len() != entry.len || content_hash_128(&fresh) != entry.content_hash {
+                return Err(format!(
+                    "refused cross-file rename: file `{}` changed on disk during rename verification",
+                    canon_path.display()
+                ));
+            }
+        }
+
+        // 2. Verify reachable non-overlay workspace files have not drifted on disk since the
+        //    indexed world snapshot (catching same-length replacements on disk via BLAKE3 content
+        //    hashes while avoiding false refusals when only `mtime` changed on identical bytes!).
+        let stamp_sigs = self
+            .world_sig
+            .and_then(|wsig| load_matching_stamp_sigs(&self.world_path, wsig));
+        let world_mtime = self.world_sig.map(|(_, sec, nsec)| (sec, nsec));
+        let mut plan_hashes_loaded = false;
+        let mut plan_hashes: Option<FxHashMap<String, [u8; 32]>> = None;
+        let has_overlay = overlay.is_some_and(|ov| !ov.is_empty());
+        let has_text_cache = !text_cache.is_empty();
+        let ws_files = self.world.ws_files();
+        let fn_spans = self.world.ws_fn_spans();
+        for (ws_idx, wf) in ws_files.iter().enumerate() {
+            if wf.crate_id != target_crate && !self.world.crate_reaches(target_crate, wf.crate_id) {
+                continue;
+            }
+            let path_str = self.world.ws_file_path(ws_idx as u16);
+            let path = Path::new(path_str);
+            let mut canon_opt: Option<PathBuf> = None;
+            if has_overlay {
+                if overlay.is_some_and(|ov| ov.find_by_path(path).is_some()) {
+                    continue;
+                }
+                let c = canon_opt.get_or_insert_with(|| canonicalize_clean(path));
+                if overlay.is_some_and(|ov| ov.find_by_path(c).is_some()) {
+                    continue;
+                }
+            }
+            let cached_entry = if has_text_cache {
+                text_cache.get(path).or_else(|| {
+                    let c = canon_opt.get_or_insert_with(|| canonicalize_clean(path));
+                    text_cache.get(c)
+                })
+            } else {
+                None
+            };
+            if cached_entry.is_some_and(|entry| entry.is_overlay) {
+                continue;
+            }
+            let cur_sig = stat_file_sig(path).or_else(|| {
+                let c = canon_opt.get_or_insert_with(|| canonicalize_clean(path));
+                stat_file_sig(c)
+            });
+            let Some((cur_len, cur_sec, cur_nsec)) = cur_sig else {
+                return Err(format!(
+                    "refused cross-file rename: workspace file `{path_str}` is unreadable on disk"
+                ));
+            };
+            if wf.byte_len > 0 && cur_len != u64::from(wf.byte_len) {
+                return Err(format!(
+                    "refused cross-file rename: workspace file `{path_str}` length drifted since indexing"
+                ));
+            }
+            let mtime_drifted = if let Some(ref sigs) = stamp_sigs {
+                let exp = sigs.get(path_str).or_else(|| {
+                    let c = canon_opt.get_or_insert_with(|| canonicalize_clean(path));
+                    c.to_str().and_then(|cs| sigs.get(cs))
+                });
+                exp.is_some_and(|&expected_sig| (cur_len, cur_sec, cur_nsec) != expected_sig)
+            } else if let Some((wsec, wnsec)) = world_mtime {
+                (cur_sec, cur_nsec) > (wsec, wnsec)
+            } else {
+                false
+            };
+
+            if mtime_drifted || cached_entry.is_some() {
+                if !plan_hashes_loaded {
+                    plan_hashes_loaded = true;
+                    plan_hashes = self
+                        .world_sig
+                        .and_then(|wsig| load_matching_plan_file_hashes(&self.world_path, wsig));
+                }
+                let expected_blake3 = plan_hashes.as_ref().and_then(|map| {
+                    map.get(path_str).copied().or_else(|| {
+                        let c = canon_opt.get_or_insert_with(|| canonicalize_clean(path));
+                        c.to_str().and_then(|cs| map.get(cs).copied())
+                    })
+                });
+                if let Some(exp_hash) = expected_blake3 {
+                    let live_hash = if let Some(entry) = cached_entry {
+                        blake3_hash_bytes(entry.text.as_bytes())
+                    } else {
+                        let Ok(bytes) = fs::read(path).or_else(|_| {
+                            let c = canon_opt.get_or_insert_with(|| canonicalize_clean(path));
+                            fs::read(c)
+                        }) else {
+                            return Err(format!(
+                                "refused cross-file rename: workspace file `{path_str}` is unreadable on disk"
+                            ));
+                        };
+                        blake3_hash_bytes(&bytes)
+                    };
+                    if live_hash != exp_hash {
+                        return Err(format!(
+                            "refused cross-file rename: workspace file `{path_str}` content hash drifted since indexing"
+                        ));
+                    }
+                } else if mtime_drifted {
+                    return Err(format!(
+                        "refused cross-file rename: workspace file `{path_str}` changed on disk since indexing"
+                    ));
+                }
+            }
+
+            // For touched non-overlay files, also verify shard line count and indexed fn-body
+            // brace boundaries so even same-length/same-mtime replacements without `plan.json`
+            // fail closed.
+            if let Some(entry) = cached_entry {
+                if let Some(sh) = self.cache.get_shard(wf.crate_id) {
+                    let view = sh.view();
+                    if let Some(sf) = view
+                        .files()
+                        .iter()
+                        .find(|f| view.str_at(f.path_off) == path_str)
+                    {
+                        let live_lines = entry
+                            .text
+                            .as_bytes()
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count() as u32
+                            + 1;
+                        if sf.line_count > 0 && live_lines != sf.line_count {
+                            return Err(format!(
+                                "refused cross-file rename: workspace file `{path_str}` line structure drifted since indexing"
+                            ));
+                        }
+                    }
+                }
+                let start = wf.fn_base as usize;
+                let end = (start + wf.fn_count as usize).min(fn_spans.len());
+                let bytes = entry.text.as_bytes();
+                for sp in &fn_spans[start..end] {
+                    if sp.body_len == 0 {
+                        continue;
+                    }
+                    let bs = sp.body_start as usize;
+                    let be = sp.body_start.saturating_add(sp.body_len) as usize;
+                    if be > bytes.len()
+                        || bytes.get(bs) != Some(&b'{')
+                        || bytes.get(be.saturating_sub(1)) != Some(&b'}')
+                    {
+                        return Err(format!(
+                            "refused cross-file rename: workspace file `{path_str}` function span drifted since indexing"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_cross_file_rename_target(
@@ -394,7 +1073,7 @@ impl NavEngine {
         byte_offset: u32,
         src: &str,
         overlay: Option<&DirtyOverlay>,
-        text_cache: &mut FxHashMap<PathBuf, String>,
+        text_cache: &mut FxHashMap<PathBuf, RenameCachedFile>,
     ) -> TargetEligibility {
         let Some((tok_s, tok_e)) = token_byte_span_at(src, byte_offset) else {
             return TargetEligibility::NotRenameable;
@@ -819,7 +1498,12 @@ impl NavEngine {
         let resolved_path = &loaded.resolved_path;
         let src: &str = &loaded.src;
         let eff_overlay = loaded.overlay();
-        let mut text_cache: FxHashMap<PathBuf, String> = FxHashMap::default();
+        if !self.world_generation_unchanged() {
+            return Ok(WorkspaceRenameOutcome::Refused(
+                "refused cross-file rename: index world generation changed on disk".to_owned(),
+            ));
+        }
+        let mut text_cache: FxHashMap<PathBuf, RenameCachedFile> = FxHashMap::default();
         let (target_def, lifted_to_trait) = match self.check_cross_file_rename_target(
             resolved_path,
             byte_offset,
@@ -1070,6 +1754,15 @@ impl NavEngine {
                     "refused cross-file rename: overlapping edit spans detected".to_owned(),
                 ));
             }
+        }
+
+        if let Err(reason) = self.verify_rename_disk_consistency(
+            target_def.crate_id,
+            eff_overlay,
+            &text_cache,
+            &loc_cache,
+        ) {
+            return Ok(WorkspaceRenameOutcome::Refused(reason));
         }
 
         Ok(WorkspaceRenameOutcome::Edits(edits))

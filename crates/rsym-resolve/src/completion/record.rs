@@ -13,6 +13,144 @@ pub(crate) struct RecordFieldContext {
     pub(crate) has_dotdot: bool,
 }
 
+/// Classify whether the record `{ ... }` starting at `open_brace` is a pattern (`RECORD_PAT`)
+/// or an expression (`RECORD_EXPR`) by inspecting the ephemeral `SyntaxTree` parent chain.
+/// Returns `Some(true)` for record patterns (including deeply nested patterns like
+/// `Some(Foo { a }) =>`, `(Foo { a }, _) =>`, `let Some(Foo { a }) = ...`), `Some(false)` for
+/// record expressions, or `None` when the syntax tree cannot classify the brace unambiguously.
+pub(crate) fn classify_record_brace_is_pattern(
+    tree: &crate::syntax_tree::SyntaxTree,
+    open_brace: usize,
+) -> Option<bool> {
+    use rsym_parser::SyntaxKind;
+    let tok_id = tree.find_token_at(open_brace as u32)?;
+    if tree.tokens[tok_id as usize].kind != SyntaxKind::L_CURLY {
+        return None;
+    }
+    for anc in tree.ancestors(tree.tokens[tok_id as usize].parent) {
+        match tree.nodes[anc as usize].kind {
+            SyntaxKind::RECORD_PAT | SyntaxKind::RECORD_PAT_FIELD_LIST => return Some(true),
+            SyntaxKind::RECORD_EXPR | SyntaxKind::RECORD_EXPR_FIELD_LIST => return Some(false),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Detect whether `after_close` (starting immediately after the record's closing `}`) is followed
+/// by a pattern separator, including through nested closing tuple/variant/slice delimiters such
+/// as `Some(Foo { a }) =>`, `Ok((Foo { a }, _)) =>`, or `let Some(Foo { a }) = ...`.
+fn trailing_tokens_indicate_pattern(after_close: &str) -> bool {
+    let mut rest = after_close.trim_start();
+    // Direct separator immediately after `}` (`Foo { a } =>`, `let Foo { a } =`, `Foo { a } |`).
+    let direct = (rest.starts_with('=') && !rest.starts_with("=="))
+        || rest.starts_with("=>")
+        || rest.starts_with(':')
+        || (rest.starts_with('|') && !rest.starts_with("||"))
+        || rest.starts_with("in ")
+        || rest.starts_with("if ");
+    if direct {
+        return true;
+    }
+    // Walk out of enclosing pattern delimiters `)` / `]` (and sibling tuple/slice elements
+    // `, pat)` that are followed by a closing `)` / `]`), bounded to 256 bytes.
+    // Never cross expression operators (`.`, `;`, `{`, `?`, `!`, ...) or an unclosed `,`
+    // (such as a match-arm RHS `A => Some(Foo { a }),\n B => ...`).
+    let limit = rest.floor_char_boundary(rest.len().min(256));
+    rest = &rest[..limit];
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut saw_closing_delim = false;
+    let mut needs_enclosing_close = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b')' | b']' => {
+                if depth == 0 {
+                    saw_closing_delim = true;
+                    needs_enclosing_close = false;
+                } else {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                // After a comma at depth 0, another closing `)` or `]` MUST appear before any
+                // pattern separator (distinguishing `(Foo { a }, b) =>` from `A => Some(Foo { a }), B =>`).
+                needs_enclosing_close = true;
+                i += 1;
+            }
+            b'.' if depth == 0 => {
+                if bytes.get(i + 1) == Some(&b'.') {
+                    i += 2;
+                } else {
+                    return false;
+                }
+            }
+            b';' | b'{' | b'?' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^'
+                if depth == 0 =>
+            {
+                return false;
+            }
+            b':' if depth == 0 && saw_closing_delim && !needs_enclosing_close => {
+                if bytes.get(i + 1) != Some(&b':') {
+                    return true;
+                }
+                return false;
+            }
+            b'=' if depth == 0 => {
+                if !saw_closing_delim || needs_enclosing_close {
+                    return false;
+                }
+                let prev = i.checked_sub(1).and_then(|p| bytes.get(p).copied());
+                let next = bytes.get(i + 1).copied();
+                if matches!(
+                    prev,
+                    Some(
+                        b'!' | b'<'
+                            | b'>'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                            | b'='
+                    )
+                ) {
+                    return false;
+                }
+                return next == Some(b'>') || next != Some(b'=');
+            }
+            b'|' if depth == 0 => {
+                if !saw_closing_delim || needs_enclosing_close {
+                    return false;
+                }
+                return bytes.get(i + 1) != Some(&b'|');
+            }
+            _ if depth == 0 && saw_closing_delim && !needs_enclosing_close => {
+                let tail = &rest[i..];
+                if tail.starts_with("if ") || tail.starts_with("in ") {
+                    return true;
+                }
+                // After closing `)` / `]` with no comma, only another `)` / `]` / `,` / separator
+                // is legal in a pattern; an arbitrary identifier like `let x =` means an expr!
+                return false;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// Detect whether `prefix_start` lies in a struct literal or struct pattern field-name slot
 /// (`Point { | }`, `Point { x: 1, | }`, `let Point { x: px, | } = p;`), skipping value slots
 /// after `:` (`Point { x: | }`).
@@ -176,12 +314,7 @@ pub(crate) fn detect_record_field_context(
         .strip_prefix('}')
         .unwrap_or("")
         .trim_start();
-    let followed_by_pat_sep = (after_close.starts_with('=') && !after_close.starts_with("=="))
-        || after_close.starts_with("=>")
-        || after_close.starts_with(':')
-        || after_close.starts_with('|')
-        || after_close.starts_with("in ")
-        || after_close.starts_with("if ");
+    let followed_by_pat_sep = trailing_tokens_indicate_pattern(after_close);
     let is_pattern = matches!(prev_word, "let" | "for" | "mut" | "ref") || followed_by_pat_sep;
 
     // 5. Collect existing field names at top-level depth inside `{ ... }` using `LexedStr`

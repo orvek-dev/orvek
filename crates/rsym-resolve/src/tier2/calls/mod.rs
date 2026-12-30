@@ -20,8 +20,9 @@ use super::helpers::{
 };
 use super::infer::{
     CLOSURE_PARAM_PLACEHOLDER_PREFIX, FnInferCtx, UNWRAP_EXPECTED_SENTINEL,
-    VEC_MACRO_ELEM_PLACEHOLDER, extract_simple_local_name, merge_branch_ty,
-    type_expr_mentions_param, wrap_unwrap_expected,
+    VEC_MACRO_ELEM_PLACEHOLDER, expected_collect_item_type, extract_simple_local_name,
+    is_expected_sentinel, merge_branch_ty, type_expr_mentions_param, unwrap_iter_item_expected,
+    wrap_iter_item_expected, wrap_unwrap_expected,
 };
 
 mod assoc_and_helpers;
@@ -191,7 +192,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         if self.tree.nodes[callee_node as usize].kind == SyntaxKind::PATH_EXPR {
             self.infer_const_arg_literals(callee_node);
             let raw_callee = self.tree.node_text(self.src, callee_node).trim();
-            let eff_expected = expected.filter(|e| e.head_name() != Some(UNWRAP_EXPECTED_SENTINEL));
+            let eff_expected = expected.filter(|e| !is_expected_sentinel(e));
             if let Some(res_ty) =
                 self.try_infer_qualified_result_option_ctor(raw_callee, &arg_nodes, eff_expected)
             {
@@ -227,9 +228,11 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     return Some(p);
                 }
                 "Some" => {
-                    let exp_inner = eff_expected
-                        .filter(|e| e.head_name() == Some("Option"))
-                        .and_then(|e| e.args.first());
+                    let exp_inner = unwrap_iter_item_expected(expected).or_else(|| {
+                        eff_expected
+                            .filter(|e| e.head_name() == Some("Option"))
+                            .and_then(|e| e.args.first())
+                    });
                     let inner = self.infer_single_arg_or_expected(&arg_nodes, exp_inner);
                     if !contains_wildcard(&inner) {
                         let mut s = FxHashMap::default();
@@ -1257,7 +1260,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         // Never bind a generic param to itself (`W -> W`) or overwrite explicit turbofish/impl substs.
         if let (Some(ret_pat), Some(exp)) = (
             fsig.ret_ty.as_ref(),
-            expected.filter(|e| e.head_name() != Some(UNWRAP_EXPECTED_SENTINEL)),
+            expected.filter(|e| !is_expected_sentinel(e)),
         ) {
             let eff_ret_pat = if let Some(self_t) = subst.get("Self") {
                 ret_pat.substitute_self(self_t)
@@ -1485,7 +1488,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         }
 
         // Also unify return type against `expected` if any generic param is still unresolved!
-        if let (Some(ret_pat), Some(exp)) = (fsig.ret_ty.as_ref(), expected) {
+        if let (Some(ret_pat), Some(exp)) = (
+            fsig.ret_ty.as_ref(),
+            expected.filter(|e| {
+                e.head_name() == Some(UNWRAP_EXPECTED_SENTINEL) || !is_expected_sentinel(e)
+            }),
+        ) {
             let mut eff_ret_pat = if let Some(self_t) = subst.get("Self") {
                 ret_pat.substitute_self(self_t)
             } else {
@@ -1541,7 +1549,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             if unify_type_pattern(&eff_ret_pat, &eff_exp, &param_set, &mut tmp_subst) {
                 for (k, v) in tmp_subst {
                     if !contains_wildcard(&v)
-                        && v.head_name() != Some(UNWRAP_EXPECTED_SENTINEL)
+                        && !is_expected_sentinel(&v)
                         && !(v.path.len() == 1 && !v.is_global && param_set.contains(&v.path[0]))
                     {
                         subst.entry(k).or_insert(v);
@@ -2507,10 +2515,101 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         let preview_method_name = nr_preview
             .and_then(|nr| self.tree.first_ident_tok(nr))
             .map(|t| self.tree.tok_text(self.src, t));
+        let turbo_args: Vec<TypeExpr> = self
+            .tree
+            .find_child(nid, SyntaxKind::GENERIC_ARG_LIST)
+            .and_then(|gal| {
+                parse_type_expr(&format!("_dummy{}", self.tree.node_text(self.src, gal)))
+            })
+            .map(|t| t.args)
+            .unwrap_or_default();
+
         // Propagate concrete `expected` backwards through `.unwrap()` / `.expect()` /
-        // `.unwrap_or*()` / `.into()` (e.g. `Ok(buf.len()).into()` -> `Poll<io::Result<usize>>`,
-        // `Err(e).into()` -> `Result<T, E>`).
-        let recv_expected = if matches!(
+        // `.unwrap_or*()` / `.into()` AND iterator `.collect()` chains (`.map`, `.filter_map`,
+        // `.flat_map`, pass-through adapters, `collect::<Vec<_>>()`, and `.collect()?`) so
+        // closure returns & method choices infer cleanly!
+        let recv_expected = if preview_method_name == Some("collect") {
+            let direct_exp = expected.filter(|e| !is_expected_sentinel(e));
+            let unwrap_inner = expected
+                .filter(|e| e.head_name() == Some(UNWRAP_EXPECTED_SENTINEL))
+                .and_then(|e| e.args.first());
+            let collect_target: Option<TypeExpr> =
+                match (turbo_args.first(), direct_exp, unwrap_inner) {
+                    (Some(t), Some(e), _) if contains_wildcard(t) => {
+                        Some(super::helpers::fill_wildcards(t, e))
+                    }
+                    (Some(t), None, Some(inner)) if contains_wildcard(t) => {
+                        let mut filled = t.clone();
+                        if matches!(filled.head_name(), Some("Result" | "Option"))
+                            && let Some(first_arg) = filled.args.first_mut()
+                            && contains_wildcard(first_arg)
+                        {
+                            *first_arg = super::helpers::fill_wildcards(first_arg, inner);
+                        }
+                        Some(filled)
+                    }
+                    (Some(t), _, _) => Some(t.clone()),
+                    (None, Some(e), _) => Some(e.clone()),
+                    (None, None, Some(inner)) => {
+                        let is_opt = self
+                            .fn_expected_ret
+                            .as_ref()
+                            .is_some_and(|r| r.head_name() == Some("Option"));
+                        if is_opt {
+                            let mut o = TypeExpr::simple("Option");
+                            o.args = vec![inner.clone()];
+                            Some(o)
+                        } else {
+                            let err_ty = self
+                                .fn_expected_ret
+                                .as_ref()
+                                .filter(|r| r.head_name() == Some("Result"))
+                                .and_then(|r| r.args.get(1).cloned())
+                                .unwrap_or_else(|| TypeExpr::simple("_"));
+                            let mut r = TypeExpr::simple("Result");
+                            r.args = vec![inner.clone(), err_ty];
+                            Some(r)
+                        }
+                    }
+                    (None, None, None) => None,
+                };
+            collect_target.and_then(|t| {
+                let expanded = self.session.expand_type_alias_in_scope(
+                    self.crate_id,
+                    self.from_mod,
+                    &self.inline_path,
+                    t,
+                );
+                expected_collect_item_type(&expanded).map(|item| wrap_iter_item_expected(&item))
+            })
+        } else if let Some(exp_item) = unwrap_iter_item_expected(expected) {
+            if matches!(
+                preview_method_name,
+                Some(
+                    "filter"
+                        | "inspect"
+                        | "take"
+                        | "skip"
+                        | "rev"
+                        | "peekable"
+                        | "fuse"
+                        | "step_by"
+                        | "cycle"
+                        | "take_while"
+                        | "skip_while"
+                        | "by_ref"
+                        | "chain"
+                )
+            ) {
+                Some(wrap_iter_item_expected(exp_item))
+            } else if matches!(preview_method_name, Some("cloned" | "copied")) && !exp_item.is_ref {
+                let mut r = exp_item.clone();
+                r.is_ref = true;
+                Some(wrap_iter_item_expected(&r))
+            } else {
+                None
+            }
+        } else if matches!(
             preview_method_name,
             Some(
                 "unwrap"
@@ -2523,12 +2622,13 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         ) && let Some(exp) = expected
             && !contains_wildcard(exp)
             && exp.head_name() != Some("_")
-            && exp.head_name() != Some(UNWRAP_EXPECTED_SENTINEL)
+            && !is_expected_sentinel(exp)
         {
             Some(wrap_unwrap_expected(exp))
         } else if matches!(preview_method_name, Some("ok" | "map_err"))
             && let Some(exp) = expected
             && exp.head_name() != Some("_")
+            && unwrap_iter_item_expected(Some(exp)).is_none()
         {
             if exp.head_name() == Some(UNWRAP_EXPECTED_SENTINEL) {
                 Some(exp.clone())
@@ -2550,7 +2650,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         } else if preview_method_name == Some("into")
             && let Some(exp) = expected
             && exp.head_name() != Some("_")
-            && exp.head_name() != Some(UNWRAP_EXPECTED_SENTINEL)
+            && !is_expected_sentinel(exp)
         {
             if exp.head_name() == Some("Poll") {
                 exp.args.first().cloned()
@@ -2584,15 +2684,6 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         let method_start = self.tree.tokens[method_tok as usize].byte_start;
         let method_end = method_start.saturating_add(method_name.len() as u32);
         self.infer_const_arg_literals(nid);
-
-        let turbo_args: Vec<TypeExpr> = self
-            .tree
-            .find_child(nid, SyntaxKind::GENERIC_ARG_LIST)
-            .and_then(|gal| {
-                parse_type_expr(&format!("_dummy{}", self.tree.node_text(self.src, gal)))
-            })
-            .map(|t| t.args)
-            .unwrap_or_default();
 
         let arg_nodes: Vec<u32> = arg_list
             .map(|al| self.tree.non_attr_child_nodes(al).collect())
@@ -2742,6 +2833,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         }
 
         // Run strict Rust Autoderef + Inherent vs Trait-in-Scope Method Probe (memoized per function)!
+        if self.is_canceled() || self.probe_budget_exhausted() {
+            return None;
+        }
+        let recv_was_uncertain = self.uncertain_expr_nodes.contains(&recv_node);
+        let prev_probe_unc = self.session.had_uncertain_norm();
+        self.session.set_uncertain_norm(false);
         self.method_probe_count += 1;
         let mut probe_hit = if !self.collect_inlays
             && method_name == "next"
@@ -2785,6 +2882,11 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 hit
             }
         };
+        let probe_uncertain = self.session.had_uncertain_norm();
+        if recv_was_uncertain || probe_uncertain {
+            self.uncertain_norm_offsets.insert(method_start);
+        }
+        self.session.set_uncertain_norm(prev_probe_unc);
 
         // Fallback for function-local ADTs carrying `#[derive(Trait)]` (e.g. `#[derive(Parser)]
         // struct Opt` inside `#[test] fn` calling `opt.try_update_from(...)` or `opt.clone()`):
@@ -3261,7 +3363,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             }
             let unref_r = unref_ty(&rty);
             let recv_head = unref_r.head_name().unwrap_or("");
-            let eff_expected = expected.filter(|e| e.head_name() != Some(UNWRAP_EXPECTED_SENTINEL));
+            let eff_expected = expected.filter(|e| !is_expected_sentinel(e));
             // Accurate return type for blanket `Clone::clone` / `ToOwned::to_owned` on `&T`,
             // plus macro-generated primitive inherent methods (`usize::saturating_add`, `div_ceil`,
             // `u64::wrapping_mul`, `str::as_bytes`, `bool::then`, ...) and `Atomic*` methods!

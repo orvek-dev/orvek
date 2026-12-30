@@ -3,7 +3,8 @@
 
 use std::collections::VecDeque;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::session::BoundScope;
 
@@ -3768,16 +3769,68 @@ impl<'r> Tier2Session<'r> {
 // Standalone Helper for `find_impls` Blanket & `where` Clause Filtering
 // ============================================================================
 
+/// Zero-allocation slice lookup of `impls_by_self` indices matching `self_ty_fp`.
+#[inline]
+fn impls_by_self_slice(world: &rsym_store::MmapWorld, self_ty_fp: u64) -> &[u32] {
+    let impls = world.impls();
+    let by_self = world.impls_by_self();
+    let lo = by_self.partition_point(|&idx| impls[idx as usize].self_ty_fp < self_ty_fp);
+    let hi = by_self[lo..].partition_point(|&idx| impls[idx as usize].self_ty_fp == self_ty_fp);
+    &by_self[lo..lo + hi]
+}
+
+#[inline]
+fn is_std_builtin_prefilter_skip_trait(name: &str) -> bool {
+    matches!(
+        name,
+        "Sized"
+            | "Send"
+            | "Sync"
+            | "Unpin"
+            | "Copy"
+            | "Clone"
+            | "Debug"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "Default"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "AsRef"
+            | "AsMut"
+            | "Deref"
+            | "DerefMut"
+            | "Drop"
+            | "Any"
+            | "Borrow"
+            | "BorrowMut"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "ToOwned"
+            | "ToString"
+    )
+}
+
 /// Filter candidate trait/inherent impls for `ForType` query (`MyStruct` or `MyStruct<i32>`),
 /// verifying `where` clauses and evaluating blanket impls (`impl<T: Bound> Trait for T`) via
-/// `ra-ap-rustc_next_trait_solver`!
+/// `ra-ap-rustc_next_trait_solver` with cooperative cancellation, shape prefiltering, and
+/// per-query bound-proof caching!
 pub(crate) fn filter_and_match_impls_for_type(
     resolver: &Resolver,
     overlay: Option<&DirtyOverlay>,
     query_ty_str: &str,
     target_def: Option<GlobalDefId>,
     limit: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Vec<(u16, u32, u64, bool)> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Vec::new();
+    }
     let Some(concrete_ty) = parse_type_expr(query_ty_str) else {
         return Vec::new();
     };
@@ -3815,9 +3868,7 @@ pub(crate) fn filter_and_match_impls_for_type(
     let mut matched: Vec<(u16, u32, u64, bool)> = Vec::new(); // (crate_id, local_def, trait_key, is_blanket)
     let mut seen: FxHashSet<(u16, u32, u64)> = FxHashSet::default();
 
-    // 1. Direct impls on `self_ty_fp` (verify `where` clauses if generic args given!).
-    //    When `target_def` is a `DefKind::TypeAlias` (e.g. Rust 1.100+ `pub type AtomicUsize = Atomic<usize>`),
-    //    include impls written on BOTH the alias (`impl AtomicUsize`) and the underlying target (`impl Atomic<T>`).
+    // 1. Direct impls on `self_ty_fp` (zero-alloc slice iteration over `impls_by_self`).
     let unwrapped_td = target_def.map(|td| resolver.unwrap_type_alias_with_overlay(td, 0, overlay));
     let unwrapped_head: Option<String> = unwrapped_td.and_then(|utd| {
         if Some(utd) == target_def {
@@ -3841,109 +3892,130 @@ pub(crate) fn filter_and_match_impls_for_type(
             }
         }
     }
-    let direct_recs: Vec<_> = direct_fps
-        .into_iter()
-        .flat_map(|fp| world.impls_for_self_ty(fp))
-        .collect();
-    for rec in direct_recs {
-        if limit > 0 && matched.len() >= limit {
-            break;
-        }
-        let cid = rec.crate_idx();
-        let ldef = rec.local_def_id();
-        let trait_key = rec.trait_key;
-        if !world.is_cfg_active(cid, rec.cfg_id()) || !seen.insert((cid, ldef, trait_key)) {
-            continue;
-        }
-        let Some(shard) = resolver.cache().get_shard(cid) else {
-            continue;
-        };
-        let view = shard.view();
-        let Some(def) = view.defs().get(ldef as usize) else {
-            continue;
-        };
-        let (def_cfg, sig) = view.def_sig(def);
-        if !world.is_cfg_active(cid, def_cfg) {
-            continue;
-        }
-        let kind = unpack_kind(def.kind_flags);
-        if kind != DefKind::Impl {
-            if let Some(td) = target_def
-                && (cid != td.crate_id || ldef != td.local_def)
-                && unwrapped_td.is_none_or(|utd| cid != utd.crate_id || ldef != utd.local_def)
+    let all_impls = world.impls();
+    'direct_outer: for fp in direct_fps {
+        for &imp_idx in impls_by_self_slice(world, fp) {
+            if (limit > 0 && matched.len() >= limit)
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                break 'direct_outer;
+            }
+            let rec = all_impls[imp_idx as usize];
+            let cid = rec.crate_idx();
+            let ldef = rec.local_def_id();
+            let trait_key = rec.trait_key;
+            if !world.is_cfg_active(cid, rec.cfg_id()) || !seen.insert((cid, ldef, trait_key)) {
+                continue;
+            }
+            let Some(shard) = resolver.cache().get_shard(cid) else {
+                continue;
+            };
+            let view = shard.view();
+            let Some(def) = view.defs().get(ldef as usize) else {
+                continue;
+            };
+            let (def_cfg, sig) = view.def_sig(def);
+            if !world.is_cfg_active(cid, def_cfg) {
+                continue;
+            }
+            let kind = unpack_kind(def.kind_flags);
+            if kind != DefKind::Impl {
+                if let Some(td) = target_def
+                    && (cid != td.crate_id || ldef != td.local_def)
+                    && unwrapped_td.is_none_or(|utd| cid != utd.crate_id || ldef != utd.local_def)
+                {
+                    continue;
+                }
+                matched.push((cid, ldef, trait_key, false));
+                continue;
+            }
+            let hdr = parse_impl_header(sig);
+            if !hdr.self_type_head.is_empty()
+                && hdr.self_type_head != head_str
+                && unwrapped_head.as_deref() != Some(hdr.self_type_head.as_str())
+            {
+                continue;
+            }
+            let imod = Resolver::def_owner_mod_fast(&view, ldef);
+            if let Some(td) = target_def {
+                let eff_td = unwrapped_td.unwrap_or(td);
+                let sysroot_incoherent = matches!(world.crate_name(cid), "core" | "alloc" | "std")
+                    && (matches!(world.crate_name(td.crate_id), "core" | "alloc" | "std")
+                        || matches!(world.crate_name(eff_td.crate_id), "core" | "alloc" | "std"));
+                if hdr.trait_head.is_none()
+                    && cid != td.crate_id
+                    && cid != eff_td.crate_id
+                    && !sysroot_incoherent
+                {
+                    continue;
+                }
+                if !world.crate_reaches(td.crate_id, cid)
+                    && !world.crate_reaches(eff_td.crate_id, cid)
+                {
+                    continue;
+                }
+                let parsed_imp = parse_full_impl(sig);
+                if let Some(ref sty) = parsed_imp.self_ty {
+                    let resolved_self = resolver.resolve_type_expr_with_overlay(
+                        cid,
+                        imod,
+                        &[],
+                        None,
+                        sty,
+                        0,
+                        overlay,
+                    );
+                    if !resolved_self.is_empty()
+                        && !resolved_self.iter().any(|&d| {
+                            d == td
+                                || d == eff_td
+                                || resolver.unwrap_type_alias_with_overlay(d, 0, overlay) == eff_td
+                        })
+                    {
+                        continue;
+                    }
+                }
+            }
+            if has_explicit_args
+                && session
+                    .prove_impl_applies_to_type(
+                        BoundScope {
+                            crate_id: cid,
+                            mod_id: imod,
+                            inline: &[],
+                        },
+                        sig,
+                        &concrete_ty,
+                        (query_crate, query_mod),
+                        &empty_env,
+                    )
+                    .is_none()
             {
                 continue;
             }
             matched.push((cid, ldef, trait_key, false));
-            continue;
         }
-        let hdr = parse_impl_header(sig);
-        if !hdr.self_type_head.is_empty()
-            && hdr.self_type_head != head_str
-            && unwrapped_head.as_deref() != Some(hdr.self_type_head.as_str())
-        {
-            continue;
-        }
-        let imod = Resolver::def_owner_mod_fast(&view, ldef);
-        if let Some(td) = target_def {
-            let eff_td = unwrapped_td.unwrap_or(td);
-            let sysroot_incoherent = matches!(world.crate_name(cid), "core" | "alloc" | "std")
-                && (matches!(world.crate_name(td.crate_id), "core" | "alloc" | "std")
-                    || matches!(world.crate_name(eff_td.crate_id), "core" | "alloc" | "std"));
-            if hdr.trait_head.is_none()
-                && cid != td.crate_id
-                && cid != eff_td.crate_id
-                && !sysroot_incoherent
-            {
-                continue;
-            }
-            if !world.crate_reaches(td.crate_id, cid) && !world.crate_reaches(eff_td.crate_id, cid)
-            {
-                continue;
-            }
-            let parsed_imp = parse_full_impl(sig);
-            if let Some(ref sty) = parsed_imp.self_ty {
-                let resolved_self =
-                    resolver.resolve_type_expr_with_overlay(cid, imod, &[], None, sty, 0, overlay);
-                if !resolved_self.is_empty()
-                    && !resolved_self.iter().any(|&d| {
-                        d == td
-                            || d == eff_td
-                            || resolver.unwrap_type_alias_with_overlay(d, 0, overlay) == eff_td
-                    })
-                {
-                    continue;
-                }
-            }
-        }
-        if has_explicit_args
-            && session
-                .prove_impl_applies_to_type(
-                    BoundScope {
-                        crate_id: cid,
-                        mod_id: imod,
-                        inline: &[],
-                    },
-                    sig,
-                    &concrete_ty,
-                    (query_crate, query_mod),
-                    &empty_env,
-                )
-                .is_none()
-        {
-            continue;
-        }
-        matched.push((cid, ldef, trait_key, false));
     }
 
-    // 2. Blanket impls (`self_ty_fp == 0`): prove each blanket impl's bounds against `concrete_ty`
-    //    using `rustc_next_trait_solver`! (Capped scan to keep latency < 10 ms on huge repos.)
-    let blanket_recs = world.impls_for_self_ty(0);
+    // 2. Blanket impls (`self_ty_fp == 0`): prefilter by self-type shape/head and cache repeated
+    //    trait-bound proofs for `concrete_ty` across the query before running full solver proofs.
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return matched;
+    }
+    let blanket_indices = impls_by_self_slice(world, 0);
+    let mut blanket_bound_cache: FxHashMap<GlobalDefId, bool> = FxHashMap::default();
+    let mut lowered_query_wty: Option<rsym_ty::world::WorldTy> = None;
     let mut checked_blankets = 0usize;
-    for rec in blanket_recs {
-        if (limit > 0 && matched.len() >= limit) || checked_blankets >= 256 {
+    let mut scanned_blankets = 0usize;
+    for &imp_idx in blanket_indices {
+        if (limit > 0 && matched.len() >= limit)
+            || checked_blankets >= 256
+            || scanned_blankets >= 2048
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
             break;
         }
+        let rec = all_impls[imp_idx as usize];
         if rec.trait_key == 0 {
             continue;
         }
@@ -3978,8 +4050,158 @@ pub(crate) fn filter_and_match_impls_for_type(
         if !world.is_cfg_active(cid, def_cfg) {
             continue;
         }
-        checked_blankets += 1;
+        scanned_blankets += 1;
+
+        // Cheap syntactic self-type prefilter (zero solver/arena cost):
+        // reject blanket impls whose self-type outer wrapper (`&T`, `*const T`, `(T, U)`, `[T]`,
+        // `fn(...)`, or non-param wrapper ADT like `Box<T>`/`Arc<T>`) cannot match `concrete_ty`.
+        let parsed_imp = parse_full_impl(sig);
+        let Some(ref imp_sty) = parsed_imp.self_ty else {
+            continue;
+        };
+        if (imp_sty.is_ref && !concrete_ty.is_ref)
+            || (imp_sty.is_raw_ptr && !concrete_ty.is_raw_ptr)
+            || (imp_sty.is_tuple() && !concrete_ty.is_tuple())
+            || ((imp_sty.is_slice() || imp_sty.is_array)
+                && !concrete_ty.is_slice()
+                && !concrete_ty.is_array)
+            || (imp_sty.is_fn_ptr() && !concrete_ty.is_fn_ptr())
+        {
+            continue;
+        }
+        let is_bare_ty_param = !imp_sty.is_ref
+            && !imp_sty.is_raw_ptr
+            && !imp_sty.is_tuple()
+            && !imp_sty.is_slice()
+            && !imp_sty.is_array
+            && !imp_sty.is_fn_ptr()
+            && !imp_sty.is_global
+            && imp_sty.path.len() == 1
+            && imp_sty.args.is_empty()
+            && parsed_imp
+                .generics
+                .type_params
+                .iter()
+                .any(|gp| gp.name == imp_sty.path[0]);
+        if !is_bare_ty_param
+            && !imp_sty.is_ref
+            && !imp_sty.is_raw_ptr
+            && !imp_sty.is_tuple()
+            && !imp_sty.is_slice()
+            && !imp_sty.is_array
+            && !imp_sty.is_fn_ptr()
+        {
+            let sty_head = imp_sty.head_name().unwrap_or("");
+            let is_any_param = !sty_head.is_empty()
+                && parsed_imp
+                    .generics
+                    .type_params
+                    .iter()
+                    .any(|gp| gp.name == sty_head);
+            if !is_any_param && sty_head != head_str && unwrapped_head.as_deref() != Some(sty_head)
+            {
+                continue;
+            }
+        }
+
         let imod = Resolver::def_owner_mod_fast(&view, ldef);
+
+        // Per-query bound-proof reuse for bare-param blanket impls (`impl<T: Bound> Trait for T`):
+        // prove each simple 0-arg trait bound on `concrete_ty` AT MOST ONCE across the entire
+        // blanket scan (avoiding repeated solver proofs of `DbInterner: AstNode` etc.).
+        if is_bare_ty_param {
+            let param_name = &imp_sty.path[0];
+            let mut bound_failed = false;
+            let inline_bounds = parsed_imp
+                .generics
+                .type_params
+                .iter()
+                .find(|gp| &gp.name == param_name)
+                .map(|gp| gp.bounds.as_slice())
+                .unwrap_or(&[]);
+            let where_bounds_iter = parsed_imp
+                .generics
+                .where_preds
+                .iter()
+                .filter(|wp| {
+                    !wp.bounded_ty.is_global
+                        && wp.bounded_ty.path.len() == 1
+                        && &wp.bounded_ty.path[0] == param_name
+                })
+                .flat_map(|wp| wp.bounds.iter());
+            for b in inline_bounds.iter().chain(where_bounds_iter) {
+                if !b.args.is_empty() || !b.assoc_bindings.is_empty() {
+                    continue;
+                }
+                let Some(bhead) = b.head_name() else {
+                    continue;
+                };
+                if is_std_builtin_prefilter_skip_trait(bhead) {
+                    continue;
+                }
+                let segs: Vec<&str> = b.trait_path.iter().map(String::as_str).collect();
+                let resolved =
+                    session.resolve_path_cached(cid, imod, &[], None, &segs, b.is_global);
+                let Some(bound_tr_gid) = resolved.into_iter().find_map(|d| {
+                    let u = session.unwrap_type_alias_cached(d);
+                    (resolver.def_kind(u, overlay) == Some(DefKind::Trait)).then_some(u)
+                }) else {
+                    continue;
+                };
+                let ok = if let Some(&cached) = blanket_bound_cache.get(&bound_tr_gid) {
+                    cached
+                } else {
+                    let tr_name = resolver
+                        .def_info(bound_tr_gid, overlay)
+                        .map(|i| i.name)
+                        .unwrap_or_else(|| bhead.to_owned());
+                    let proven = if overlay.is_none()
+                        && world.impls_for_trait(hash64_str(&tr_name)).is_empty()
+                    {
+                        false
+                    } else {
+                        let wty = lowered_query_wty.get_or_insert_with(|| {
+                            session.lower_type_expr(
+                                query_crate,
+                                query_mod,
+                                &[],
+                                None,
+                                &concrete_ty,
+                                &empty_env.type_params,
+                            )
+                        });
+                        let wty_cloned = wty.clone();
+                        let tid = session.intern_trait(bound_tr_gid);
+                        let mut heads = Vec::new();
+                        collect_type_heads(&concrete_ty, &mut heads);
+                        session.ensure_impls_loaded(tid, &tr_name, &heads, 0);
+                        matches!(
+                            session.prove_trait_goal_checked(
+                                &empty_env.world_clauses,
+                                &wty_cloned,
+                                tid,
+                                &[],
+                            ),
+                            super::session::SolverOutcome::Done(true)
+                        )
+                    };
+                    blanket_bound_cache.insert(bound_tr_gid, proven);
+                    proven
+                };
+                if !ok {
+                    bound_failed = true;
+                    break;
+                }
+            }
+            if bound_failed {
+                continue;
+            }
+        }
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        checked_blankets += 1;
         if session
             .prove_impl_applies_to_type(
                 BoundScope {

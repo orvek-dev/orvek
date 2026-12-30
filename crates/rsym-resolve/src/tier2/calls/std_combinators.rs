@@ -1307,13 +1307,30 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             return None;
         }
         let item_ty = self.resolve_iterator_item(unref)?;
+        let expected_iter_item = unwrap_iter_item_expected(expected);
+        let eff_expected = expected.filter(|e| !is_expected_sentinel(e));
         match method {
             "map" => {
                 if let Some(&a) = arg_nodes.first() {
-                    let out = self.infer_callable_arg_expr(a, &[item_ty], None);
-                    return Some(wrap_impl_iterator(
-                        out.unwrap_or_else(|| TypeExpr::simple("_")),
-                    ));
+                    let out = self.infer_callable_arg_expr(a, &[item_ty], expected_iter_item);
+                    let eff_out = match (out, expected_iter_item) {
+                        (Some(t), Some(exp)) if contains_wildcard(&t) => {
+                            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
+                            if merged.head_name() == Some("_") {
+                                exp.clone()
+                            } else {
+                                merged
+                            }
+                        }
+                        (Some(t), _) if t.head_name() != Some("_") => t,
+                        (_, Some(exp))
+                            if !contains_wildcard(exp) && exp.head_name() != Some("_") =>
+                        {
+                            exp.clone()
+                        }
+                        _ => TypeExpr::simple("_"),
+                    };
+                    return Some(wrap_impl_iterator(eff_out));
                 }
             }
             "filter" => {
@@ -1326,21 +1343,57 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             }
             "filter_map" => {
                 if let Some(&a) = arg_nodes.first() {
-                    let out = self.infer_callable_arg_expr(a, &[item_ty], None);
-                    let mapped = out
-                        .as_ref()
-                        .map(|t| t.peel_try().clone())
-                        .unwrap_or_else(|| TypeExpr::simple("_"));
+                    let opt_exp = expected_iter_item.map(|it| {
+                        let mut o = TypeExpr::simple("Option");
+                        o.args = vec![it.clone()];
+                        o
+                    });
+                    let out = self.infer_callable_arg_expr(a, &[item_ty], opt_exp.as_ref());
+                    let peeled = out.as_ref().map(|t| t.peel_try().clone());
+                    let mapped = match (peeled, expected_iter_item) {
+                        (Some(t), Some(exp)) if contains_wildcard(&t) => {
+                            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
+                            if merged.head_name() == Some("_") {
+                                exp.clone()
+                            } else {
+                                merged
+                            }
+                        }
+                        (Some(t), _) if t.head_name() != Some("_") => t,
+                        (_, Some(exp))
+                            if !contains_wildcard(exp) && exp.head_name() != Some("_") =>
+                        {
+                            exp.clone()
+                        }
+                        _ => TypeExpr::simple("_"),
+                    };
                     return Some(wrap_impl_iterator(mapped));
                 }
             }
             "flat_map" => {
                 if let Some(&a) = arg_nodes.first() {
-                    let out = self.infer_callable_arg_expr(a, &[item_ty], None);
-                    let flattened = out
+                    let nested_exp = expected_iter_item.map(wrap_iter_item_expected);
+                    let out = self.infer_callable_arg_expr(a, &[item_ty], nested_exp.as_ref());
+                    let item = out
                         .as_ref()
-                        .and_then(|t| self.resolve_into_iterator_item(t))
-                        .unwrap_or_else(|| TypeExpr::simple("_"));
+                        .and_then(|t| self.resolve_into_iterator_item(t));
+                    let flattened = match (item, expected_iter_item) {
+                        (Some(t), Some(exp)) if contains_wildcard(&t) => {
+                            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
+                            if merged.head_name() == Some("_") {
+                                exp.clone()
+                            } else {
+                                merged
+                            }
+                        }
+                        (Some(t), _) if t.head_name() != Some("_") => t,
+                        (_, Some(exp))
+                            if !contains_wildcard(exp) && exp.head_name() != Some("_") =>
+                        {
+                            exp.clone()
+                        }
+                        _ => TypeExpr::simple("_"),
+                    };
                     return Some(wrap_impl_iterator(flattened));
                 }
             }
@@ -1357,7 +1410,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             "find_map" => {
                 let mut out_opt = None;
                 if let Some(&a) = arg_nodes.first() {
-                    out_opt = self.infer_callable_arg_expr(a, &[item_ty], expected);
+                    out_opt = self.infer_callable_arg_expr(a, &[item_ty], eff_expected);
                 }
                 if let Some(out) = out_opt {
                     return Some(out);
@@ -1442,7 +1495,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     ri.is_ref = true;
                     self.infer_callable_arg_expr(a, &[ri], None);
                 }
-                if let Some(exp) = expected
+                if let Some(exp) = eff_expected
                     && exp.is_tuple()
                     && exp.args.len() == 2
                 {
@@ -1456,11 +1509,30 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             }
             "map_while" => {
                 if let Some(&a) = arg_nodes.first() {
-                    let out = self.infer_callable_arg_expr(a, &[item_ty], None);
-                    let mapped = out
-                        .as_ref()
-                        .map(|t| t.peel_try().clone())
-                        .unwrap_or_else(|| TypeExpr::simple("_"));
+                    let opt_exp = expected_iter_item.map(|it| {
+                        let mut o = TypeExpr::simple("Option");
+                        o.args = vec![it.clone()];
+                        o
+                    });
+                    let out = self.infer_callable_arg_expr(a, &[item_ty], opt_exp.as_ref());
+                    let peeled = out.as_ref().map(|t| t.peel_try().clone());
+                    let mapped = match (peeled, expected_iter_item) {
+                        (Some(t), Some(exp)) if contains_wildcard(&t) => {
+                            let merged = crate::tier2::helpers::fill_wildcards(&t, exp);
+                            if merged.head_name() == Some("_") {
+                                exp.clone()
+                            } else {
+                                merged
+                            }
+                        }
+                        (Some(t), _) if t.head_name() != Some("_") => t,
+                        (_, Some(exp))
+                            if !contains_wildcard(exp) && exp.head_name() != Some("_") =>
+                        {
+                            exp.clone()
+                        }
+                        _ => TypeExpr::simple("_"),
+                    };
                     return Some(wrap_impl_iterator(mapped));
                 }
             }
@@ -1475,7 +1547,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             "try_for_each" => {
                 let mut out_opt = None;
                 if let Some(&a) = arg_nodes.first() {
-                    out_opt = self.infer_callable_arg_expr(a, &[item_ty], expected);
+                    out_opt = self.infer_callable_arg_expr(a, &[item_ty], eff_expected);
                 }
                 return out_opt;
             }
@@ -1485,7 +1557,11 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     .and_then(|&a| self.infer_expr(a, None))
                     .unwrap_or_else(|| TypeExpr::simple("_"));
                 if let Some(&c) = arg_nodes.get(1) {
-                    return self.infer_callable_arg_expr(c, &[init_ty.clone(), item_ty], expected);
+                    return self.infer_callable_arg_expr(
+                        c,
+                        &[init_ty.clone(), item_ty],
+                        eff_expected,
+                    );
                 }
                 return None;
             }
@@ -1538,7 +1614,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             "fold" => {
                 let init_ty = arg_nodes
                     .first()
-                    .and_then(|&a| self.infer_expr(a, expected))
+                    .and_then(|&a| self.infer_expr(a, eff_expected))
                     .unwrap_or_else(|| TypeExpr::simple("_"));
                 if let Some(&c) = arg_nodes.get(1) {
                     let out = self.infer_callable_arg_expr(
@@ -1624,14 +1700,14 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 return Some(
                     turbo_args
                         .first()
-                        .or(expected)
+                        .or(eff_expected)
                         .filter(|t| !contains_wildcard(t) && t.head_name() != Some("_"))
                         .cloned()
                         .unwrap_or_else(|| unref_ty(&item_ty)),
                 );
             }
             "collect" => {
-                let target = turbo_args.first().or(expected)?;
+                let target = turbo_args.first().or(eff_expected)?;
                 let exp_target = self.session.expand_type_alias_in_scope(
                     self.crate_id,
                     self.from_mod,

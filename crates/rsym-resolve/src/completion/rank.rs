@@ -373,6 +373,43 @@ pub(super) fn is_callable_field_detail(detail: Option<&str>) -> bool {
 }
 
 #[inline]
+pub(super) fn is_universal_blanket_dot_method(name: &str) -> bool {
+    matches!(
+        name,
+        "clone"
+            | "clone_from"
+            | "into"
+            | "try_into"
+            | "borrow"
+            | "borrow_mut"
+            | "from"
+            | "try_from"
+            | "type_id"
+            | "to_owned"
+    )
+}
+
+#[inline]
+fn context_explicitly_expects_blanket(name: &str, site_ctx: &CompletionSiteCtx) -> bool {
+    if site_ctx.expected_name.as_deref() == Some(name) {
+        return true;
+    }
+    let exp = site_ctx.expected_ty_head.as_deref();
+    match name {
+        "clone" | "clone_from" => exp == Some("Clone"),
+        "into" | "try_into" => matches!(exp, Some("Into" | "TryInto")),
+        "borrow" | "borrow_mut" => matches!(exp, Some("Borrow" | "BorrowMut")),
+        "from" | "try_from" => matches!(exp, Some("From" | "TryFrom")),
+        "type_id" => exp == Some("TypeId"),
+        "to_owned" => matches!(
+            exp,
+            Some("String" | "PathBuf" | "OsString" | "CString" | "Vec")
+        ),
+        _ => false,
+    }
+}
+
+#[inline]
 pub(super) fn is_idiomatic_dot_method(name: &str) -> bool {
     matches!(
         name,
@@ -916,14 +953,291 @@ fn collect_ranking_context_words(site_ctx: &CompletionSiteCtx) -> Vec<String> {
     context_words
 }
 
+const STAGE2_RERANK_WINDOW: usize = 16;
+
+/// Scan ONLY the enclosing function strictly before the current line (bounded to <= 4 KiB
+/// backward) to measure enclosing-function usage count and recency (`min_dist_bytes`) without
+/// leaking anything from the cursor line.
+fn collect_enclosing_fn_recency(
+    tree: &crate::syntax_tree::SyntaxTree,
+    src: &str,
+    cursor_byte: u32,
+) -> FxHashMap<String, (u32, usize)> {
+    let mut stats: FxHashMap<String, (u32, usize)> = FxHashMap::default();
+    let cur = (cursor_byte as usize).min(src.len());
+    let cur_line_start = src[..cur].rfind('\n').map_or(0, |i| i + 1);
+    if cur_line_start == 0 {
+        return stats;
+    }
+    let mut fn_start = 0usize;
+    for node in &tree.nodes {
+        if node.kind == rsym_parser::SyntaxKind::FN
+            && node.byte_start != u32::MAX
+            && node.byte_start <= cursor_byte
+            && cursor_byte <= node.byte_end
+            && (node.byte_start as usize) > fn_start
+        {
+            fn_start = node.byte_start as usize;
+        }
+    }
+    let scan_start = src.ceil_char_boundary(fn_start.max(cur_line_start.saturating_sub(4096)));
+    if scan_start >= cur_line_start {
+        return stats;
+    }
+    let slice = &src[scan_start..cur_line_start];
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let s = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &slice[s..i];
+            if ident.len() >= 2 && !is_universal_blanket_dot_method(ident) {
+                let dist = cur_line_start.saturating_sub(scan_start + i);
+                let entry = stats.entry(ident.to_owned()).or_insert((0, usize::MAX));
+                entry.0 = entry.0.saturating_add(1);
+                if dist < entry.1 {
+                    entry.1 = dist;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    stats
+}
+
+/// Parse a candidate's value / return `TypeExpr` from its completion detail string.
+fn parse_candidate_value_type(cand: &CompletionCandidate) -> Option<crate::sig::TypeExpr> {
+    let det = cand.label_detail.as_deref().or(cand.detail.as_deref())?;
+    let raw = match cand.kind.as_str() {
+        "method" | "fn" => detail_return_type_str(&cand.kind, det)?,
+        "field" | "local" | "const" | "static" => {
+            let s = det.trim();
+            if let Some((_, rhs)) = s.split_once(':')
+                && !s.starts_with("fn(")
+                && !s.starts_with("unsafe fn(")
+            {
+                rhs.split('=').next().unwrap_or(rhs).trim()
+            } else {
+                s
+            }
+        }
+        _ => return None,
+    };
+    let clean = raw.trim();
+    if clean.is_empty() || clean == "_" {
+        return None;
+    }
+    crate::sig::parse_type_expr(clean)
+}
+
+/// Deterministic semantic type compatibility score between a candidate's value/return type and the
+/// substituted expected type (`expected_ty` from call-arg param, `let x: Ty`, or `fn -> Ty`).
+fn score_type_expr_compatibility(
+    cand_ty: &crate::sig::TypeExpr,
+    expected_ty: &crate::sig::TypeExpr,
+) -> i32 {
+    let exp_head = expected_ty.head_name().unwrap_or("");
+    let cand_head = cand_ty.head_name().unwrap_or("");
+    if exp_head.is_empty() || exp_head == "_" || cand_head.is_empty() || cand_head == "_" {
+        return 0;
+    }
+    if cand_head == "()" && exp_head != "()" {
+        return -100;
+    }
+    // Check exact normalized equality (head + ref + non-wildcard generic args).
+    let norm_disp = |t: &crate::sig::TypeExpr| t.display_string();
+    if norm_disp(cand_ty) == norm_disp(expected_ty) {
+        return 190;
+    }
+    // Borrow / Deref coercion compatibility (`String` -> `&str`, `Vec<T>` -> `&[T]`,
+    // `PathBuf` -> `&Path`, `OsString` -> `&OsStr`, `CString` -> `&CStr`, `T` <-> `&T`).
+    if expected_ty.is_ref {
+        if exp_head == "str" && matches!(cand_head, "String" | "str" | "Cow") {
+            return 145;
+        }
+        if expected_ty.is_slice() && matches!(cand_head, "Vec" | "[slice]") {
+            if let (Some(ca), Some(ea)) = (cand_ty.args.first(), expected_ty.args.first())
+                && ca.head_name() != Some("_")
+                && ea.head_name() != Some("_")
+                && ca.head_name() != ea.head_name()
+            {
+                return -50;
+            }
+            return 145;
+        }
+        if (exp_head == "Path" && matches!(cand_head, "PathBuf" | "Path"))
+            || (exp_head == "OsStr" && matches!(cand_head, "OsString" | "OsStr"))
+            || (exp_head == "CStr" && matches!(cand_head, "CString" | "CStr"))
+        {
+            return 145;
+        }
+    }
+    // Same head comparison (including checking generic arg agreement vs conflict).
+    if cand_head == exp_head {
+        if !cand_ty.args.is_empty() && !expected_ty.args.is_empty() {
+            let mut saw_concrete_match = false;
+            let mut saw_concrete_conflict = false;
+            for (ca, ea) in cand_ty.args.iter().zip(expected_ty.args.iter()) {
+                let ch = ca.head_name().unwrap_or("");
+                let eh = ea.head_name().unwrap_or("");
+                if ch.is_empty() || eh.is_empty() || ch == "_" || eh == "_" {
+                    continue;
+                }
+                if ch == eh {
+                    saw_concrete_match = true;
+                } else {
+                    saw_concrete_conflict = true;
+                }
+            }
+            if saw_concrete_conflict {
+                return -75;
+            }
+            if saw_concrete_match {
+                return 165;
+            }
+        }
+        return if cand_ty.is_ref == expected_ty.is_ref {
+            150
+        } else {
+            115
+        };
+    }
+    0
+}
+
+type ScoredCandidate = (u8, u8, i32, u8, CompletionCandidate);
+type Stage2Entry = (u8, u8, i32, usize, ScoredCandidate);
+type IdentStage2GroupKey = (bool, bool, u8, u8, bool);
+type IdentStage2Entry = (IdentStage2GroupKey, i32, usize, CompletionCandidate);
+
 #[inline(never)]
-fn sort_scored_candidates(scored: &mut [(u8, u8, i32, CompletionCandidate)]) {
+fn sort_scored_candidates(scored: &mut [ScoredCandidate]) {
     rsym_store::sort_unstable_by_cmp(scored, |a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.3.label.cmp(&b.3.label))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.label.cmp(&b.4.label))
     });
+}
+
+/// Stage-2 deterministic reranker operating strictly on the top `<= 16` candidates produced by
+/// Stage 1, preserving `(out_tier, mrank)` tier invariants while refining ordering using:
+/// (1) substituted expected argument/binding/return `TypeExpr` compatibility & param name,
+/// (2) inherent vs blanket/trait-import preference,
+/// (3) enclosing-function usage & recency (strictly excluding current line),
+/// (4) call arity / receiver syntax match, and
+/// (5) deterministic tie-breaking (`stage1_idx`, `label`).
+fn rerank_top_candidates_stage2(
+    scored: &mut [ScoredCandidate],
+    tree: &crate::syntax_tree::SyntaxTree,
+    src: &str,
+    cursor_byte: u32,
+    site_ctx: &CompletionSiteCtx,
+    is_dot: bool,
+) {
+    let window = scored.len().min(STAGE2_RERANK_WINDOW);
+    if window <= 1 {
+        return;
+    }
+    let fn_recency = collect_enclosing_fn_recency(tree, src, cursor_byte);
+    let expected_ty = site_ctx.expected_ty.as_ref();
+    let expected_name = site_ctx.expected_name.as_deref();
+    let mut name_words: Vec<String> = Vec::new();
+    if let Some(en) = expected_name {
+        split_ident_words(en, &mut name_words);
+    }
+
+    let mut stage2: Vec<Stage2Entry> = Vec::with_capacity(window);
+    for (stage1_idx, item) in scored[..window].iter().cloned().enumerate() {
+        let (out_tier, mrank, s1_score, orig_tier, ref cand) = item;
+        let mut delta: i32 = 0;
+
+        // (1) Substituted expected argument/binding/return type compatibility.
+        if let Some(exp_ty) = expected_ty
+            && let Some(cand_ty) = parse_candidate_value_type(cand)
+        {
+            delta += score_type_expr_compatibility(&cand_ty, exp_ty);
+        }
+        if let Some(en) = expected_name {
+            if cand.label == en {
+                delta += 95;
+            } else if !name_words.is_empty() {
+                delta += ident_word_overlap_score(&cand.label, &name_words).min(75);
+            }
+        }
+
+        // (2) Inherent vs blanket/trait-import preference.
+        // Note: `tier2/probe_complete.rs` emits fields at tier 0, inherent methods at tier 1,
+        // in-scope trait methods at tier 2, and prelude blanket methods at tier 3.
+        if is_dot && cand.kind == "method" {
+            match orig_tier {
+                0 | 1 => delta += 30,
+                2 if !is_universal_blanket_dot_method(&cand.label) => delta -= 5,
+                _ => delta -= 35,
+            }
+        } else if cand.needs_import {
+            delta -= 25;
+        }
+
+        // (3) Enclosing-function usage & recency (excluding current line & universal blanket names).
+        if let Some(&(cnt, dist)) = fn_recency.get(&cand.label) {
+            let recency_pts = if dist <= 250 {
+                45
+            } else if dist <= 1000 {
+                25
+            } else {
+                12
+            };
+            delta += recency_pts + (cnt.min(4) as i32) * 8;
+        }
+
+        // (4) Call arity & receiver syntax match reinforcement.
+        let det = cand.label_detail.as_deref().or(cand.detail.as_deref());
+        if matches!(cand.kind.as_str(), "method" | "fn")
+            && let Some(d) = det
+            && let Some(pcnt) = method_detail_non_self_param_count(d)
+        {
+            if let Some(exp_args) = site_ctx.call_arg_count {
+                if pcnt == exp_args {
+                    delta += 35;
+                } else {
+                    delta -= 35;
+                }
+            } else if !site_ctx.is_call_followed
+                && !site_ctx.is_callback_arg
+                && site_ctx.is_value_expr
+                && pcnt == 0
+            {
+                delta += 16;
+            }
+        }
+
+        stage2.push((
+            out_tier,
+            mrank,
+            s1_score.saturating_add(delta),
+            stage1_idx,
+            item,
+        ));
+    }
+
+    rsym_store::sort_unstable_by_cmp(&mut stage2, |a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| (a.4).4.label.cmp(&(b.4).4.label))
+    });
+    for (slot, (_, _, _, _, item)) in scored[..window].iter_mut().zip(stage2) {
+        *slot = item;
+    }
 }
 
 impl NavEngine {
@@ -933,8 +1247,10 @@ impl NavEngine {
     pub(super) fn post_filter_and_rank_dot(
         &self,
         from_crate: u16,
+        file_id: u16,
         from_mod: u32,
         inline_path: &[String],
+        enclosing_item: Option<u32>,
         resolved_path: &Path,
         src: &str,
         dot_byte: u32,
@@ -952,7 +1268,32 @@ impl NavEngine {
             .iter()
             .any(|it| !matches!(it.kind.as_str(), "snippet" | "keyword"));
         let prefix_start = (byte_offset as usize).saturating_sub(prefix.len()) as u32;
-        let site_ctx = analyze_site_context(tree, src, prefix_start, byte_offset, false, true);
+        let mut site_ctx = analyze_site_context(tree, src, prefix_start, byte_offset, false, true);
+        if site_ctx.expected_ty.is_none()
+            && let Some(ref call_arg) = site_ctx.enclosing_call_arg
+            && let Some((param_ty, param_name)) = self.resolve_call_arg_expected_type(
+                tree,
+                from_crate,
+                file_id,
+                from_mod,
+                inline_path,
+                enclosing_item,
+                src,
+                call_arg,
+                overlay,
+            )
+        {
+            if let Some(h) = param_ty.head_name()
+                && !h.is_empty()
+                && h != "_"
+            {
+                site_ctx.expected_ty_head = Some(h.to_owned());
+            }
+            site_ctx.expected_ty = Some(param_ty);
+            if site_ctx.expected_name.is_none() {
+                site_ctx.expected_name = param_name;
+            }
+        }
 
         // 0. Augment real resolved dot receivers with missing macro-generated primitive integer
         //    inherent methods, raw pointer methods, universal prelude blanket methods, and
@@ -1618,8 +1959,11 @@ impl NavEngine {
         let expected_ty = site_ctx.expected_ty_head.as_deref();
         let expected_name = site_ctx.expected_name.as_deref();
         let context_words = collect_ranking_context_words(&site_ctx);
+        let has_inherent_members = res.items.iter().any(|c| {
+            !c.needs_import && ((c.kind == "method" && c.sort_tier <= 1) || c.kind == "field")
+        });
 
-        let mut scored: Vec<(u8, u8, i32, CompletionCandidate)> =
+        let mut scored: Vec<(u8, u8, i32, u8, CompletionCandidate)> =
             Vec::with_capacity(res.items.len());
         for mut cand in res.items.drain(..) {
             let mrank = if prefix.is_empty() {
@@ -1631,6 +1975,19 @@ impl NavEngine {
             let is_fuzzy = mrank >= 3;
             let is_import = cand.needs_import;
             let is_snippet = cand.kind == "snippet";
+            let clone_matches_owned_expected = cand.label == "clone"
+                && site_ctx.expected_ty.as_ref().is_some_and(|exp| {
+                    !exp.is_ref
+                        && parse_candidate_value_type(&cand)
+                            .is_some_and(|ct| score_type_expr_compatibility(&ct, exp) >= 150)
+                });
+            let is_demoted_blanket = has_inherent_members
+                && orig_tier >= 2
+                && !is_import
+                && cand.kind == "method"
+                && is_universal_blanket_dot_method(&cand.label)
+                && !clone_matches_owned_expected
+                && !context_explicitly_expects_blanket(&cand.label, &site_ctx);
 
             let mut score: i32 = match cand.kind.as_str() {
                 "snippet" => -200,
@@ -1832,27 +2189,35 @@ impl NavEngine {
                 }
 
                 // Leak-free workspace reference popularity (strictly excluding current fn).
-                let ctx_mask = if cand.kind == "field" {
-                    CTX_FIELD
-                } else {
-                    CTX_METHOD_CALL
-                };
-                score += workspace_popularity_score(
-                    &self.world,
-                    &cand.label,
-                    ctx_mask,
-                    cur_ws_file,
-                    cur_fn_idx,
-                    &mut postings_buf,
-                );
+                // Skip global popularity on universal blanket trait methods (`clone`, `into`,
+                // `borrow`, `try_into`, `type_id`, ...) so workspace-wide std calls never swamp
+                // the receiver's own inherent methods!
+                if !is_demoted_blanket {
+                    let ctx_mask = if cand.kind == "field" {
+                        CTX_FIELD
+                    } else {
+                        CTX_METHOD_CALL
+                    };
+                    score += workspace_popularity_score(
+                        &self.world,
+                        &cand.label,
+                        ctx_mask,
+                        cur_ws_file,
+                        cur_fn_idx,
+                        &mut postings_buf,
+                    );
+                }
 
                 // Same-file working-set locality (strictly excluding current line).
-                if let Some(&fc) = file_counts.get(cand.label.as_str()) {
+                if !is_demoted_blanket && let Some(&fc) = file_counts.get(cand.label.as_str()) {
                     score += (fc.min(8) as i32) * 18;
                 }
 
                 // Gentle idiomatic Rust method prior for cold/small repos.
-                if cand.kind == "method" && is_idiomatic_dot_method(&cand.label) {
+                if !is_demoted_blanket
+                    && cand.kind == "method"
+                    && is_idiomatic_dot_method(&cand.label)
+                {
                     score += 28;
                 }
 
@@ -1888,22 +2253,35 @@ impl NavEngine {
             }
 
             // Map cleanly into monotonic `sort_tier` in `0..=5` so `proto.rs` `sortText`
-            // (`format!("{:01}_{:04}", c.sort_tier, idx)`) preserves our exact ranking.
+            // (`format!("{:01}_{:04}", c.sort_tier, idx)`) preserves our exact ranking:
+            //   0 = direct inherent methods, fields, non-blanket in-scope trait methods (score >= 0)
+            //   1 = demoted inherent methods (e.g. pure `&self` query in stmt pos)
+            //   2 = universal blanket trait methods (`clone`, `into`, `borrow`, `try_into`, ...)
+            //   3 = demoted non-inherent trait / blanket methods (score < 0)
+            //   4 = auto-import trait methods
+            //   5 = postfix snippets & fuzzy matches
             let out_tier = if is_snippet || is_fuzzy {
                 5u8
             } else if is_import {
                 4u8
+            } else if is_demoted_blanket {
+                if score < 0 { 3u8 } else { 2u8 }
             } else if score < 0 {
-                2u8
+                if orig_tier <= 1 || cand.kind == "field" {
+                    1u8
+                } else {
+                    3u8
+                }
             } else {
                 0u8
             };
             cand.sort_tier = out_tier;
-            scored.push((out_tier, mrank, score, cand));
+            scored.push((out_tier, mrank, score, orig_tier, cand));
         }
 
         sort_scored_candidates(&mut scored);
-        res.items = scored.into_iter().map(|(_, _, _, c)| c).collect();
+        rerank_top_candidates_stage2(&mut scored, tree, src, prefix_start, &site_ctx, true);
+        res.items = scored.into_iter().map(|(_, _, _, _, c)| c).collect();
         self.augment_and_normalize_postfix_completions(
             from_crate,
             from_mod,
@@ -1926,7 +2304,11 @@ impl NavEngine {
     pub(super) fn rank_and_filter_path_result(
         &self,
         from_crate: u16,
+        from_mod: u32,
+        inline_path: &[String],
+        enclosing_item: Option<u32>,
         resolved_path: &Path,
+        tree: &crate::syntax_tree::SyntaxTree,
         src: &str,
         byte_offset: u32,
         prefix: &str,
@@ -1978,6 +2360,37 @@ impl NavEngine {
         }
 
         // 2. Principled semantic ranking for path-qualified completions.
+        let mut enriched_ctx_owned: Option<CompletionSiteCtx> = None;
+        if !in_use
+            && site_ctx.expected_ty.is_none()
+            && let Some(ref call_arg) = site_ctx.enclosing_call_arg
+            && let Ok((_, fid, _)) = self.locate_file(resolved_path)
+            && let Some((param_ty, param_name)) = self.resolve_call_arg_expected_type(
+                tree,
+                from_crate,
+                fid,
+                from_mod,
+                inline_path,
+                enclosing_item,
+                src,
+                call_arg,
+                overlay,
+            )
+        {
+            let mut cloned = site_ctx.clone();
+            if let Some(h) = param_ty.head_name()
+                && !h.is_empty()
+                && h != "_"
+            {
+                cloned.expected_ty_head = Some(h.to_owned());
+            }
+            cloned.expected_ty = Some(param_ty);
+            if cloned.expected_name.is_none() {
+                cloned.expected_name = param_name;
+            }
+            enriched_ctx_owned = Some(cloned);
+        }
+        let site_ctx = enriched_ctx_owned.as_ref().unwrap_or(site_ctx);
         let (cur_ws_file, cur_fn_idx) =
             locate_current_ws_file_and_fn(&self.world, resolved_path, byte_offset);
         let file_counts = collect_file_local_ident_counts(src, byte_offset, false);
@@ -2027,8 +2440,14 @@ impl NavEngine {
             [None, None, None]
         };
 
-        let mut scored: Vec<(u8, u8, i32, CompletionCandidate)> = Vec::with_capacity(items.len());
+        let has_concrete_variants_or_inherent = !is_module_container
+            && items.iter().any(|c| {
+                c.kind == "variant" || (!c.needs_import && c.sort_tier == 0 && c.kind != "snippet")
+            });
+        let mut scored: Vec<(u8, u8, i32, u8, CompletionCandidate)> =
+            Vec::with_capacity(items.len());
         for mut cand in items.drain(..) {
+            let orig_tier = cand.sort_tier;
             let mrank = if prefix.is_empty() {
                 0u8
             } else {
@@ -2042,6 +2461,13 @@ impl NavEngine {
                         .def_id
                         .and_then(|g| self.resolver.def_info(g, overlay))
                         .is_some_and(|i| i.has_self_param));
+            let is_demoted_path_blanket = has_concrete_variants_or_inherent
+                && !site_ctx.is_call_followed
+                && !callback_method_pos
+                && orig_tier >= 2
+                && cand.kind == "fn"
+                && is_universal_blanket_dot_method(&cand.label)
+                && !context_explicitly_expects_blanket(&cand.label, site_ctx);
             let det = cand.label_detail.as_deref().or(cand.detail.as_deref());
 
             let mut score: i32 = if is_module_container {
@@ -2276,34 +2702,36 @@ impl NavEngine {
             } else {
                 CTX_QUALIFIED_SEG | CTX_PATH_SEG | CTX_TYPE | CTX_IMPORT
             };
-            score += workspace_popularity_score(
-                &self.world,
-                &cand.label,
-                ctx_mask,
-                cur_ws_file,
-                cur_fn_idx,
-                &mut postings_buf,
-            );
+            if !is_demoted_path_blanket {
+                score += workspace_popularity_score(
+                    &self.world,
+                    &cand.label,
+                    ctx_mask,
+                    cur_ws_file,
+                    cur_fn_idx,
+                    &mut postings_buf,
+                );
 
-            // Same-file working-set locality (strictly excluding current line).
-            if let Some(&fc) = file_counts.get(cand.label.as_str()) {
-                score += (fc.min(8) as i32) * 20;
-            }
-
-            // Gentle idiomatic Rust constructor/path prior.
-            if !callback_method_pos {
-                match cand.label.as_str() {
-                    "new" => score += 50,
-                    "default" | "from" | "with_capacity" | "parse" | "other" => score += 32,
-                    "Error" | "Result" | "Ok" | "Err" | "Some" | "None" | "Item" | "Output"
-                    | "Value" => score += 26,
-                    _ => {}
+                // Same-file working-set locality (strictly excluding current line).
+                if let Some(&fc) = file_counts.get(cand.label.as_str()) {
+                    score += (fc.min(8) as i32) * 20;
                 }
-            } else if matches!(
-                cand.label.as_str(),
-                "as_str" | "as_ref" | "to_owned" | "to_string" | "trim" | "clone" | "into"
-            ) {
-                score += 45;
+
+                // Gentle idiomatic Rust constructor/path prior.
+                if !callback_method_pos {
+                    match cand.label.as_str() {
+                        "new" => score += 50,
+                        "default" | "from" | "with_capacity" | "parse" | "other" => score += 32,
+                        "Error" | "Result" | "Ok" | "Err" | "Some" | "None" | "Item" | "Output"
+                        | "Value" => score += 26,
+                        _ => {}
+                    }
+                } else if matches!(
+                    cand.label.as_str(),
+                    "as_str" | "as_ref" | "to_owned" | "to_string" | "trim" | "clone" | "into"
+                ) {
+                    score += 45;
+                }
             }
 
             // Quality demotions: unsafe fn outside unsafe block, leading `_`, obscure/deprecated.
@@ -2333,7 +2761,7 @@ impl NavEngine {
                 score -= 80;
             }
 
-            let out_tier = if is_self_method && !callback_method_pos {
+            let out_tier = if (is_self_method && !callback_method_pos) || is_demoted_path_blanket {
                 2u8
             } else if score < 0 {
                 1u8
@@ -2341,10 +2769,238 @@ impl NavEngine {
                 0u8
             };
             cand.sort_tier = out_tier;
-            scored.push((out_tier, mrank, score, cand));
+            scored.push((out_tier, mrank, score, orig_tier, cand));
         }
 
         sort_scored_candidates(&mut scored);
-        *items = scored.into_iter().map(|(_, _, _, c)| c).collect();
+        let prefix_start = (byte_offset as usize).saturating_sub(prefix.len()) as u32;
+        if !in_use {
+            rerank_top_candidates_stage2(&mut scored, tree, src, prefix_start, site_ctx, false);
+        }
+        *items = scored.into_iter().map(|(_, _, _, _, c)| c).collect();
+    }
+
+    /// Stage-2 deterministic reranker for unqualified identifier completions (`complete_ident`):
+    /// reranks ONLY the top `<= 16` candidates within their primary `(needs_import, prefix_match,
+    /// boost_trait, sort_tier)` compatibility group using substituted call-argument/binding/return
+    /// expected types, local variable types, parameter name overlap, and enclosing-fn recency!
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rerank_ident_top_candidates_stage2(
+        &self,
+        crate_id: u16,
+        file_id: u16,
+        from_mod: u32,
+        inline_path: &[String],
+        enclosing_item: Option<u32>,
+        tree: &crate::syntax_tree::SyntaxTree,
+        src: &str,
+        prefix_start: u32,
+        prefix: &str,
+        in_use: bool,
+        boost_traits: bool,
+        site_ctx: &CompletionSiteCtx,
+        overlay: Option<&DirtyOverlay>,
+        items: &mut [CompletionCandidate],
+    ) {
+        let window = items.len().min(STAGE2_RERANK_WINDOW);
+        if in_use || window <= 1 {
+            return;
+        }
+        let mut expected_ty = site_ctx.expected_ty.clone();
+        let mut expected_name = site_ctx.expected_name.clone();
+        if expected_ty.is_none()
+            && let Some(ref call_arg) = site_ctx.enclosing_call_arg
+            && let Some((param_ty, param_name)) = self.resolve_call_arg_expected_type(
+                tree,
+                crate_id,
+                file_id,
+                from_mod,
+                inline_path,
+                enclosing_item,
+                src,
+                call_arg,
+                overlay,
+            )
+        {
+            expected_ty = Some(param_ty);
+            if expected_name.is_none() {
+                expected_name = param_name;
+            }
+        }
+        let prefer_in_scope_first = prefix.len() <= 1;
+        let cand_group_key = |cand: &CompletionCandidate| {
+            (
+                if prefer_in_scope_first {
+                    cand.needs_import
+                } else {
+                    false
+                },
+                !(prefix.is_empty() || prefix_matches(&cand.label, prefix)),
+                if boost_traits {
+                    u8::from(cand.kind != "trait")
+                } else {
+                    0
+                },
+                cand.sort_tier,
+                !(!prefix.is_empty() && cand.label == prefix),
+            )
+        };
+
+        // Select up to `STAGE2_RERANK_WINDOW` candidates for Stage-2 reranking. When
+        // alphabetical `sort_tier == 0` keywords (`as`, `async`, `break`, ...) push in-scope
+        // `local` variables beyond index 16 (common when `prefix` is empty inside `f(|)`),
+        // pull same-tier in-scope locals into the 16-candidate rerank window without ever
+        // crossing a `(needs_import, prefix_match, boost_trait, sort_tier)` group boundary.
+        let mut pool_indices: Vec<usize> = Vec::with_capacity(window);
+        let mut in_pool = vec![false; items.len()];
+        let first_tier_key = {
+            let k = cand_group_key(&items[0]);
+            (k.0, k.1, k.2, k.3)
+        };
+        let window_tail_tier_key = {
+            let k = cand_group_key(&items[window - 1]);
+            (k.0, k.1, k.2, k.3)
+        };
+        if !boost_traits
+            && site_ctx.pattern_ctx == PatternCtx::None
+            && !site_ctx.is_assoc_item_list_slot
+            && first_tier_key == window_tail_tier_key
+            && !first_tier_key.0
+            && !first_tier_key.1
+            && first_tier_key.3 == 0
+        {
+            for (idx, cand) in items.iter().enumerate() {
+                if pool_indices.len() >= window {
+                    break;
+                }
+                let gk = cand_group_key(cand);
+                if (gk.0, gk.1, gk.2, gk.3) != first_tier_key {
+                    break;
+                }
+                if cand.kind == "local" {
+                    pool_indices.push(idx);
+                    in_pool[idx] = true;
+                }
+            }
+        }
+        for (idx, used) in in_pool.iter_mut().enumerate() {
+            if pool_indices.len() >= window {
+                break;
+            }
+            if !*used {
+                pool_indices.push(idx);
+                *used = true;
+            }
+        }
+        pool_indices.sort_unstable();
+
+        let local_types =
+            if expected_ty.is_some() && pool_indices.iter().any(|&i| items[i].kind == "local") {
+                extract_local_declared_types_in_tree(tree, src, prefix_start)
+            } else {
+                FxHashMap::default()
+            };
+        let fn_recency = collect_enclosing_fn_recency(tree, src, prefix_start);
+        let mut name_words: Vec<String> = Vec::new();
+        if let Some(ref en) = expected_name {
+            split_ident_words(en, &mut name_words);
+        }
+
+        let mut ranked: Vec<IdentStage2Entry> = Vec::with_capacity(pool_indices.len());
+        for &stage1_idx in &pool_indices {
+            let cand = items[stage1_idx].clone();
+            let group_key = cand_group_key(&cand);
+            let mut score: i32 = 0;
+
+            if let Some(ref exp_ty) = expected_ty {
+                if cand.kind == "keyword" {
+                    if matches!(cand.label.as_str(), "true" | "false")
+                        && exp_ty.head_name() == Some("bool")
+                    {
+                        score += 120;
+                    } else if !matches!(
+                        cand.label.as_str(),
+                        "self"
+                            | "true"
+                            | "false"
+                            | "if"
+                            | "match"
+                            | "loop"
+                            | "move"
+                            | "async"
+                            | "unsafe"
+                    ) {
+                        score -= 80;
+                    }
+                } else {
+                    let cand_ty = if cand.kind == "local" {
+                        local_types
+                            .get(&cand.label)
+                            .cloned()
+                            .or_else(|| parse_candidate_value_type(&cand))
+                    } else {
+                        parse_candidate_value_type(&cand)
+                    };
+                    if let Some(ref ct) = cand_ty {
+                        score += score_type_expr_compatibility(ct, exp_ty);
+                    } else if matches!(cand.kind.as_str(), "struct" | "enum" | "type")
+                        && exp_ty.head_name() == Some(cand.label.as_str())
+                    {
+                        score += 95;
+                    }
+                }
+            }
+            if let Some(ref en) = expected_name
+                && cand.kind != "keyword"
+            {
+                if cand.label == *en {
+                    score += 110;
+                } else if !name_words.is_empty() {
+                    score += ident_word_overlap_score(&cand.label, &name_words).min(80);
+                }
+            }
+            if cand.kind == "local" {
+                score += 35;
+            }
+            if cand.kind != "keyword"
+                && let Some(&(cnt, dist)) = fn_recency.get(&cand.label)
+            {
+                let recency_pts = if dist <= 250 {
+                    40
+                } else if dist <= 1000 {
+                    22
+                } else {
+                    10
+                };
+                score += recency_pts + (cnt.min(4) as i32) * 6;
+            }
+            ranked.push((group_key, score, stage1_idx, cand));
+        }
+
+        rsym_store::sort_unstable_by_cmp(&mut ranked, |a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.label.cmp(&b.3.label))
+        });
+
+        let max_pulled = pool_indices.last().copied().unwrap_or(0);
+        if max_pulled < window {
+            for (slot, (_, _, _, cand)) in items[..window].iter_mut().zip(ranked) {
+                *slot = cand;
+            }
+        } else {
+            let prefix_len = max_pulled + 1;
+            let mut rebuilt: Vec<CompletionCandidate> = Vec::with_capacity(prefix_len);
+            rebuilt.extend(ranked.into_iter().map(|(_, _, _, c)| c));
+            for (idx, used) in in_pool[..prefix_len].iter().enumerate() {
+                if !*used {
+                    rebuilt.push(items[idx].clone());
+                }
+            }
+            for (slot, cand) in items[..prefix_len].iter_mut().zip(rebuilt) {
+                *slot = cand;
+            }
+        }
     }
 }

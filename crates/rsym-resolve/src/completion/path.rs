@@ -3307,6 +3307,9 @@ impl NavEngine {
     ) {
         let PathCompleteReq {
             from_crate,
+            from_mod,
+            inline_path,
+            enclosing_item,
             resolved_path,
             src,
             byte_offset,
@@ -3429,7 +3432,11 @@ impl NavEngine {
 
         self.rank_and_filter_path_result(
             from_crate,
+            from_mod,
+            inline_path,
+            enclosing_item,
             resolved_path,
+            tree,
             src,
             byte_offset,
             prefix,

@@ -354,9 +354,8 @@ impl NavEngine {
                                         local_def: enc_def,
                                     };
                                     if enc_gid != t_parent {
-                                        let same_overlay_impl = (is_overlay_def(enc_gid.local_def)
-                                            || is_overlay_def(t_parent.local_def))
-                                            && enc_gid.crate_id == t_parent.crate_id
+                                        let same_overlay_impl = self
+                                            .def_matches_target(enc_gid, t_parent, overlay)
                                             && self
                                                 .resolver
                                                 .def_info(t_parent, overlay)

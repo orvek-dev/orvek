@@ -1,5 +1,7 @@
 //! SolverWorld lowering, ADT/trait interning, impl loading, and trait/projection proving.
 
+use ra_ap_rustc_type_ir::inherent::IntoKind;
+
 use super::*;
 
 impl<'r> Tier2Session<'r> {
@@ -2070,6 +2072,7 @@ impl<'r> Tier2Session<'r> {
     /// Normalize `<self_ty as Trait<extra_args...>>::assoc_name`, returning BOTH the human `TypeExpr`
     /// and the exact `DefId`-preserving `WorldTy` (for chaining multi-hop `Deref` without losing
     /// non-imported intermediate ADT identities!).
+    /// Preserves solver certainty in `self.had_uncertain_norm` when deep normalization is `Maybe`.
     pub(crate) fn normalize_assoc_ty_full(
         &self,
         param_env_clauses: &[WorldClause],
@@ -2079,6 +2082,28 @@ impl<'r> Tier2Session<'r> {
         extra_args: &[WorldArg],
         param_names: &[String],
     ) -> Option<(TypeExpr, Option<WorldTy>)> {
+        let res = self.normalize_assoc_ty_with_certainty(
+            param_env_clauses,
+            self_ty,
+            trait_id,
+            assoc_name,
+            extra_args,
+            param_names,
+        )?;
+        Some((res.ty, res.world_ty))
+    }
+
+    /// Normalize `<self_ty as Trait<extra_args...>>::assoc_name`, explicitly preserving
+    /// `Certainty::Maybe` from `deeply_normalize_ty` instead of silently discarding it.
+    pub(crate) fn normalize_assoc_ty_with_certainty(
+        &self,
+        param_env_clauses: &[WorldClause],
+        self_ty: &WorldTy,
+        trait_id: TyDefId,
+        assoc_name: &str,
+        extra_args: &[WorldArg],
+        param_names: &[String],
+    ) -> Option<NormalizedAssocTy> {
         if self.world.trait_forbids_assoc_types(trait_id) {
             return None;
         }
@@ -2103,22 +2128,49 @@ impl<'r> Tier2Session<'r> {
             );
             let solver = SolverContext::new(cx);
             let (norm, cert) = solver.normalize_alias_one_step(param_env, alias).ok()?;
-            if !matches!(cert, Certainty::Yes) {
-                return None;
-            }
-            let deep = solver
-                .deeply_normalize_ty(param_env, norm)
-                .map(|(t, _)| t)
-                .unwrap_or(norm);
+            let one_step_cert = match cert {
+                Certainty::Yes => NormCertainty::Yes,
+                Certainty::Maybe(_) => {
+                    // Only accept a `Maybe` one-step result when the outer structure resolved
+                    // (not bare `?infer`) AND ambiguity came from an inner unresolved inference
+                    // variable (e.g. `Wrap<?1t>` from an ambiguous nested projection), NEVER from
+                    // an unproved outer `where`-clause on a concrete `Foo`.
+                    if !matches!(norm.kind(), ra_ap_rustc_type_ir::TyKind::Infer(_))
+                        && ty_contains_infer(norm)
+                    {
+                        NormCertainty::Maybe
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            let (deep, deep_cert) = match solver.deeply_normalize_ty(param_env, norm) {
+                Ok((t, Certainty::Yes)) => (t, NormCertainty::Yes),
+                Ok((t, Certainty::Maybe(_))) => (t, NormCertainty::Maybe),
+                Err(_) => (norm, NormCertainty::Maybe),
+            };
+            let certainty =
+                if one_step_cert == NormCertainty::Yes && deep_cert == NormCertainty::Yes {
+                    NormCertainty::Yes
+                } else {
+                    NormCertainty::Maybe
+                };
             let te = lift_solver_ty(cx, deep, param_names)?;
             let wty = lift_solver_to_world_ty(deep, param_names);
-            Some((te, wty))
+            Some((te, wty, certainty))
         }) {
-            SolverOutcome::Done(Some((mut te, wty))) => {
+            SolverOutcome::Done(Some((mut te, wty, certainty))) => {
                 if let Some(ref w) = wty {
                     self.stamp_lifted_adt_origins(&mut te, w);
                 }
-                Some((te, wty))
+                if certainty == NormCertainty::Maybe {
+                    self.had_uncertain_norm.set(true);
+                }
+                Some(NormalizedAssocTy {
+                    ty: te,
+                    world_ty: wty,
+                    certainty,
+                })
             }
             SolverOutcome::Done(None) => None,
             #[cfg(not(test))]
@@ -2669,10 +2721,16 @@ impl<'r> Tier2Session<'r> {
                 {
                     continue;
                 }
-                // Fast ephemeral memo for concrete 0-arg ADT trait goals (e.g. `Global: Allocator`).
-                let cache_key = if b.args.is_empty() && b.assoc_bindings.is_empty() {
+                // Fast ephemeral memo for concrete 0-type-arg ADT trait goals (e.g. `Global: Allocator`,
+                // `DbInterner<'db>: Trait`) when no param-env clauses override the proof.
+                let cache_key = if b.args.is_empty()
+                    && b.assoc_bindings.is_empty()
+                    && param_env.world_clauses.is_empty()
+                {
                     if let WorldTy::Adt(adt_id, ref wargs) = wty
-                        && wargs.is_empty()
+                        && wargs
+                            .iter()
+                            .all(|a| matches!(a, WorldArg::Region(WorldRegion::Erased)))
                     {
                         Some((tid, adt_id))
                     } else {
@@ -2745,7 +2803,7 @@ impl<'r> Tier2Session<'r> {
                 for (assoc_name, expected_assoc) in &b.assoc_bindings {
                     self.ensure_trait_assoc(tid, assoc_name);
                     let expected_sub = expected_assoc.substitute_params(&subst);
-                    let actual_assoc = self.normalize_assoc_ty(
+                    let actual_norm = self.normalize_assoc_ty_with_certainty(
                         &param_env.world_clauses,
                         &wty,
                         tid,
@@ -2753,9 +2811,14 @@ impl<'r> Tier2Session<'r> {
                         &extra,
                         &param_env.param_names,
                     )?;
+                    if actual_norm.certainty == NormCertainty::Maybe
+                        && crate::tier2::helpers::contains_wildcard(&actual_norm.ty)
+                    {
+                        return None;
+                    }
                     if !unify_type_pattern(
                         &expected_sub,
-                        &actual_assoc,
+                        &actual_norm.ty,
                         &impl_param_set,
                         &mut subst,
                     ) {
@@ -2838,5 +2901,193 @@ fn remap_world_ty_params(ty: &WorldTy, remap: &FxHashMap<u32, u32>) -> WorldTy {
                 .collect(),
         ),
         other => other.clone(),
+    }
+}
+
+fn ty_contains_infer(ty: rsym_ty::types::Ty<'_>) -> bool {
+    use ra_ap_rustc_type_ir::{GenericArgKind, TyKind};
+    match ty.kind() {
+        TyKind::Infer(_) => true,
+        TyKind::Adt(_, args) => args.0.iter().any(|a| match a.kind() {
+            GenericArgKind::Type(inner) => ty_contains_infer(inner),
+            _ => false,
+        }),
+        TyKind::Alias(alias) => alias.args.0.iter().any(|a| match a.kind() {
+            GenericArgKind::Type(inner) => ty_contains_infer(inner),
+            _ => false,
+        }),
+        TyKind::Ref(_, inner, _)
+        | TyKind::RawPtr(inner, _)
+        | TyKind::Slice(inner)
+        | TyKind::Array(inner, _) => ty_contains_infer(inner),
+        TyKind::Tuple(elems) => elems.0.iter().any(|&e| ty_contains_infer(e)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod certainty_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rsym_index::{IndexOptions, index_workspace};
+
+    use crate::NavEngine;
+
+    static CTR: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn deep_normalization_preserves_certainty_maybe_instead_of_dropping_it() {
+        let id = CTR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rsym-cert-maybe-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"cert_test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub struct Dummy;\n").unwrap();
+        let world_path = dir.join("world.ridx");
+        index_workspace(&IndexOptions {
+            manifest_path: ws.join("Cargo.toml"),
+            world_path: world_path.clone(),
+            shards_dir: dir.join("shards"),
+            include_std: false,
+            threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let eng = NavEngine::open(&world_path).unwrap();
+        let mut session = Tier2Session::new(&eng.resolver, None);
+
+        // Construct a minimal SolverWorld where:
+        // - `Outer::Out` for `S` normalizes in one step with `Certainty::Yes` to `Wrap<<Amb as Inner>::Val>`
+        // - `<Amb as Inner>::Val` has TWO overlapping impls so `deeply_normalize_ty` yields `Certainty::Maybe`!
+        let adt_s = session.world.add_adt("S", vec![], vec![], None);
+        let adt_amb = session.world.add_adt("Amb", vec![], vec![], None);
+        let adt_wrap = session.world.add_adt(
+            "Wrap",
+            vec![GenericParamDesc {
+                index: 0,
+                name: "T".to_owned(),
+                kind: GenericParamKind::Type,
+            }],
+            vec![],
+            None,
+        );
+        let adt_ok = session.world.add_adt("ConcreteOk", vec![], vec![], None);
+
+        let tr_inner = session.world.add_trait("Inner", vec![], false, None);
+        let assoc_val =
+            session
+                .world
+                .add_trait_assoc_ty(tr_inner, "Val", vec![], vec![], vec![], None);
+        session
+            .assoc_map
+            .insert((tr_inner, "Val".to_owned()), assoc_val);
+
+        let tr_outer = session.world.add_trait("Outer", vec![], false, None);
+        let assoc_out =
+            session
+                .world
+                .add_trait_assoc_ty(tr_outer, "Out", vec![], vec![], vec![], None);
+        session
+            .assoc_map
+            .insert((tr_outer, "Out".to_owned()), assoc_out);
+
+        // Two overlapping `Inner` impls for `Amb` -> ambiguous (`Certainty::Maybe`)!
+        let w_amb = WorldTy::Adt(adt_amb, vec![]);
+        let imp_i1 = session.world.add_impl(
+            tr_inner,
+            vec![],
+            WorldTraitRef {
+                trait_id: tr_inner,
+                args: vec![WorldArg::Ty(w_amb.clone())],
+            },
+            vec![],
+            ImplPolarity::Positive,
+        );
+        session
+            .world
+            .add_impl_assoc_ty(imp_i1, assoc_val, "Val", vec![], WorldTy::Bool);
+        let imp_i2 = session.world.add_impl(
+            tr_inner,
+            vec![],
+            WorldTraitRef {
+                trait_id: tr_inner,
+                args: vec![WorldArg::Ty(w_amb.clone())],
+            },
+            vec![],
+            ImplPolarity::Positive,
+        );
+        session
+            .world
+            .add_impl_assoc_ty(imp_i2, assoc_val, "Val", vec![], WorldTy::Char);
+
+        // `impl Outer for S { type Out = Wrap<<Amb as Inner>::Val>; }`
+        let w_s = WorldTy::Adt(adt_s, vec![]);
+        let nested_proj = WorldTy::Projection {
+            assoc_def_id: assoc_val,
+            args: vec![WorldArg::Ty(w_amb)],
+        };
+        let imp_o1 = session.world.add_impl(
+            tr_outer,
+            vec![],
+            WorldTraitRef {
+                trait_id: tr_outer,
+                args: vec![WorldArg::Ty(w_s.clone())],
+            },
+            vec![],
+            ImplPolarity::Positive,
+        );
+        session.world.add_impl_assoc_ty(
+            imp_o1,
+            assoc_out,
+            "Out",
+            vec![],
+            WorldTy::Adt(adt_wrap, vec![WorldArg::Ty(nested_proj)]),
+        );
+
+        // Fully concrete `impl Outer for ConcreteOk { type Out = ConcreteOk; }` -> `Certainty::Yes`.
+        let w_ok = WorldTy::Adt(adt_ok, vec![]);
+        let imp_o2 = session.world.add_impl(
+            tr_outer,
+            vec![],
+            WorldTraitRef {
+                trait_id: tr_outer,
+                args: vec![WorldArg::Ty(w_ok.clone())],
+            },
+            vec![],
+            ImplPolarity::Positive,
+        );
+        session
+            .world
+            .add_impl_assoc_ty(imp_o2, assoc_out, "Out", vec![], w_ok.clone());
+
+        // 1. Fully concrete normalization preserves `NormCertainty::Yes`.
+        let res_yes = session
+            .normalize_assoc_ty_with_certainty(&[], &w_ok, tr_outer, "Out", &[], &[])
+            .expect("concrete Outer::Out must normalize");
+        assert_eq!(res_yes.certainty, NormCertainty::Yes);
+        assert_eq!(res_yes.ty.head_name(), Some("ConcreteOk"));
+        assert!(!session.had_uncertain_norm());
+
+        // 2. Ambiguous nested projection returns partial `Wrap<_>` for display/ranking AND
+        //    preserves `NormCertainty::Maybe` (setting `had_uncertain_norm` for refs/rename)!
+        let res_maybe = session
+            .normalize_assoc_ty_with_certainty(&[], &w_s, tr_outer, "Out", &[], &[])
+            .expect("Outer::Out with ambiguous nested projection must return partial Wrap");
+        assert_eq!(
+            res_maybe.certainty,
+            NormCertainty::Maybe,
+            "deep normalization Certainty::Maybe must be preserved, not dropped!"
+        );
+        assert_eq!(res_maybe.ty.head_name(), Some("Wrap"));
+        assert!(session.had_uncertain_norm());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

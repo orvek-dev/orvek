@@ -350,6 +350,7 @@ impl NavEngine {
                 query,
                 target_def,
                 limit,
+                cancel,
             );
             for (cid, ldef, trait_key, _is_blanket) in tier2_matched {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {

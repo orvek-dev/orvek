@@ -138,6 +138,20 @@ impl NavEngine {
                 break;
             }
         }
+        // Build a lightweight ephemeral syntax tree at `open_brace` to classify `RECORD_PAT` vs
+        // `RECORD_EXPR` reliably even for nested record patterns (`Some(Foo { a }) =>`,
+        // `(Foo { a }, _) =>`) and reuse it if local struct fallback is needed.
+        let brace_tree = self.resolver.build_syntax_tree_for_offset(
+            from_crate,
+            file_id,
+            src,
+            ctx.open_brace as u32,
+            overlay,
+        );
+        let is_pattern =
+            crate::completion::classify_record_brace_is_pattern(&brace_tree, ctx.open_brace)
+                .unwrap_or(ctx.is_pattern);
+
         // Fallback: function-local `struct LocalName { field: Ty, ... }` declared inside the
         // enclosing function body (e.g. `Some(ExtractedDirtyFile { ... })`).
         let (target_name, missing_fields): (String, Vec<String>) =
@@ -234,15 +248,8 @@ impl NavEngine {
                 }
                 (target_info.name, missing)
             } else if segs.len() == 1 && !ctx.is_global {
-                let tree = self.resolver.build_syntax_tree_for_offset(
-                    from_crate,
-                    file_id,
-                    src,
-                    byte_offset,
-                    overlay,
-                );
                 let local_fields = find_local_struct_fields_in_tree(
-                    &tree,
+                    &brace_tree,
                     src,
                     byte_offset,
                     strip_raw_ident(segs[0]),
@@ -274,7 +281,7 @@ impl NavEngine {
         let rendered: Vec<String> = missing_fields
             .iter()
             .map(|f| {
-                if ctx.is_pattern {
+                if is_pattern {
                     f.clone()
                 } else {
                     format!("{f}: todo!()")
@@ -1143,6 +1150,7 @@ impl NavEngine {
                     let header = extract_type_alias_impl_header(&rewritten_sig, &name);
                     let default_ty = self.choose_assoc_type_placeholder(
                         clean_sig,
+                        &rewritten_sig,
                         &name,
                         trait_short_name,
                         impl_idx,
@@ -1152,7 +1160,7 @@ impl NavEngine {
                         trait_mod,
                         &trait_inline_path,
                         overlay,
-                    );
+                    )?;
                     rendered.push(format!("{item_indent}{header} = {default_ty};"));
                 }
                 DefKind::Const => {
@@ -1160,8 +1168,9 @@ impl NavEngine {
                     rendered.push(format!("{item_indent}{lhs} = todo!();"));
                 }
                 DefKind::Fn => {
+                    let final_sig = refine_rpitit_iter_return(&rewritten_sig);
                     rendered.push(format!(
-                        "{item_indent}{rewritten_sig} {{\n{item_indent}    todo!()\n{item_indent}}}"
+                        "{item_indent}{final_sig} {{\n{item_indent}    todo!()\n{item_indent}}}"
                     ));
                 }
                 _ => {}
@@ -1548,6 +1557,23 @@ impl NavEngine {
             }
         }
 
+        // If `match` initializes an unannotated `let x = match ...;` whose existing arms all
+        // diverge and `x` is only shared-borrowed (`&x`) into an unsized DST parameter (`&str`,
+        // `&Path`, `&OsStr`, `&CStr`, `&[T]`), emit `{ let v: &_ = todo!(); v }` instead of bare
+        // `todo!()` so rustc does not unify `x: str` (`E0277: str is not Sized`).
+        let arm_body = if self.match_let_binding_needs_sized_ref_placeholder(
+            &tree,
+            resolved_path,
+            src,
+            match_idx,
+            arm_list_idx,
+            overlay,
+        ) {
+            "{ let v: &_ = todo!(); v }"
+        } else {
+            "todo!()"
+        };
+
         // Fallback: function-local `enum State { ... }` declared inside the enclosing fn body.
         let mut missing_arms: Vec<String> = Vec::new();
         if let Some(enum_gid) = enum_gid {
@@ -1628,16 +1654,16 @@ impl NavEngine {
                     None => vi.name.clone(),
                 };
                 let pat = if is_struct_variant {
-                    format!("{vhead} {{ .. }} => todo!(),")
+                    format!("{vhead} {{ .. }} => {arm_body},")
                 } else if is_tuple_variant {
-                    format!("{vhead}(..) => todo!(),")
+                    format!("{vhead}(..) => {arm_body},")
                 } else {
-                    format!("{vhead} => todo!(),")
+                    format!("{vhead} => {arm_body},")
                 };
                 missing_arms.push(pat);
             }
             if enum_info.signature.contains("non_exhaustive") && enum_gid.crate_id != from_crate {
-                missing_arms.push("_ => todo!(),".to_owned());
+                missing_arms.push(format!("_ => {arm_body},"));
             }
         } else if let Some(ref prefix) = arm_enum_prefix
             && !prefix.contains("::")
@@ -1649,11 +1675,11 @@ impl NavEngine {
                     continue;
                 }
                 let pat = if is_struct {
-                    format!("{prefix}::{vname} {{ .. }} => todo!(),")
+                    format!("{prefix}::{vname} {{ .. }} => {arm_body},")
                 } else if is_tuple {
-                    format!("{prefix}::{vname}(..) => todo!(),")
+                    format!("{prefix}::{vname}(..) => {arm_body},")
                 } else {
-                    format!("{prefix}::{vname} => todo!(),")
+                    format!("{prefix}::{vname} => {arm_body},")
                 };
                 missing_arms.push(pat);
             }
@@ -3097,13 +3123,210 @@ fn is_catchall_match_pattern(branch: &str) -> bool {
 ///    `serde::de::VariantAccess<'de>`), first look for a unique concrete non-generic
 ///    `impl ... <Bound> for <ConcreteTy>` in the current file; if none, look for a unique concrete
 ///    `type <Assoc> = <ConcreteTy>;` declared in sibling `impl`s in the current file.
-/// 3. Otherwise emit `core::convert::Infallible` ONLY when a bound actually resolves to
-///    `core`/`std` `Error` or `Display` (without `Default`), and `()` as final fallback.
+/// 3. For non-trivial domain bounds that cannot be uniquely resolved, return `None` rather than
+///    emitting a broken `type Foo = ();` placeholder.
+/// 4. Otherwise emit `core::convert::Infallible` ONLY when a bound actually resolves to
+///    `core`/`std` `Error` or `Display` (without `Default`), and `()` for unbounded / trivial-std
+///    associated types.
 impl NavEngine {
+    /// Detect `let x = match ... { all diverging arms }; ... call(&x)` where `x` has no explicit
+    /// type annotation and is only shared-borrowed into an unsized DST parameter (`&str`, `&Path`,
+    /// `&OsStr`, `&CStr`, `&[T]`), where bare `todo!()` would make rustc infer `x: str` (E0277).
+    fn match_let_binding_needs_sized_ref_placeholder(
+        &self,
+        tree: &SyntaxTree,
+        resolved_path: &Path,
+        src: &str,
+        match_idx: u32,
+        arm_list_idx: u32,
+        overlay: Option<&DirtyOverlay>,
+    ) -> bool {
+        use crate::syntax_tree::Child;
+
+        let match_parent = tree.nodes[match_idx as usize].parent;
+        if match_parent == u32::MAX
+            || tree.nodes[match_parent as usize].kind != SyntaxKind::LET_STMT
+        {
+            return false;
+        }
+        let let_node = &tree.nodes[match_parent as usize];
+        // Must have NO explicit type annotation (`:` before `=`).
+        let mut pat_nid: Option<u32> = None;
+        let mut has_type_ann = false;
+        let mut seen_eq = false;
+        for &ch in &let_node.children {
+            match ch {
+                Child::Tok(tid) => match tree.tokens[tid as usize].kind {
+                    SyntaxKind::COLON if !seen_eq => has_type_ann = true,
+                    SyntaxKind::EQ => seen_eq = true,
+                    _ => {}
+                },
+                Child::Node(cid) => {
+                    let ck = tree.nodes[cid as usize].kind;
+                    if ck == SyntaxKind::ATTR {
+                        continue;
+                    }
+                    if !seen_eq && !has_type_ann && pat_nid.is_none() {
+                        pat_nid = Some(cid);
+                    }
+                }
+            }
+        }
+        if has_type_ann {
+            return false;
+        }
+        let Some(pat_nid) = pat_nid else {
+            return false;
+        };
+        if tree.nodes[pat_nid as usize].kind != SyntaxKind::IDENT_PAT {
+            return false;
+        }
+        let pat_txt = tree.node_text(src, pat_nid).trim();
+        if pat_txt.starts_with("mut ") || pat_txt.starts_with("ref ") {
+            return false;
+        }
+        let var_name = strip_raw_ident(pat_txt);
+        if var_name.is_empty() || var_name == "_" {
+            return false;
+        }
+
+        // Check that at least one existing arm exists and EVERY existing arm diverges.
+        let mut arm_count = 0usize;
+        for &ch in &tree.nodes[arm_list_idx as usize].children {
+            let Child::Node(arm_idx) = ch else {
+                continue;
+            };
+            if tree.nodes[arm_idx as usize].kind != SyntaxKind::MATCH_ARM {
+                continue;
+            }
+            arm_count += 1;
+            let arm_text = src
+                .get(
+                    tree.nodes[arm_idx as usize].byte_start as usize
+                        ..tree.nodes[arm_idx as usize].byte_end as usize,
+                )
+                .unwrap_or("");
+            let Some((_, rhs)) = arm_text.split_once("=>") else {
+                return false;
+            };
+            if !expr_text_syntactically_diverges(rhs) {
+                return false;
+            }
+        }
+        if arm_count == 0 {
+            return false;
+        }
+
+        // Find enclosing `STMT_LIST` and inspect all subsequent references to `var_name`.
+        let stmt_list_nid = let_node.parent;
+        if stmt_list_nid == u32::MAX
+            || tree.nodes[stmt_list_nid as usize].kind != SyntaxKind::STMT_LIST
+        {
+            return false;
+        }
+        let after_let = let_node.byte_end;
+        let block_end = tree.nodes[stmt_list_nid as usize].byte_end;
+        let mut ref_offsets: Vec<u32> = Vec::new();
+        for (tid, tok) in tree.tokens.iter().enumerate() {
+            if tok.byte_start < after_let || tok.byte_end > block_end {
+                continue;
+            }
+            if tok.kind != SyntaxKind::IDENT {
+                continue;
+            }
+            if strip_raw_ident(tree.raw_tok_text(src, tid as u32)) != var_name {
+                continue;
+            }
+            let parent = tok.parent;
+            if parent == u32::MAX {
+                continue;
+            }
+            let pk = tree.nodes[parent as usize].kind;
+            // Ignore field accesses (`x.var_name`), method calls (`x.var_name()`), or shadowing decls.
+            if pk == SyntaxKind::NAME {
+                // Local re-binding (`let home = ...`) shadows the original binding.
+                let gp = tree.nodes[parent as usize].parent;
+                if gp != u32::MAX && tree.nodes[gp as usize].kind == SyntaxKind::IDENT_PAT {
+                    break;
+                }
+                continue;
+            }
+            if pk != SyntaxKind::NAME_REF {
+                continue;
+            }
+            let nr_parent = tree.nodes[parent as usize].parent;
+            if nr_parent == u32::MAX {
+                continue;
+            }
+            let nr_pk = tree.nodes[nr_parent as usize].kind;
+            if matches!(
+                nr_pk,
+                SyntaxKind::FIELD_EXPR
+                    | SyntaxKind::METHOD_CALL_EXPR
+                    | SyntaxKind::RECORD_EXPR_FIELD
+            ) {
+                continue;
+            }
+            // Must be a single-segment `PATH_EXPR` directly inside an immutable `REF_EXPR` (`&var_name`).
+            let ancs = tree.ancestors(parent);
+            let path_expr = ancs
+                .iter()
+                .copied()
+                .find(|&a| tree.nodes[a as usize].kind == SyntaxKind::PATH_EXPR);
+            let Some(pe_nid) = path_expr else {
+                continue;
+            };
+            // Multi-segment path like `foo::var_name` is not our local variable.
+            if tree.node_text(src, pe_nid).contains("::") {
+                continue;
+            }
+            let pe_parent = tree.nodes[pe_nid as usize].parent;
+            if pe_parent == u32::MAX || tree.nodes[pe_parent as usize].kind != SyntaxKind::REF_EXPR
+            {
+                return false;
+            }
+            let ref_txt = tree.node_text(src, pe_parent).trim_start();
+            if ref_txt.starts_with("&mut")
+                && ref_txt[4..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace())
+            {
+                return false;
+            }
+            ref_offsets.push(tree.nodes[pe_parent as usize].byte_start);
+        }
+        if ref_offsets.is_empty() {
+            return false;
+        }
+        let mut loc_cache = EphemeralLineCache::default();
+        for off in ref_offsets {
+            if let Ok(Some(sh)) = self.signature_help_with_overlay_cache(
+                resolved_path,
+                off,
+                Some(src),
+                overlay,
+                &mut loc_cache,
+            ) && let Some(param) = sh.parameters.get(sh.active_parameter as usize)
+            {
+                let pty = param
+                    .label
+                    .split_once(':')
+                    .map_or(param.label.as_str(), |(_, rhs)| rhs)
+                    .trim();
+                if param_type_is_unsized_shared_ref(pty) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn choose_assoc_type_placeholder(
         &self,
         trait_member_sig: &str,
+        rewritten_sig: &str,
         assoc_name: &str,
         trait_short_name: &str,
         target_impl_nid: u32,
@@ -3113,7 +3336,12 @@ impl NavEngine {
         trait_mod: u32,
         trait_inline_path: &[String],
         overlay: Option<&DirtyOverlay>,
-    ) -> String {
+    ) -> Option<String> {
+        // 0. If the associated type carries an explicit default (`type Foo = DefaultTy`), use it!
+        if let Some(default_rhs) = extract_top_level_eq_rhs(rewritten_sig) {
+            return Some(default_rhs.to_owned());
+        }
+
         // For huge (> 32 KiB) files, `build_syntax_tree_for_offset` slices `tree` to only the
         // target `impl`; parse a zero-body file skeleton lazily so sibling `impl`s are visible.
         let target_impl_start = tree.nodes[target_impl_nid as usize].byte_start;
@@ -3223,14 +3451,14 @@ impl NavEngine {
                     }
                 }
                 if !saw_unusable && same_trait_rhs.len() == 1 {
-                    return same_trait_rhs.pop().unwrap();
+                    return Some(same_trait_rhs.pop().unwrap());
                 }
             }
-            return default_assoc_type_placeholder(trait_member_sig).to_owned();
+            return Some(default_assoc_type_placeholder(trait_member_sig).to_owned());
         }
         let mut needs_std_error_or_display = false;
         let mut needs_default = false;
-        let mut domain_bounds: Vec<(String, GlobalDefId)> = Vec::new();
+        let mut domain_bounds: Vec<(String, Option<GlobalDefId>)> = Vec::new();
 
         for b in &bounds {
             let Some(head) = b.head_name() else {
@@ -3282,21 +3510,44 @@ impl NavEngine {
                 if matches!(cname, "core" | "std" | "alloc") {
                     if matches!(tname.as_str(), "Error" | "Display") {
                         needs_std_error_or_display = true;
+                    } else if !matches!(
+                        tname.as_str(),
+                        "Sized"
+                            | "Send"
+                            | "Sync"
+                            | "Unpin"
+                            | "Copy"
+                            | "Clone"
+                            | "Debug"
+                            | "PartialEq"
+                            | "Eq"
+                            | "PartialOrd"
+                            | "Ord"
+                            | "Hash"
+                            | "Default"
+                    ) {
+                        domain_bounds.push((tname, Some(td)));
                     }
                 } else {
-                    domain_bounds.push((tname, td));
+                    domain_bounds.push((tname, Some(td)));
                 }
             } else if matches!(head, "Display" | "StdError") {
                 needs_std_error_or_display = true;
+            } else {
+                // Non-trivial unresolved domain bound (never blindly substitute `()`!).
+                domain_bounds.push((head.to_owned(), None));
             }
         }
 
-        if let Some((bname, _)) = domain_bounds.first() {
-            // 1. Look for a unique concrete non-generic `impl ... <BoundName> for <SelfTy>` in this
-            //    module scope (skipping nested inline `mod inner { ... }` blocks whose types are not
-            //    directly in scope at `target_impl_nid`).
+        if let Some((bname, bound_gid_opt)) = domain_bounds.first() {
+            // 1. Collect all `impl ... <BoundName> for <SelfTy>` in this module scope (both
+            //    non-generic concrete impls AND lifetime/generic-parameterized impls), plus
+            //    sibling `type <assoc_name> = <ConcreteTy>;` declarations.
             let mut impl_candidates: Vec<String> = Vec::new();
+            let mut all_bound_impl_heads: Vec<String> = Vec::new();
+            let mut saw_parameterized_bound_impl = false;
             let mut sibling_assoc_candidates: Vec<String> = Vec::new();
+            let mut saw_unusable_sibling = false;
             for (nid, node) in scan_tree.nodes.iter().enumerate() {
                 let nid = nid as u32;
                 if node.kind != SyntaxKind::IMPL
@@ -3316,15 +3567,26 @@ impl NavEngine {
                 };
                 let hdr_src = &impl_src[..brace_rel];
                 let parsed = crate::sig::parse_full_impl(hdr_src);
-                if parsed.generics.type_params.is_empty()
-                    && let Some(ref tty) = parsed.trait_ty
+                if let Some(ref tty) = parsed.trait_ty
                     && tty.head_name() == Some(bname.as_str())
                     && let Some(ref sty) = parsed.self_ty
-                    && sty.args.is_empty()
                 {
-                    let disp = sty.display_string();
-                    if !disp.is_empty() && !impl_candidates.contains(&disp) {
-                        impl_candidates.push(disp);
+                    if let Some(sh) = sty.head_name()
+                        && !sh.is_empty()
+                        && !all_bound_impl_heads.iter().any(|x| x == sh)
+                    {
+                        all_bound_impl_heads.push(sh.to_owned());
+                    }
+                    if parsed.generics.type_params.is_empty()
+                        && sty.args.is_empty()
+                        && !hdr_src.contains('\'')
+                    {
+                        let disp = sty.display_string();
+                        if !disp.is_empty() && !impl_candidates.contains(&disp) {
+                            impl_candidates.push(disp);
+                        }
+                    } else {
+                        saw_parameterized_bound_impl = true;
                     }
                 }
                 // Also collect sibling `type <assoc_name> = <ConcreteTy>;` inside trait impls in this scope.
@@ -3338,38 +3600,474 @@ impl NavEngine {
                                 && let Some(tid) = scan_tree.first_ident_tok(name_n)
                                 && crate::sig::strip_raw_ident(scan_tree.raw_tok_text(src, tid))
                                     == assoc_name
-                                && let Some(rhs) = crate::sig::parse_type_alias_target(ctxt)
-                                && !rhs.path.is_empty()
-                                && rhs.head_name() != Some("Self")
-                                && !parsed
-                                    .generics
-                                    .type_params
-                                    .iter()
-                                    .any(|gp| Some(gp.name.as_str()) == rhs.head_name())
                             {
-                                let disp = rhs.display_string();
-                                if !disp.is_empty() && !sibling_assoc_candidates.contains(&disp) {
-                                    sibling_assoc_candidates.push(disp);
+                                let rhs_raw = ctxt
+                                    .split_once('=')
+                                    .map(|(_, r)| r.trim().trim_end_matches(';').trim())
+                                    .unwrap_or("");
+                                if let Some(rhs) = crate::sig::parse_type_alias_target(ctxt)
+                                    && !rhs.path.is_empty()
+                                    && rhs.head_name() != Some("Self")
+                                    && !rhs_raw.contains('\'')
+                                    && !parsed
+                                        .generics
+                                        .type_params
+                                        .iter()
+                                        .any(|gp| Some(gp.name.as_str()) == rhs.head_name())
+                                {
+                                    let disp = rhs.display_string();
+                                    if disp == "()" {
+                                        saw_unusable_sibling = true;
+                                    } else if !disp.is_empty()
+                                        && !sibling_assoc_candidates.contains(&disp)
+                                    {
+                                        sibling_assoc_candidates.push(disp);
+                                    }
+                                } else {
+                                    saw_unusable_sibling = true;
                                 }
                             }
                         }
                     }
                 }
             }
-            if impl_candidates.len() == 1 {
-                return impl_candidates.pop().unwrap();
+            // Also collect world-wide impl self-type heads for a resolved domain bound (bounded
+            // to 64 active impls) so cross-file impls of `<BoundName>` both enable `Self` field /
+            // `PhantomData<Inner>` derivation AND prevent emitting broken `type X = ();` when
+            // `()` does not implement `<BoundName>`!
+            let mut world_has_bound_impls = false;
+            let mut world_has_unit_impl = false;
+            if let Some(bound_gid) = *bound_gid_opt {
+                for rec in self
+                    .world
+                    .impls_for_trait(rsym_store::hash64_str(bname))
+                    .iter()
+                    .take(64)
+                {
+                    let icid = rec.crate_idx();
+                    if !self.world.is_cfg_active(icid, rec.cfg_id()) {
+                        continue;
+                    }
+                    if icid != bound_gid.crate_id
+                        && !self.world.crate_reaches(bound_gid.crate_id, icid)
+                    {
+                        continue;
+                    }
+                    let Some(sh) = self.cache.get_shard(icid) else {
+                        continue;
+                    };
+                    let vw = sh.view();
+                    let Some(def) = vw.defs().get(rec.local_def_id() as usize) else {
+                        continue;
+                    };
+                    let (dcfg, sig) = vw.def_sig(def);
+                    if !self.world.is_cfg_active(icid, dcfg) {
+                        continue;
+                    }
+                    let parsed = crate::sig::parse_full_impl(sig);
+                    let Some(ref sty) = parsed.self_ty else {
+                        continue;
+                    };
+                    world_has_bound_impls = true;
+                    if sty.is_tuple() && sty.args.is_empty() {
+                        world_has_unit_impl = true;
+                    }
+                    if let Some(sh_head) = sty.head_name()
+                        && !sh_head.is_empty()
+                        && !all_bound_impl_heads.iter().any(|x| x == sh_head)
+                    {
+                        all_bound_impl_heads.push(sh_head.to_owned());
+                    }
+                }
             }
-            if sibling_assoc_candidates.len() == 1 {
-                return sibling_assoc_candidates.pop().unwrap();
+
+            // 2. If `Self` is a struct declared in this module carrying a unique field or
+            //    `PhantomData<Inner>` whose type implements `<BoundName>` in scope (e.g.
+            //    `struct TyVidEqKey<'a> { _marker: PhantomData<TypeVariableValue<'a>> }` with
+            //    `impl<'a> UnifyValue for TypeVariableValue<'a>`), derive `Inner` directly!
+            if !all_bound_impl_heads.is_empty()
+                && scan_target_nid != u32::MAX
+                && let Some(target_impl_src) = src.get(
+                    scan_tree.nodes[scan_target_nid as usize].byte_start as usize
+                        ..(scan_tree.nodes[scan_target_nid as usize].byte_end as usize)
+                            .min(src.len()),
+                )
+                && let Some(tbrace) = target_impl_src.find('{')
+                && let Some(target_self_head) =
+                    crate::sig::parse_full_impl(&target_impl_src[..tbrace])
+                        .self_ty
+                        .and_then(|st| st.head_name().map(str::to_owned))
+            {
+                let mut field_matches: Vec<String> = Vec::new();
+                for (snid, snode) in scan_tree.nodes.iter().enumerate() {
+                    let snid = snid as u32;
+                    if snode.kind != SyntaxKind::STRUCT
+                        || snode.byte_start == u32::MAX
+                        || enclosing_mod_of(snid) != target_mod_nid
+                    {
+                        continue;
+                    }
+                    let Some(sname_n) = scan_tree.find_child(snid, SyntaxKind::NAME) else {
+                        continue;
+                    };
+                    let Some(stid) = scan_tree.first_ident_tok(sname_n) else {
+                        continue;
+                    };
+                    if strip_raw_ident(scan_tree.raw_tok_text(src, stid)) != target_self_head {
+                        continue;
+                    }
+                    for fty_raw in extract_struct_field_or_phantom_inner_types(scan_tree, snid, src)
+                    {
+                        if let Some(parsed_ft) = crate::sig::parse_type_expr(&fty_raw)
+                            && let Some(fh) = parsed_ft.head_name()
+                            && all_bound_impl_heads.iter().any(|h| h == fh)
+                            && !field_matches.contains(&fty_raw)
+                        {
+                            field_matches.push(fty_raw);
+                        }
+                    }
+                }
+                if field_matches.len() == 1 {
+                    return Some(field_matches.pop().unwrap());
+                }
+            }
+
+            if !saw_parameterized_bound_impl && impl_candidates.len() == 1 {
+                return Some(impl_candidates.pop().unwrap());
+            }
+            if !saw_parameterized_bound_impl
+                && !saw_unusable_sibling
+                && impl_candidates.is_empty()
+                && sibling_assoc_candidates.len() == 1
+            {
+                return Some(sibling_assoc_candidates.pop().unwrap());
+            }
+            // Refuse emitting a broken `()` placeholder when concrete/parameterized impls of
+            // the domain bound exist (in-file or cross-file without `impl Bound for ()`) or
+            // conflicting sibling assoc types exist in scope!
+            if saw_parameterized_bound_impl
+                || impl_candidates.len() >= 2
+                || !sibling_assoc_candidates.is_empty()
+                || saw_unusable_sibling
+                || (world_has_bound_impls && !world_has_unit_impl)
+            {
+                return None;
             }
         }
 
         if needs_std_error_or_display && !needs_default {
-            "core::convert::Infallible".to_owned()
+            Some("core::convert::Infallible".to_owned())
         } else {
-            "()".to_owned()
+            Some("()".to_owned())
         }
     }
+}
+
+/// Extract concrete field type spellings (plus inner `T` of `PhantomData<T>`) from a struct's
+/// `RECORD_FIELD_LIST` / `TUPLE_FIELD_LIST` AST node, avoiding attribute parens (`#[derive(...)]`)
+/// and preserving lifetime syntax (e.g. `TypeVariableValue<'a>`).
+fn extract_struct_field_or_phantom_inner_types(
+    tree: &SyntaxTree,
+    struct_nid: u32,
+    src: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let (field_list_nid, is_record) =
+        if let Some(rl) = tree.find_child(struct_nid, SyntaxKind::RECORD_FIELD_LIST) {
+            (rl, true)
+        } else if let Some(tl) = tree.find_child(struct_nid, SyntaxKind::TUPLE_FIELD_LIST) {
+            (tl, false)
+        } else {
+            return out;
+        };
+    let field_txt = tree.node_text(src, field_list_nid).trim();
+    let inner = if is_record {
+        field_txt
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+    } else {
+        field_txt
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+    };
+    let Some(body) = inner else {
+        return out;
+    };
+    for part in split_top_level_commas_str(body) {
+        let cleaned = strip_leading_field_attrs(part.trim());
+        let ty_str = if is_record {
+            let Some((_, rhs)) = cleaned.split_once(':') else {
+                continue;
+            };
+            rhs.trim()
+        } else {
+            strip_leading_vis(cleaned).trim()
+        };
+        if ty_str.is_empty() {
+            continue;
+        }
+        // Unwrap `PhantomData<Inner>` / `core::marker::PhantomData<Inner>` preserving lifetimes.
+        if let Some(lt) = ty_str.find('<')
+            && let Some(gt) = ty_str.rfind('>')
+            && gt > lt
+        {
+            let head = ty_str[..lt].trim().rsplit("::").next().unwrap_or("");
+            if head == "PhantomData" {
+                let inner_ty = ty_str[lt + 1..gt].trim();
+                if !inner_ty.is_empty() {
+                    out.push(inner_ty.to_owned());
+                    continue;
+                }
+            }
+        }
+        out.push(ty_str.to_owned());
+    }
+    out
+}
+
+fn strip_leading_field_attrs(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("#[") {
+            let mut depth = 1i32;
+            let mut end = None;
+            for (i, b) in rest.bytes().enumerate() {
+                match b {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(e) = end {
+                s = &rest[e..];
+                continue;
+            }
+        }
+        return s;
+    }
+}
+
+fn strip_leading_vis(s: &str) -> &str {
+    let s = s.trim_start();
+    let Some(rest) = s.strip_prefix("pub") else {
+        return s;
+    };
+    if rest.starts_with('(') {
+        if let Some(close) = rest.find(')') {
+            return rest[close + 1..].trim_start();
+        }
+    } else if rest.chars().next().is_some_and(char::is_whitespace) {
+        return rest.trim_start();
+    }
+    s
+}
+
+fn refine_rpitit_iter_return(sig: &str) -> String {
+    if !sig.contains("impl ") || !sig.contains("Iterator<") {
+        return sig.to_owned();
+    }
+    // Locate top-level `->` outside parens/angles/brackets.
+    let bytes = sig.as_bytes();
+    let mut paren = 0i32;
+    let mut angle = 0i32;
+    let mut brack = 0i32;
+    let mut arrow_pos = None;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'<' => angle += 1,
+            b'>' => angle = (angle - 1).max(0),
+            b'[' => brack += 1,
+            b']' => brack = (brack - 1).max(0),
+            b'-' if paren == 0 && angle == 0 && brack == 0 && bytes[i + 1] == b'>' => {
+                arrow_pos = Some(i + 2);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(ret_start) = arrow_pos else {
+        return sig.to_owned();
+    };
+    let ret_end =
+        find_top_level_where_pos(&sig[ret_start..]).map_or(sig.len(), |rel| ret_start + rel);
+    let ret_slice = &sig[ret_start..ret_end];
+    let Some(impl_rel) = ret_slice.find("impl ") else {
+        return sig.to_owned();
+    };
+    let after_impl = &ret_slice[impl_rel + 5..];
+    let trimmed = after_impl.trim_start();
+    let trim_skip = after_impl.len() - trimmed.len();
+    let trait_rest = trimmed
+        .strip_prefix("core::iter::")
+        .or_else(|| trimmed.strip_prefix("std::iter::"))
+        .unwrap_or(trimmed);
+    let after_trait_name = trait_rest
+        .strip_prefix("IntoIterator")
+        .or_else(|| trait_rest.strip_prefix("Iterator"));
+    let Some(after_tn) = after_trait_name else {
+        return sig.to_owned();
+    };
+    let after_tn = after_tn.trim_start();
+    if !after_tn.starts_with('<') {
+        return sig.to_owned();
+    }
+    // Find balanced closing `>` of `IntoIterator<Item = ...>`.
+    let mut depth = 0i32;
+    let mut close_rel = None;
+    for (idx, b) in after_tn.bytes().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_rel = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_idx) = close_rel else {
+        return sig.to_owned();
+    };
+    let inner = after_tn[1..close_idx].trim();
+    let Some(item_ty) = inner.strip_prefix("Item").and_then(|s| {
+        let s = s.trim_start();
+        s.strip_prefix('=').map(str::trim)
+    }) else {
+        return sig.to_owned();
+    };
+    if item_ty.is_empty() {
+        return sig.to_owned();
+    }
+    // Calculate end offset of `impl ...Iterator<Item = ...>` inside `ret_slice`.
+    let trait_prefix_len = (trimmed.len() - after_tn.len()) + close_idx + 1;
+    let replace_start = ret_start + impl_rel;
+    let replace_end = ret_start + impl_rel + 5 + trim_skip + trait_prefix_len;
+    // Don't rewrite if followed by extra `+ ExtraBound` that `core::iter::Empty` may not satisfy.
+    if sig[replace_end..ret_end].trim_start().starts_with('+') {
+        return sig.to_owned();
+    }
+    format!(
+        "{}core::iter::Empty<{item_ty}>{}",
+        &sig[..replace_start],
+        &sig[replace_end..]
+    )
+}
+
+fn find_top_level_where_pos(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut paren = 0i32;
+    let mut angle = 0i32;
+    let mut brack = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'<' => angle += 1,
+            b'>' => angle = (angle - 1).max(0),
+            b'[' => brack += 1,
+            b']' => brack = (brack - 1).max(0),
+            b'w' if paren == 0
+                && angle == 0
+                && brack == 0
+                && s[i..].starts_with("where")
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+                && bytes
+                    .get(i + 5)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_') =>
+            {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_top_level_eq_rhs(sig: &str) -> Option<&str> {
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut brack = 0i32;
+    for (i, b) in sig.bytes().enumerate() {
+        match b {
+            b'<' => angle += 1,
+            b'>' => angle = (angle - 1).max(0),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => brack += 1,
+            b']' => brack = (brack - 1).max(0),
+            b'=' if angle == 0 && paren == 0 && brack == 0 => {
+                let rhs = sig[i + 1..].trim().trim_end_matches(';').trim();
+                return (!rhs.is_empty()).then_some(rhs);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn expr_text_syntactically_diverges(rhs: &str) -> bool {
+    let mut t = rhs.trim().trim_end_matches(',').trim();
+    if let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        t = inner.trim();
+        if let Some(last) = t.rsplit(';').find(|s| !s.trim().is_empty()) {
+            t = last.trim();
+        }
+    }
+    t.starts_with("return")
+        && t[6..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+        || t.starts_with("break")
+            && t[5..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+        || t.starts_with("continue")
+            && t[8..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+        || t.starts_with("todo!")
+        || t.starts_with("unimplemented!")
+        || t.starts_with("unreachable!")
+        || t.starts_with("panic!")
+}
+
+fn param_type_is_unsized_shared_ref(ty_str: &str) -> bool {
+    let mut s = ty_str.trim();
+    let Some(rest) = s.strip_prefix('&') else {
+        return false;
+    };
+    s = rest.trim_start();
+    // Skip optional lifetime `'a `
+    if let Some(after_lt) = s.strip_prefix('\'') {
+        s = after_lt
+            .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+            .trim_start();
+    }
+    if s.starts_with("mut") && s[3..].chars().next().is_some_and(|c| c.is_whitespace()) {
+        return false;
+    }
+    if s.starts_with('[') && s.ends_with(']') && !s.contains(';') {
+        return true;
+    }
+    let last_seg = s.rsplit("::").next().unwrap_or(s).trim();
+    matches!(last_seg, "str" | "Path" | "OsStr" | "CStr")
 }
 
 fn default_assoc_type_placeholder(trait_member_sig: &str) -> &'static str {

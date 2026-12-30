@@ -10441,3 +10441,878 @@ pub fn prim_path_probe() {
         "f64:: must NOT claim Ord::cmp"
     );
 }
+
+#[test]
+fn p0_p1_holistic_opt_safety_ranking_propagation_and_cancellation() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempWs::new("holistic-opt-sub2");
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        r#"[package]
+name = "holistic_opt"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+
+    let mod_a_src = r#"pub struct State {
+    pub x: u32,
+}
+impl State {
+    pub fn run(&self) -> u32 {
+        self.x
+    }
+}
+"#;
+    let mod_b_src = r#"pub struct State {
+    pub x: u32,
+}
+impl State {
+    pub fn run(&self) -> u32 {
+        self.x
+    }
+}
+"#;
+    let lib_src = r#"pub mod a;
+pub mod b;
+
+use std::marker::PhantomData;
+
+pub fn use_both_states(sa: &a::State, sb: &b::State) -> u32 {
+    sa.x + sb.x + sa.run() + sb.run()
+}
+
+pub fn generic_unresolved_field<T>(t: T) {
+    let _ = t.x;
+}
+
+pub enum WrapTarget {
+    RecordField {
+        struct_path: u32,
+        is_global: bool,
+        field_name: String,
+    },
+}
+
+pub fn nested_record_pat_test(opt: Option<WrapTarget>) -> usize {
+    match opt {
+        Some(WrapTarget::RecordField {
+            struct_path,
+            is_global,
+        }) => {
+            let _ = (struct_path, is_global);
+            1
+        }
+        None => 0,
+    }
+}
+
+pub trait UnifyValLike {
+    fn merge(&self) -> u32;
+}
+pub struct TypeVarVal<'a>(&'a str);
+impl<'a> UnifyValLike for TypeVarVal<'a> {
+    fn merge(&self) -> u32 { 1 }
+}
+pub struct ConstVarVal<'a>(&'a str);
+impl<'a> UnifyValLike for ConstVarVal<'a> {
+    fn merge(&self) -> u32 { 2 }
+}
+pub trait UnifyKeyLike {
+    type Value: UnifyValLike;
+    fn tag() -> &'static str;
+}
+pub struct TyKey<'a> {
+    pub id: u32,
+    _marker: PhantomData<TypeVarVal<'a>>,
+}
+impl<'a> UnifyKeyLike for TyKey<'a> {
+}
+pub struct AmbigKey;
+impl UnifyKeyLike for AmbigKey {
+}
+
+fn maybe_home() -> Option<std::path::PathBuf> {
+    None
+}
+pub fn expand_tilde_like(path: &str) -> String {
+    let home = match maybe_home() {
+        None => return path.to_string(),
+    };
+    path.replace("~", &home)
+}
+
+#[derive(Clone)]
+pub struct CfgOptionsLike {
+    pub raw: u32,
+}
+impl CfgOptionsLike {
+    pub fn eval_str(&self, _expr: &str) -> bool { true }
+    pub fn with_crate_features(&self) -> Self { Self { raw: self.raw } }
+    pub fn eval_partial(&self) -> u32 { self.raw }
+}
+pub fn populate_clone_into_popularity(c: &CfgOptionsLike) {
+    let _1 = c.clone();
+    let _2 = c.clone();
+    let _3 = c.clone();
+    let _4: CfgOptionsLike = c.clone().into();
+    let _5: CfgOptionsLike = c.clone().into();
+}
+pub fn dot_rank_cfg_probe(base: &CfgOptionsLike) {
+    let _ = base.eval_str("a");
+}
+
+pub struct Metrics;
+impl Metrics {
+    pub fn alpha_count(&self) -> usize { 0 }
+    pub fn label_name(&self) -> String { String::new() }
+}
+pub fn take_label(_id: usize, _label: String) {}
+pub struct Holder<T>(pub T);
+impl<T> Holder<T> {
+    pub fn set_val(&mut self, _v: T) {}
+}
+pub fn call_arg_rank_probe(m: &Metrics, mut h: Holder<String>, aaa_count: usize, zzz_label: String) {
+    take_label(1, m.alpha_count());
+    take_label(1, zzz_label.clone());
+    h.set_val(zzz_label);
+    let _ = aaa_count;
+}
+
+pub struct ErrKind;
+pub struct RawItem;
+impl From<&RawItem> for String {
+    fn from(_: &RawItem) -> String { String::new() }
+}
+pub fn iter_collect_backprop_probe(xs: &[RawItem], strs: &[&str]) {
+    let names: Vec<String> = xs.iter().map(|x| x.into()).collect();
+    let nums = strs.iter().map(|s| s.parse().unwrap()).collect::<Vec<u32>>();
+    let res: Result<Vec<String>, ErrKind> = xs.iter().map(|x| Ok(x.into())).collect();
+    let filtered: Vec<String> = xs.iter().filter_map(|x| Some(x.into())).collect();
+    let flattened: Vec<String> = xs.iter().flat_map(|x| [x.into()]).collect();
+    let _ = (names, nums, res, filtered, flattened);
+}
+
+impl CfgOptionsLike {
+    pub fn make_copy(&self) -> Self {
+        Self { raw: self.raw }
+    }
+}
+"#;
+
+    let a_rs = ws.join("src/a.rs");
+    let b_rs = ws.join("src/b.rs");
+    let lib_rs = ws.join("src/lib.rs");
+    fs::write(&a_rs, mod_a_src).unwrap();
+    fs::write(&b_rs, mod_b_src).unwrap();
+    fs::write(&lib_rs, lib_src).unwrap();
+
+    let world = tmp.0.join("world.ridx");
+    index_workspace(&IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world.clone(),
+        shards_dir: tmp.0.join("shards"),
+        include_std: true,
+        threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let eng = NavEngine::open(&world).unwrap();
+
+    // 1. Two dirty modules `a::State` vs `b::State`: ref & rename isolation + unresolved `T.x` fail-closed.
+    let mut dirty_ab = DirtyOverlay::new();
+    let dirty_a = format!("{mod_a_src}// dirty a\n");
+    let dirty_b = format!("{mod_b_src}// dirty b\n");
+    dirty_ab.insert(
+        eng.parse_overlay_file(&a_rs, Arc::from(dirty_a.as_str()))
+            .expect("parse dirty a.rs"),
+    );
+    dirty_ab.insert(
+        eng.parse_overlay_file(&b_rs, Arc::from(dirty_b.as_str()))
+            .expect("parse dirty b.rs"),
+    );
+    let a_field_off = byte_of_sub(&dirty_a, "pub x: u32", "x");
+    let refs_a = eng
+        .find_refs_with_overlay(&a_rs, a_field_off, Some(&dirty_a), Some(&dirty_ab), 0)
+        .unwrap();
+    assert!(
+        refs_a.hits.iter().any(|h| h.snippet.contains("sa.x")),
+        "a::State::x must find sa.x: {:?}",
+        refs_a.hits
+    );
+    assert!(
+        !refs_a.hits.iter().any(|h| std::path::Path::new(&h.file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some("b.rs")),
+        "dirty b::State::x must NEVER leak into a::State::x refs: {:?}",
+        refs_a.hits
+    );
+    assert!(
+        !refs_a.hits.iter().any(|h| h.snippet.contains("t.x")),
+        "unresolved generic receiver `t.x` must NEVER false-match a::State::x: {:?}",
+        refs_a.hits
+    );
+    assert!(
+        refs_a
+            .incomplete
+            .iter()
+            .any(|r| r == "receiver_type_unresolved"),
+        "unresolved generic `t.x` must mark receiver_type_unresolved: {:?}",
+        refs_a.incomplete
+    );
+
+    // Rename `a::State::run` across dirty `a.rs` + `b.rs` (no unresolved `t.run()` in lib.rs):
+    // must rename ONLY `a::State::run` & `sa.run()`, NEVER touching `b.rs` or `sb.run()`!
+    let a_run_off = byte_of_sub(&dirty_a, "pub fn run(&self)", "run");
+    let rn_run = eng
+        .workspace_rename_checked_with_overlay(
+            &a_rs,
+            a_run_off,
+            "run_a",
+            Some(&dirty_a),
+            Some(&dirty_ab),
+            None,
+        )
+        .unwrap();
+    match rn_run {
+        rsym_resolve::WorkspaceRenameOutcome::Edits(edits) => {
+            assert!(
+                edits.iter().any(|e| e.file.ends_with("a.rs")),
+                "must edit a.rs: {edits:?}"
+            );
+            assert!(
+                edits.iter().any(|e| e.file.ends_with("lib.rs")),
+                "must edit sa.run() in lib.rs: {edits:?}"
+            );
+            assert!(
+                !edits
+                    .iter()
+                    .any(|e| e.file.file_name().and_then(|n| n.to_str()) == Some("b.rs")),
+                "must NEVER edit dirty b.rs when renaming a::State::run: {edits:?}"
+            );
+            let lib_edits: Vec<_> = edits
+                .iter()
+                .filter(|e| e.file.ends_with("lib.rs"))
+                .collect();
+            assert_eq!(
+                lib_edits.len(),
+                1,
+                "must edit ONLY sa.run(), not sb.run(): {lib_edits:?}"
+            );
+        }
+        other => panic!("expected verified rename edits for a::State::run, got: {other:?}"),
+    }
+
+    // 2. Nested record pattern `Some(WrapTarget::RecordField { ... }) =>` fill_struct_fields.
+    let pat_brace = lib_src.find("Some(WrapTarget::RecordField {").unwrap()
+        + "Some(WrapTarget::RecordField {".len();
+    let pat_acts = eng.structural_code_actions_at_offset(&lib_rs, pat_brace as u32, None, None);
+    let pat_act = pat_acts
+        .iter()
+        .find(|a| a.title.contains("Fill missing fields"))
+        .expect("must offer fill_struct_fields on nested record pattern");
+    let pat_edit = &pat_act.edits[0].new_text;
+    assert!(
+        pat_edit.contains("field_name") && !pat_edit.contains("todo!()"),
+        "nested record pattern must emit pattern field shorthand, NEVER `todo!()`: {pat_edit:?}"
+    );
+
+    // 3. Associated type safe handling (`UnifyKeyLike`):
+    //    - `TyKey<'a>` with `PhantomData<TypeVarVal<'a>>` derives `type Value = TypeVarVal<'a>;`
+    //    - `AmbigKey` with multiple competing `UnifyValLike` impls refuses broken `type Value = ();`!
+    let tykey_off = lib_src
+        .find("impl<'a> UnifyKeyLike for TyKey<'a> {")
+        .unwrap() as u32
+        + "impl<'a> UnifyKeyLike for TyKey<'a> {".len() as u32;
+    let tykey_acts = eng.structural_code_actions_at_offset(&lib_rs, tykey_off, None, None);
+    let tykey_act = tykey_acts
+        .iter()
+        .find(|a| a.title == "Implement missing members")
+        .expect("TyKey<'a> with PhantomData<TypeVarVal<'a>> must offer Implement missing members");
+    assert!(
+        tykey_act.edits[0]
+            .new_text
+            .contains("type Value = TypeVarVal<'a>;"),
+        "must derive TypeVarVal<'a> from PhantomData + impl UnifyValLike: {}",
+        tykey_act.edits[0].new_text
+    );
+    let ambig_off = lib_src.find("impl UnifyKeyLike for AmbigKey {").unwrap() as u32
+        + "impl UnifyKeyLike for AmbigKey {".len() as u32;
+    let ambig_acts = eng.structural_code_actions_at_offset(&lib_rs, ambig_off, None, None);
+    assert!(
+        !ambig_acts
+            .iter()
+            .any(|a| a.title == "Implement missing members"
+                && a.edits[0].new_text.contains("type Value = ();")),
+        "ambiguous domain-bounded associated type must NEVER emit broken `type Value = ();`: {ambig_acts:?}"
+    );
+
+    // 4. `fill_match_arms` on early-return `let home = match maybe_home() { None => return ... }; path.replace("~", &home)`
+    //    must emit sized ref placeholder `{ let v: &_ = todo!(); v }` instead of bare `todo!()` (prevents E0277 on `str`).
+    let m_off = byte_of_sub(lib_src, "let home = match maybe_home() {", "{");
+    let m_acts = eng.structural_code_actions_at_offset(&lib_rs, m_off, None, None);
+    let m_act = m_acts
+        .iter()
+        .find(|a| a.title == "Fill match arms")
+        .expect("must offer Fill match arms on expand_tilde_like");
+    assert!(
+        m_act.edits[0].new_text.contains("let v: &_ = todo!(); v"),
+        "diverging match feeding `&home` -> `&str` must emit sized ref placeholder: {}",
+        m_act.edits[0].new_text
+    );
+
+    // 5. Inherent-over-blanket dot completion ranking (`base.` on `CfgOptionsLike`):
+    //    `eval_str`, `with_crate_features`, `eval_partial` MUST rank strictly ABOVE `clone` / `into`!
+    let dot_src = lib_src.replace("let _ = base.eval_str(\"a\");", "let _ = base.;");
+    let dot_off = dot_src.find("let _ = base.;").unwrap() as u32 + "let _ = base.".len() as u32;
+    let dot_comp = eng
+        .complete_with_overlay_cancel(&lib_rs, dot_off, Some(&dot_src), None, 64, None)
+        .unwrap();
+    let dot_labels: Vec<&str> = dot_comp.items.iter().map(|c| c.label.as_str()).collect();
+    let pos_eval = dot_labels
+        .iter()
+        .position(|&l| l == "eval_str")
+        .expect("eval_str present");
+    let pos_with = dot_labels
+        .iter()
+        .position(|&l| l == "with_crate_features")
+        .expect("with_crate_features present");
+    if let Some(pos_clone) = dot_labels.iter().position(|&l| l == "clone") {
+        assert!(
+            pos_eval < pos_clone && pos_with < pos_clone,
+            "inherent methods must rank strictly above universal blanket `clone`: top10={:?}",
+            &dot_labels[..dot_labels.len().min(10)]
+        );
+    }
+    if let Some(pos_into) = dot_labels.iter().position(|&l| l == "into") {
+        assert!(
+            pos_eval < pos_into && pos_with < pos_into,
+            "inherent methods must rank strictly above universal blanket `into`: top10={:?}",
+            &dot_labels[..dot_labels.len().min(10)]
+        );
+    }
+
+    // 6. Call-arg expected-type completion ranking:
+    //    6a) Dot completion inside `take_label(1, m.)` ranks `label_name() -> String` #1 over `alpha_count() -> usize`.
+    let arg_dot_src = lib_src.replace("take_label(1, m.alpha_count());", "take_label(1, m.);");
+    let arg_dot_off =
+        arg_dot_src.find("take_label(1, m.);").unwrap() as u32 + "take_label(1, m.".len() as u32;
+    let arg_dot_comp = eng
+        .complete_with_overlay_cancel(&lib_rs, arg_dot_off, Some(&arg_dot_src), None, 64, None)
+        .unwrap();
+    let arg_dot_labels: Vec<&str> = arg_dot_comp
+        .items
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert_eq!(
+        arg_dot_labels.first().copied(),
+        Some("label_name"),
+        "call-arg expected String must rank `label_name` #1 above `alpha_count`: {:?}",
+        &arg_dot_labels[..arg_dot_labels.len().min(6)]
+    );
+
+    //    6b) Ident completion inside generic method call `h.set_val(|)` (`Holder<String>::set_val(T)`)
+    //        ranks `zzz_label: String` ABOVE `aaa_count: usize`!
+    let arg_ident_src = lib_src.replace("h.set_val(zzz_label);", "h.set_val();");
+    let arg_ident_off =
+        arg_ident_src.find("h.set_val();").unwrap() as u32 + "h.set_val(".len() as u32;
+    let arg_ident_comp = eng
+        .complete_with_overlay_cancel(&lib_rs, arg_ident_off, Some(&arg_ident_src), None, 64, None)
+        .unwrap();
+    let arg_ident_labels: Vec<&str> = arg_ident_comp
+        .items
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    let pos_zzz = arg_ident_labels
+        .iter()
+        .position(|&l| l == "zzz_label")
+        .expect("zzz_label present");
+    let pos_aaa = arg_ident_labels
+        .iter()
+        .position(|&l| l == "aaa_count")
+        .expect("aaa_count present");
+    assert!(
+        pos_zzz < pos_aaa,
+        "substituted Holder<String>::set_val(T) must rank `zzz_label: String` above `aaa_count: usize`: {:?}",
+        &arg_ident_labels[..arg_ident_labels.len().min(8)]
+    );
+
+    // 7. Iterator `.map().collect()` backward expected-type propagation:
+    let names_h = eng
+        .hover_at_offset(
+            &lib_rs,
+            byte_of_sub(lib_src, "let names: Vec<String>", "names"),
+            None,
+        )
+        .unwrap()
+        .expect("names hover");
+    assert_eq!(names_h.instantiated_type.as_deref(), Some("Vec<String>"));
+    let into_in_map_h = eng
+        .hover_at_offset(
+            &lib_rs,
+            byte_of_sub(lib_src, "xs.iter().map(|x| x.into()).collect()", "into"),
+            None,
+        )
+        .unwrap()
+        .expect("x.into() inside .map().collect() hover");
+    assert_eq!(
+        into_in_map_h.instantiated_type.as_deref(),
+        Some("fn() -> String"),
+        "backward expected-type propagation must infer `x.into()` as `fn() -> String`: {into_in_map_h:?}"
+    );
+    let unwrap_in_map_h = eng
+        .hover_at_offset(
+            &lib_rs,
+            byte_of_sub(
+                lib_src,
+                "strs.iter().map(|s| s.parse().unwrap()).collect::<Vec<u32>>()",
+                "unwrap",
+            ),
+            None,
+        )
+        .unwrap()
+        .expect("s.parse().unwrap() inside .map().collect::<Vec<u32>>() hover");
+    assert_eq!(
+        unwrap_in_map_h.instantiated_type.as_deref(),
+        Some("fn() -> u32"),
+        "backward expected-type propagation from turbofish collect::<Vec<u32>> must infer `fn() -> u32`: {unwrap_in_map_h:?}"
+    );
+    let ok_into_h = eng
+        .hover_at_offset(
+            &lib_rs,
+            byte_of_sub(lib_src, "xs.iter().map(|x| Ok(x.into())).collect()", "into"),
+            None,
+        )
+        .unwrap()
+        .expect("x.into() inside Result<Vec<String>, ErrKind> collect hover");
+    assert_eq!(
+        ok_into_h.instantiated_type.as_deref(),
+        Some("fn() -> String"),
+        "backward expected-type propagation through Result<Vec<String>, E> must infer `fn() -> String`: {ok_into_h:?}"
+    );
+    let filter_map_into_h = eng
+        .hover_at_offset(
+            &lib_rs,
+            byte_of_sub(
+                lib_src,
+                "xs.iter().filter_map(|x| Some(x.into())).collect()",
+                "into",
+            ),
+            None,
+        )
+        .unwrap()
+        .expect("x.into() inside .filter_map().collect() hover");
+    assert_eq!(
+        filter_map_into_h.instantiated_type.as_deref(),
+        Some("fn() -> String"),
+        "backward expected-type propagation through .filter_map() must infer `fn() -> String`: {filter_map_into_h:?}"
+    );
+    let flat_map_into_h = eng
+        .hover_at_offset(
+            &lib_rs,
+            byte_of_sub(
+                lib_src,
+                "xs.iter().flat_map(|x| [x.into()]).collect()",
+                "into",
+            ),
+            None,
+        )
+        .unwrap()
+        .expect("x.into() inside .flat_map().collect() hover");
+    assert_eq!(
+        flat_map_into_h.instantiated_type.as_deref(),
+        Some("fn() -> String"),
+        "backward expected-type propagation through .flat_map() must infer `fn() -> String`: {flat_map_into_h:?}"
+    );
+
+    // 8. Batched `collect_impl_self_ty_tokens_for_header_hits` matches single-hit version.
+    let imp1 = lib_src.find("impl CfgOptionsLike {").unwrap() as u32 + "impl ".len() as u32;
+    let imp2 = lib_src.rfind("impl CfgOptionsLike {").unwrap() as u32 + "impl ".len() as u32;
+    let mut single_combined =
+        rsym_resolve::collect_impl_self_ty_tokens_for_header_hit(lib_src, imp1);
+    single_combined.extend(rsym_resolve::collect_impl_self_ty_tokens_for_header_hit(
+        lib_src, imp2,
+    ));
+    single_combined.sort_unstable();
+    single_combined.dedup();
+    let batched = rsym_resolve::collect_impl_self_ty_tokens_for_header_hits(lib_src, &[imp1, imp2]);
+    assert_eq!(
+        batched, single_combined,
+        "batched impl Self token helper must match single-hit helper exactly"
+    );
+
+    // 9. Cooperative cancellation on viewport inlay hints & goto_impl returns immediately when canceled.
+    let canceled = AtomicBool::new(true);
+    let hints_canceled = eng
+        .inlay_hints_with_overlay_cancel(
+            &lib_rs,
+            0,
+            lib_src.len() as u32,
+            None,
+            None,
+            Some(&canceled),
+        )
+        .unwrap();
+    assert!(
+        hints_canceled.is_empty(),
+        "canceled inlay hints must stop cleanly"
+    );
+    let cfg_def_off = byte_of_sub(lib_src, "pub struct CfgOptionsLike", "CfgOptionsLike");
+    let mut loc_cache = rsym_resolve::EphemeralLineCache::default();
+    let impls_canceled = eng
+        .goto_impl_with_overlay_cancel_cache(
+            &lib_rs,
+            cfg_def_off,
+            None,
+            None,
+            0,
+            Some(&canceled),
+            &mut loc_cache,
+        )
+        .unwrap();
+    assert!(
+        impls_canceled.is_empty(),
+        "canceled goto_impl must stop cleanly"
+    );
+
+    // 10. Same-length disk replacement on a clean non-overlay workspace file MUST refuse rename!
+    //     Overwrite `b.rs` with an EXACT same-length string after indexing (`pub x: u32` -> `pub y: u32`)
+    //     and attempt a clean-disk rename of `a::State::run` without overlays.
+    let same_len_b = mod_b_src.replace("pub x: u32", "pub y: u32");
+    assert_eq!(same_len_b.len(), mod_b_src.len());
+    // Ensure mtime advances strictly past world.ridx on filesystems with coarse tick granularity.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&b_rs, &same_len_b).unwrap();
+    let rn_stale = eng
+        .workspace_rename_checked_with_overlay(
+            &a_rs,
+            byte_of_sub(mod_a_src, "pub fn run(&self)", "run"),
+            "run_v2",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(rn_stale, rsym_resolve::WorkspaceRenameOutcome::Refused(_)),
+        "same-length disk replacement must refuse cross-file rename fail-closed: {rn_stale:?}"
+    );
+}
+
+#[test]
+fn p0_p1_review_regressions_private_cfg_plan_blake3_generic_impl_rpitit_and_collect_try() {
+    let tmp = TempWs::new("p0-p1-review-regressions");
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"review_reg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    let cfg_rs = ws.join("src/cfg_mod.rs");
+    let cfg_src = r#"#[derive(Clone)]
+pub struct EncapCfg {
+    secret: u32,
+}
+impl EncapCfg {
+    pub fn eval_str(&self, _expr: &str) -> bool { self.secret > 0 }
+    pub fn with_crate_features(&self) -> Self { Self { secret: self.secret } }
+    pub fn eval_partial(&self) -> u32 { self.secret }
+}
+"#;
+    fs::write(&cfg_rs, cfg_src).unwrap();
+
+    let lib_rs = ws.join("src/lib.rs");
+    let lib_src = r#"pub mod cfg_mod;
+use std::marker::PhantomData;
+
+pub fn clone_popularity_noise(c: &cfg_mod::EncapCfg) {
+    let _1 = c.clone();
+    let _2 = c.clone();
+    let _3 = c.clone();
+    let _4 = c.clone();
+    let _5: cfg_mod::EncapCfg = c.clone().into();
+}
+pub fn take_owned_cfg(_cfg: cfg_mod::EncapCfg) {}
+pub fn zed_t11_private_fields_probe(base: &cfg_mod::EncapCfg) {
+    let _ = base.eval_str("a");
+    take_owned_cfg(base.clone());
+}
+
+pub struct Boxed<T>(pub T);
+impl Boxed<u32> {
+    pub fn ping(&self) -> u32 { self.0 }
+}
+impl Boxed<String> {
+    pub fn ping(&self) -> usize { self.0.len() }
+}
+pub fn use_boxed(a: &Boxed<u32>, b: &Boxed<String>) {
+    let _ = a.ping();
+    let _ = b.ping();
+}
+
+pub trait UnifyVal {}
+pub struct Val<'a>(&'a str);
+impl<'a> UnifyVal for Val<'a> {}
+pub trait UnifyKey {
+    type Value: UnifyVal;
+    fn tag() -> &'static str;
+}
+#[derive(Copy, Clone)]
+pub struct TupleKey<'a>(pub u32, PhantomData<Val<'a>>);
+impl<'a> UnifyKey for TupleKey<'a> {}
+
+pub struct Wrap<T>(pub T);
+pub trait FieldSource {
+    fn all_field_tys(self) -> Wrap<impl IntoIterator<Item = u32>>;
+}
+pub struct MySource;
+impl FieldSource for MySource {}
+
+pub struct MyErr;
+pub struct Tag {
+    pub raw: u32,
+}
+impl From<u32> for Tag {
+    fn from(raw: u32) -> Self { Self { raw } }
+}
+impl Tag {
+    pub fn tag_code(&self) -> u32 { self.raw }
+}
+pub fn collect_wildcard_and_try_backprop(xs: &[u32]) -> Result<Vec<Tag>, MyErr> {
+    let v1: Vec<Tag> = xs.iter().copied().map(|x| x.into()).collect::<Vec<_>>();
+    let v2: Vec<Tag> = xs.iter().copied().map(|x| Ok(x.into())).collect()?;
+    let _ = v1[0].tag_code();
+    Ok(v2)
+}
+"#;
+    fs::write(&lib_rs, lib_src).unwrap();
+
+    let world_path = tmp.0.join("world.ridx");
+    index_workspace(&IndexOptions {
+        manifest_path: ws.join("Cargo.toml"),
+        world_path: world_path.clone(),
+        shards_dir: tmp.0.join("shards"),
+        include_std: true,
+        threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let eng = NavEngine::open(&world_path).unwrap();
+
+    // 1. Exact Zed T11 bug: `EncapCfg` has ONLY private fields (`sort_tier == 1` Tier-2 inherent
+    //    methods, zero visible fields!). Inherent methods MUST rank strictly above `clone`/`into`.
+    let dot_off = byte_of_sub(lib_src, "let _ = base.eval_str", "eval_str");
+    let dot_masked = format!(
+        "{}{}",
+        &lib_src[..dot_off as usize],
+        &lib_src[dot_off as usize + "eval_str".len()..]
+    );
+    let mut ov = rsym_resolve::DirtyOverlay::new();
+    ov.insert(
+        eng.parse_overlay_file(&lib_rs, Arc::from(dot_masked.as_str()))
+            .unwrap(),
+    );
+    let comp = eng
+        .complete_with_overlay_cancel(&lib_rs, dot_off, Some(&dot_masked), Some(&ov), 32, None)
+        .unwrap();
+    let labels: Vec<&str> = comp.items.iter().map(|c| c.label.as_str()).collect();
+    let eval_pos = labels
+        .iter()
+        .position(|&l| l == "eval_str")
+        .expect("eval_str present");
+    let clone_pos = labels
+        .iter()
+        .position(|&l| l == "clone")
+        .expect("clone present");
+    assert!(
+        eval_pos < clone_pos,
+        "encapsulated struct inherent methods (tier 1) must rank above blanket clone: top10={:?}",
+        &labels[..labels.len().min(10)]
+    );
+    assert!(
+        !labels
+            .iter()
+            .take(3)
+            .any(|&l| matches!(l, "clone" | "into" | "borrow" | "try_into")),
+        "top3 for EncapCfg must be inherent methods, got {:?}",
+        &labels[..labels.len().min(6)]
+    );
+
+    // 1b. When owned `EncapCfg` IS explicitly expected (`take_owned_cfg(base.|)`), `clone` is NOT
+    //     demoted below unrelated methods.
+    let owned_off = byte_of_sub(lib_src, "take_owned_cfg(base.clone())", "clone");
+    let owned_masked = format!(
+        "{}{}",
+        &lib_src[..owned_off as usize],
+        &lib_src[owned_off as usize + "clone".len()..]
+    );
+    let mut ov_owned = rsym_resolve::DirtyOverlay::new();
+    ov_owned.insert(
+        eng.parse_overlay_file(&lib_rs, Arc::from(owned_masked.as_str()))
+            .unwrap(),
+    );
+    let comp_owned = eng
+        .complete_with_overlay_cancel(
+            &lib_rs,
+            owned_off,
+            Some(&owned_masked),
+            Some(&ov_owned),
+            32,
+            None,
+        )
+        .unwrap();
+    let owned_top5: Vec<&str> = comp_owned
+        .items
+        .iter()
+        .take(5)
+        .map(|c| c.label.as_str())
+        .collect();
+    assert!(
+        owned_top5.contains(&"clone"),
+        "explicit owned expected type must allow `clone` in top5: {owned_top5:?}"
+    );
+
+    // 2. Generic impl container isolation (`impl Boxed<u32>::ping` vs `impl Boxed<String>::ping`)
+    //    under dirty overlay.
+    let dirty_lib = format!("{lib_src}\n// dirty comment\n");
+    let mut ov_box = rsym_resolve::DirtyOverlay::new();
+    ov_box.insert(
+        eng.parse_overlay_file(&lib_rs, Arc::from(dirty_lib.as_str()))
+            .unwrap(),
+    );
+    let ping_u32_off = byte_of_sub(&dirty_lib, "pub fn ping(&self) -> u32", "ping");
+    let refs_u32 = eng
+        .find_refs_with_overlay(&lib_rs, ping_u32_off, Some(&dirty_lib), Some(&ov_box), 0)
+        .unwrap();
+    let call_a_line = dirty_lib[..byte_of_sub(&dirty_lib, "let _ = a.ping();", "ping") as usize]
+        .lines()
+        .count() as u32;
+    let call_b_line = dirty_lib[..byte_of_sub(&dirty_lib, "let _ = b.ping();", "ping") as usize]
+        .lines()
+        .count() as u32;
+    assert!(
+        refs_u32.hits.iter().any(|h| h.line == call_a_line),
+        "must find a.ping() for Boxed<u32>::ping: {:?}",
+        refs_u32.hits
+    );
+    assert!(
+        !refs_u32.hits.iter().any(|h| h.line == call_b_line),
+        "must NOT match b.ping() (Boxed<String>::ping) for Boxed<u32>::ping: {:?}",
+        refs_u32.hits
+    );
+
+    // 3. Attributed tuple struct `#[derive(Copy, Clone)] pub struct TupleKey<'a>(...)` derives
+    //    `type Value = Val<'a>;` AND RPITIT `Wrap<impl IntoIterator<Item = u32>>` refines cleanly.
+    let tk_off = byte_of_sub(lib_src, "impl<'a> UnifyKey for TupleKey<'a> {}", "{") + 1;
+    let tk_acts = eng.structural_code_actions_at_offset(&lib_rs, tk_off, None, None);
+    let tk_txt = &tk_acts
+        .iter()
+        .find(|a| a.title == "Implement missing members")
+        .expect("must offer Implement missing members for TupleKey")
+        .edits[0]
+        .new_text;
+    assert!(
+        tk_txt.contains("type Value = Val<'a>;"),
+        "attributed tuple struct with PhantomData<Val<'a>> must derive Val<'a>: {tk_txt}"
+    );
+    let rpit_off = byte_of_sub(lib_src, "impl FieldSource for MySource {}", "{") + 1;
+    let rpit_acts = eng.structural_code_actions_at_offset(&lib_rs, rpit_off, None, None);
+    let rpit_txt = &rpit_acts
+        .iter()
+        .find(|a| a.title == "Implement missing members")
+        .expect("must offer Implement missing members for FieldSource")
+        .edits[0]
+        .new_text;
+    assert!(
+        rpit_txt.contains("Wrap<core::iter::Empty<u32>>"),
+        "RPITIT impl IntoIterator<Item = u32> must refine to core::iter::Empty<u32>: {rpit_txt}"
+    );
+
+    // 4. Iterator `.collect::<Vec<_>>()` and `.collect()?` backward expected-type propagation
+    //    must flow `Tag` directly into `x.into()` inside both closures!
+    for needle in [
+        "xs.iter().copied().map(|x| x.into()).collect::<Vec<_>>()",
+        "xs.iter().copied().map(|x| Ok(x.into())).collect()?",
+    ] {
+        let hov = eng
+            .hover_at_offset(&lib_rs, byte_of_sub(lib_src, needle, "into"), None)
+            .unwrap()
+            .expect("expected hover on x.into() inside collect closure");
+        assert_eq!(
+            hov.instantiated_type.as_deref(),
+            Some("fn() -> Tag"),
+            "collect backprop must propagate `Tag` into `{needle}`: {hov:?}"
+        );
+    }
+
+    // 5. Rename BLAKE3 disk verification:
+    //    (a) Rewriting `cfg_mod.rs` with IDENTICAL bytes (bumping mtime!) MUST NOT falsely refuse!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&cfg_rs, cfg_src).unwrap();
+    let rn_same_bytes = eng
+        .workspace_rename_checked_with_overlay(
+            &cfg_rs,
+            byte_of_sub(cfg_src, "pub fn eval_partial", "eval_partial"),
+            "eval_partial_v2",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            rn_same_bytes,
+            rsym_resolve::WorkspaceRenameOutcome::Edits(_)
+        ),
+        "touching a file with identical bytes (mtime-only bump) must NOT falsely refuse rename: {rn_same_bytes:?}"
+    );
+
+    //    (b) Rewriting `cfg_mod.rs` with same-length DIFFERENT bytes MUST refuse via BLAKE3!
+    let mutated_cfg = cfg_src.replace("secret: u32", "hidden: u32");
+    assert_eq!(mutated_cfg.len(), cfg_src.len());
+    fs::write(&cfg_rs, &mutated_cfg).unwrap();
+    let rn_mutated = eng
+        .workspace_rename_checked_with_overlay(
+            &cfg_rs,
+            byte_of_sub(cfg_src, "pub fn eval_partial", "eval_partial"),
+            "eval_partial_v2",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(rn_mutated, rsym_resolve::WorkspaceRenameOutcome::Refused(_)),
+        "same-length content edit must refuse cross-file rename via BLAKE3: {rn_mutated:?}"
+    );
+
+    //    (c) Restoring identical bytes then deleting `world.ridx` MUST fail closed!
+    fs::write(&cfg_rs, cfg_src).unwrap();
+    fs::remove_file(&world_path).unwrap();
+    let rn_deleted_world = eng
+        .workspace_rename_checked_with_overlay(
+            &cfg_rs,
+            byte_of_sub(cfg_src, "pub fn eval_partial", "eval_partial"),
+            "eval_partial_v2",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            rn_deleted_world,
+            rsym_resolve::WorkspaceRenameOutcome::Refused(_)
+        ),
+        "deleting world.ridx on disk must fail closed on cross-file rename: {rn_deleted_world:?}"
+    );
+}

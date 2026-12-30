@@ -99,6 +99,9 @@ impl NavEngine {
         target_id: Option<GlobalDefId>,
         overlay: Option<&DirtyOverlay>,
     ) -> ReceiverVerify {
+        if t2.uncertain_norm_offsets.contains(&byte_off) {
+            return ReceiverVerify::Unresolved;
+        }
         if ctx == "method_call" {
             let Some((recv_ty, hit_opt)) = t2.method_calls.get(&byte_off) else {
                 return ReceiverVerify::Unresolved;
@@ -109,31 +112,8 @@ impl NavEngine {
                 if hit.ambiguous_defs.len() >= 2 {
                     return ReceiverVerify::Unresolved;
                 }
-                if hit.method_def == tid {
+                if self.def_matches_target(hit.method_def, tid, overlay) {
                     return ReceiverVerify::Matched;
-                }
-                // Match live `DirtyOverlay` def against corresponding indexed shard def (same crate/kind/name/parent)!
-                if (is_overlay_def(hit.method_def.local_def) || is_overlay_def(tid.local_def))
-                    && hit.method_def.crate_id == tid.crate_id
-                    && let (Some(hi), Some(ti)) = (
-                        self.resolver.def_info(hit.method_def, overlay),
-                        self.resolver.def_info(tid, overlay),
-                    )
-                    && hi.kind == ti.kind
-                    && strip_raw_ident(&hi.name) == strip_raw_ident(&ti.name)
-                {
-                    let same_parent = match (hi.parent_def, ti.parent_def) {
-                        (Some(hp), Some(tp)) => {
-                            let hpi = self.resolver.def_info(hp, overlay);
-                            let tpi = self.resolver.def_info(tp, overlay);
-                            hpi.map(|x| x.name) == tpi.map(|x| x.name)
-                        }
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if same_parent {
-                        return ReceiverVerify::Matched;
-                    }
                 }
                 // Trait method match:
                 // - If target is `trait T { fn m }`, match BOTH `T::m` (dyn/generic) AND any `impl T for X { fn m }`.
@@ -141,14 +121,16 @@ impl NavEngine {
                 //   dispatch to `Cat::m` — NEVER claim unresolved `dyn T` / generic `T::m` calls!
                 if meta.is_trait_method && meta.target_is_trait_decl {
                     if let Some(t_tr) = meta.target_trait_def
-                        && hit.trait_def == Some(t_tr)
+                        && hit
+                            .trait_def
+                            .is_some_and(|ht| self.def_matches_target(ht, t_tr, overlay))
                     {
                         return ReceiverVerify::Matched;
                     }
                     if let Some(mapped) = self
                         .resolver
                         .resolve_trait_item_for_impl_item(hit.method_def, overlay)
-                        && mapped == tid
+                        && self.def_matches_target(mapped, tid, overlay)
                     {
                         return ReceiverVerify::Matched;
                     }
@@ -157,9 +139,9 @@ impl NavEngine {
                 return ReceiverVerify::Mismatched;
             }
             // Receiver type was inferred but `probe_method` returned `None`:
-            // - If receiver type is unknown (`_`) or an un-normalized associated-type projection
-            //   (`Self::Item`, `T::Output`, `Fut::Output`, `GenericArgs::Item`), mark `Unresolved`
-            //   (NEVER silently drop as `Mismatched`!).
+            // - If receiver type is unknown (`_`), `Self`, a single-uppercase generic param (`T`),
+            //   or an un-normalized associated-type projection (`Self::Item`, `T::Output`), mark
+            //   `Unresolved` (NEVER silently claim `Matched` without positive semantic proof!).
             // - If receiver type is a KNOWN different concrete type, mark `Mismatched`.
             let peeled = recv_ty.peel_smart_ptr();
             let rhead_opt = peeled.head_name();
@@ -172,19 +154,32 @@ impl NavEngine {
             if rhead_opt.is_none_or(|h| h.is_empty() || h == "_") || is_unnormalized_assoc {
                 return ReceiverVerify::Unresolved;
             }
-            if meta.is_inherent_assoc
-                && let Some(rhead) = rhead_opt
-                && rhead != "Self"
-                && rhead != meta.qual
-                && !(rhead.len() == 1 && rhead.chars().all(|c| c.is_ascii_uppercase()))
-            {
+            let rhead = rhead_opt.unwrap();
+            let is_single_upper_generic =
+                rhead.len() == 1 && rhead.chars().all(|c| c.is_ascii_uppercase());
+            if rhead == "Self" || is_single_upper_generic {
+                return ReceiverVerify::Unresolved;
+            }
+            if meta.is_inherent_assoc && rhead != meta.qual {
                 return ReceiverVerify::Mismatched;
             }
             if (meta.is_inherent_assoc || (meta.is_trait_method && !meta.target_is_trait_decl))
                 && !meta.qual.is_empty()
-                && rhead_opt == Some(meta.qual.as_str())
+                && rhead == meta.qual
             {
-                return ReceiverVerify::Matched;
+                return match self
+                    .verify_receiver_origin_against_target(peeled, meta, target_id, overlay)
+                {
+                    ReceiverVerify::Mismatched => ReceiverVerify::Mismatched,
+                    ReceiverVerify::Matched => ReceiverVerify::Matched,
+                    ReceiverVerify::Unresolved => {
+                        if target_id.is_some() {
+                            ReceiverVerify::Unresolved
+                        } else {
+                            ReceiverVerify::Matched
+                        }
+                    }
+                };
             }
             return ReceiverVerify::Unresolved;
         }
@@ -194,29 +189,8 @@ impl NavEngine {
                 return ReceiverVerify::Unresolved;
             };
             if let (Some(fdef), Some(tid)) = (field_def_opt, target_id) {
-                if *fdef == tid {
+                if self.def_matches_target(*fdef, tid, overlay) {
                     return ReceiverVerify::Matched;
-                }
-                if (is_overlay_def(fdef.local_def) || is_overlay_def(tid.local_def))
-                    && fdef.crate_id == tid.crate_id
-                    && let (Some(fi), Some(ti)) = (
-                        self.resolver.def_info(*fdef, overlay),
-                        self.resolver.def_info(tid, overlay),
-                    )
-                    && fi.kind == ti.kind
-                    && strip_raw_ident(&fi.name) == strip_raw_ident(&ti.name)
-                {
-                    let same_parent = match (fi.parent_def, ti.parent_def) {
-                        (Some(fp), Some(tp)) => {
-                            self.resolver.def_info(fp, overlay).map(|x| x.name)
-                                == self.resolver.def_info(tp, overlay).map(|x| x.name)
-                        }
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if same_parent {
-                        return ReceiverVerify::Matched;
-                    }
                 }
                 return ReceiverVerify::Mismatched;
             }
@@ -231,17 +205,79 @@ impl NavEngine {
             if rhead_opt.is_none_or(|h| h.is_empty() || h == "_") || is_unnormalized_assoc {
                 return ReceiverVerify::Unresolved;
             }
-            if let Some(rhead) = rhead_opt
-                && rhead != "Self"
-                && rhead != meta.qual
-                && !(rhead.len() == 1 && rhead.chars().all(|c| c.is_ascii_uppercase()))
-            {
+            let rhead = rhead_opt.unwrap();
+            let is_single_upper_generic =
+                rhead.len() == 1 && rhead.chars().all(|c| c.is_ascii_uppercase());
+            // Require positive semantic proof (`field_def_opt == Some(...)` or verified owner origin)
+            // for `Self`, generic receivers, and unproved concrete-name receivers — never blindly
+            // fall through to `Matched`!
+            if rhead == "Self" || is_single_upper_generic || meta.qual.is_empty() {
+                return ReceiverVerify::Unresolved;
+            }
+            if rhead != meta.qual {
                 return ReceiverVerify::Mismatched;
             }
-            return ReceiverVerify::Matched;
+            return match self
+                .verify_receiver_origin_against_target(peeled, meta, target_id, overlay)
+            {
+                ReceiverVerify::Mismatched => ReceiverVerify::Mismatched,
+                ReceiverVerify::Matched => ReceiverVerify::Matched,
+                ReceiverVerify::Unresolved => {
+                    if target_id.is_some() {
+                        ReceiverVerify::Unresolved
+                    } else {
+                        ReceiverVerify::Matched
+                    }
+                }
+            };
         }
 
         ReceiverVerify::Matched
+    }
+
+    /// Check whether a concrete receiver `TypeExpr` resolves to the target owner type
+    /// (`Matched`), resolves to a different concrete type (`Mismatched`, e.g. `b::State` vs
+    /// `a::State`), or lacks positive origin provenance (`Unresolved`, e.g. local `struct State`
+    /// or multi-letter generic param `State`).
+    fn verify_receiver_origin_against_target(
+        &self,
+        peeled: &TypeExpr,
+        meta: &RefMeta,
+        target_id: Option<GlobalDefId>,
+        overlay: Option<&DirtyOverlay>,
+    ) -> ReceiverVerify {
+        let Some((rcid, rmod)) = peeled.origin else {
+            return ReceiverVerify::Unresolved;
+        };
+        let target_owner = meta
+            .target_self_type_def
+            .or(meta.target_parent_def)
+            .or_else(|| {
+                target_id
+                    .and_then(|tid| self.resolver.def_info(tid, overlay))
+                    .and_then(|ti| ti.parent_def)
+            });
+        let Some(owner_gid) = target_owner else {
+            return ReceiverVerify::Unresolved;
+        };
+        let owner_unwrapped = self
+            .resolver
+            .unwrap_type_alias_with_overlay(owner_gid, 0, overlay);
+        let resolved =
+            self.resolver
+                .resolve_type_expr_with_overlay(rcid, rmod, &[], None, peeled, 0, overlay);
+        if resolved.is_empty() {
+            return ReceiverVerify::Unresolved;
+        }
+        if resolved.iter().any(|&d| {
+            let u = self.resolver.unwrap_type_alias_with_overlay(d, 0, overlay);
+            self.def_matches_target(d, owner_gid, overlay)
+                || self.def_matches_target(u, owner_unwrapped, overlay)
+        }) {
+            ReceiverVerify::Matched
+        } else {
+            ReceiverVerify::Mismatched
+        }
     }
 
     pub(super) fn overlay_file_visible_to_target(&self, of: &OverlayFile, meta: &RefMeta) -> bool {
@@ -347,39 +383,242 @@ impl NavEngine {
             .map(|i| i as u16)
     }
 
+    /// Strict owner-identity match between two `GlobalDefId`s, bridging a live `DirtyOverlay`
+    /// definition and its corresponding indexed shard definition ONLY when:
+    /// - exactly one side is an overlay def (two distinct overlay defs or two distinct shard defs
+    ///   are strictly separate definitions),
+    /// - `(crate_id, kind, name)` match,
+    /// - canonical owning module paths (`crate::a` vs `crate::b`) match,
+    /// - source file provenance matches, and
+    /// - the full non-module parent container chain (including impl self-type / trait identity
+    ///   provenance) matches.
     pub(super) fn def_matches_target(
         &self,
         candidate: GlobalDefId,
         target: GlobalDefId,
         overlay: Option<&DirtyOverlay>,
     ) -> bool {
+        self.def_matches_target_inner(candidate, target, overlay, 0)
+    }
+
+    fn def_matches_target_inner(
+        &self,
+        candidate: GlobalDefId,
+        target: GlobalDefId,
+        overlay: Option<&DirtyOverlay>,
+        depth: u8,
+    ) -> bool {
         if candidate == target {
             return true;
         }
-        if (is_overlay_def(candidate.local_def) || is_overlay_def(target.local_def))
-            && candidate.crate_id == target.crate_id
-            && let (Some(ci), Some(ti)) = (
-                self.resolver.def_info(candidate, overlay),
-                self.resolver.def_info(target, overlay),
-            )
-            && ci.kind == ti.kind
-            && strip_raw_ident(&ci.name) == strip_raw_ident(&ti.name)
-        {
-            return match (ci.parent_def, ti.parent_def) {
-                (Some(cp), Some(tp)) => {
-                    self.resolver
-                        .def_info(cp, overlay)
-                        .map(|x| strip_raw_ident(&x.name).to_owned())
-                        == self
-                            .resolver
-                            .def_info(tp, overlay)
-                            .map(|x| strip_raw_ident(&x.name).to_owned())
-                }
-                (None, None) => true,
-                _ => false,
-            };
+        if depth >= 4 || candidate.crate_id != target.crate_id {
+            return false;
         }
-        false
+        let cand_is_ov = is_overlay_def(candidate.local_def);
+        let targ_is_ov = is_overlay_def(target.local_def);
+        if !(cand_is_ov ^ targ_is_ov) {
+            return false;
+        }
+        let (ov_id, sh_id) = if cand_is_ov {
+            (candidate, target)
+        } else {
+            (target, candidate)
+        };
+        let (Some(ci), Some(ti)) = (
+            self.resolver.def_info(candidate, overlay),
+            self.resolver.def_info(target, overlay),
+        ) else {
+            return false;
+        };
+        if ci.kind != ti.kind || strip_raw_ident(&ci.name) != strip_raw_ident(&ti.name) {
+            return false;
+        }
+        let (Some(cmod), Some(tmod)) = (
+            self.resolver.def_module_path(candidate, overlay),
+            self.resolver.def_module_path(target, overlay),
+        ) else {
+            return false;
+        };
+        if cmod != tmod {
+            return false;
+        }
+        if !self
+            .resolver
+            .def_file_provenance_matches(ov_id, sh_id, overlay)
+        {
+            return false;
+        }
+        let collect_containers = |mut cur: Option<GlobalDefId>| {
+            let mut out = Vec::new();
+            let mut hops = 0u8;
+            while let Some(pid) = cur
+                && hops < 16
+            {
+                let Some(pinfo) = self.resolver.def_info(pid, overlay) else {
+                    break;
+                };
+                if pinfo.kind == DefKind::Module {
+                    break;
+                }
+                let next = pinfo.parent_def;
+                out.push((pid, pinfo));
+                cur = next;
+                hops += 1;
+            }
+            out
+        };
+        let c_chain = collect_containers(ci.parent_def);
+        let t_chain = collect_containers(ti.parent_def);
+        if c_chain.len() != t_chain.len() {
+            return false;
+        }
+        for ((cp_gid, cp_info), (tp_gid, tp_info)) in c_chain.iter().zip(t_chain.iter()) {
+            if cp_info.kind != tp_info.kind
+                || strip_raw_ident(&cp_info.name) != strip_raw_ident(&tp_info.name)
+            {
+                return false;
+            }
+            if cp_info.kind == DefKind::Impl
+                && !self.impl_container_provenance_matches(
+                    *cp_gid,
+                    cp_info,
+                    *tp_gid,
+                    tp_info,
+                    overlay,
+                    depth + 1,
+                )
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn impl_container_provenance_matches(
+        &self,
+        cp_gid: GlobalDefId,
+        cp_info: &crate::resolver::DefSummary,
+        tp_gid: GlobalDefId,
+        tp_info: &crate::resolver::DefSummary,
+        overlay: Option<&DirtyOverlay>,
+        depth: u8,
+    ) -> bool {
+        let ch = parse_impl_header(&cp_info.signature);
+        let th = parse_impl_header(&tp_info.signature);
+        if ch.trait_head.as_deref().map(strip_raw_ident)
+            != th.trait_head.as_deref().map(strip_raw_ident)
+            || strip_raw_ident(&ch.self_type_head) != strip_raw_ident(&th.self_type_head)
+        {
+            return false;
+        }
+        let cp_full = parse_full_impl(&cp_info.signature);
+        let tp_full = parse_full_impl(&tp_info.signature);
+        let inline_for = |gid: GlobalDefId| -> Vec<String> {
+            if is_overlay_def(gid.local_def) {
+                overlay
+                    .and_then(|ov| ov.get_def(gid))
+                    .map(|(_, od)| od.inline_mod_path.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        let c_inline = inline_for(cp_gid);
+        let t_inline = inline_for(tp_gid);
+        if let (Some(cs), Some(ts)) = (&cp_full.self_ty, &tp_full.self_ty) {
+            // Wrapper shape (`&Foo` vs `&mut Foo` vs `[Foo]` vs `(A, B)`) and generic args
+            // (`impl Boxed<u32>` vs `impl Boxed<String>`) must match!
+            if cs.is_ref != ts.is_ref
+                || cs.is_mut_ref != ts.is_mut_ref
+                || cs.is_raw_ptr != ts.is_raw_ptr
+                || cs.is_slice() != ts.is_slice()
+                || cs.is_array != ts.is_array
+                || cs.is_tuple() != ts.is_tuple()
+                || cs.args.len() != ts.args.len()
+                || cs
+                    .args
+                    .iter()
+                    .zip(ts.args.iter())
+                    .any(|(ca, ta)| ca.display_string() != ta.display_string())
+            {
+                return false;
+            }
+            let c_res = self.resolver.resolve_type_expr_with_overlay(
+                cp_gid.crate_id,
+                cp_info.owner_mod,
+                &c_inline,
+                None,
+                cs,
+                0,
+                overlay,
+            );
+            let t_res = self.resolver.resolve_type_expr_with_overlay(
+                tp_gid.crate_id,
+                tp_info.owner_mod,
+                &t_inline,
+                None,
+                ts,
+                0,
+                overlay,
+            );
+            if !c_res.is_empty() && !t_res.is_empty() {
+                let self_overlap = c_res.iter().any(|&cd| {
+                    let cu = self.resolver.unwrap_type_alias_with_overlay(cd, 0, overlay);
+                    t_res.iter().any(|&td| {
+                        let tu = self.resolver.unwrap_type_alias_with_overlay(td, 0, overlay);
+                        self.def_matches_target_inner(cd, td, overlay, depth)
+                            || self.def_matches_target_inner(cu, tu, overlay, depth)
+                    })
+                });
+                if !self_overlap {
+                    return false;
+                }
+            } else if cs.display_string() != ts.display_string() {
+                return false;
+            }
+        }
+        if let (Some(ct), Some(tt)) = (&cp_full.trait_ty, &tp_full.trait_ty) {
+            if ct.args.len() != tt.args.len()
+                || ct
+                    .args
+                    .iter()
+                    .zip(tt.args.iter())
+                    .any(|(ca, ta)| ca.display_string() != ta.display_string())
+            {
+                return false;
+            }
+            let c_res = self.resolver.resolve_type_expr_with_overlay(
+                cp_gid.crate_id,
+                cp_info.owner_mod,
+                &c_inline,
+                None,
+                ct,
+                0,
+                overlay,
+            );
+            let t_res = self.resolver.resolve_type_expr_with_overlay(
+                tp_gid.crate_id,
+                tp_info.owner_mod,
+                &t_inline,
+                None,
+                tt,
+                0,
+                overlay,
+            );
+            if !c_res.is_empty() && !t_res.is_empty() {
+                let tr_overlap = c_res.iter().any(|&cd| {
+                    t_res
+                        .iter()
+                        .any(|&td| self.def_matches_target_inner(cd, td, overlay, depth))
+                });
+                if !tr_overlap {
+                    return false;
+                }
+            } else if ct.display_string() != tt.display_string() {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn trait_def_matches(

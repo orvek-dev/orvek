@@ -12,6 +12,7 @@ pub(crate) use highlights::{
 };
 pub use highlights::{
     collect_impl_self_ty_refs_at_cursor, collect_impl_self_ty_tokens_for_header_hit,
+    collect_impl_self_ty_tokens_for_header_hits,
 };
 pub use scan::{
     find_def_name_byte_span, find_fn_param_name_byte_span, find_impl_self_ty_byte_span,

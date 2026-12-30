@@ -1,6 +1,7 @@
 //! Lazy `Tier2Session` bridging `Resolver`/`DirtyOverlay` <-> ephemeral `rsym_ty::SolverWorld`
 //! and `ra-ap-rustc_next_trait_solver` trait/projection goals.
 
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -308,6 +309,22 @@ pub(super) enum SameCrateMacroShape {
 pub(super) type TraitAssocBoundsEntry =
     ((u16, u32), Vec<(String, Vec<crate::sig::ParsedTraitBound>)>);
 
+/// Certainty propagated from `ra-ap-rustc_next_trait_solver` deep alias normalization.
+/// Display/ranking may still use a partially normalized `Maybe` type, while strict reference
+/// verification & rename require `Yes`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NormCertainty {
+    Yes,
+    Maybe,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NormalizedAssocTy {
+    pub(crate) ty: TypeExpr,
+    pub(crate) world_ty: Option<WorldTy>,
+    pub(crate) certainty: NormCertainty,
+}
+
 pub(crate) struct Tier2Session<'r> {
     pub(super) resolver: &'r Resolver,
     pub(super) overlay: Option<&'r DirtyOverlay>,
@@ -405,6 +422,9 @@ pub(crate) struct Tier2Session<'r> {
     pub(super) sized_trait: TyDefId,
     /// True iff a genuine `SHARD_KIND_SYSROOT` `core` crate is indexed in this world.
     pub(super) has_sysroot_core: bool,
+    /// Set whenever deep alias normalization returns `Certainty::Maybe` (or fails to deeply
+    /// normalize) so strict callers (`refs/verify`, `rename`) know the partial type is not `Yes`.
+    pub(super) had_uncertain_norm: Cell<bool>,
 }
 
 static SOLVER_PANIC_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -488,7 +508,18 @@ impl<'r> Tier2Session<'r> {
             active_lower_aliases: Vec::new(),
             sized_trait,
             has_sysroot_core,
+            had_uncertain_norm: Cell::new(false),
         }
+    }
+
+    #[inline]
+    pub(crate) fn had_uncertain_norm(&self) -> bool {
+        self.had_uncertain_norm.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_uncertain_norm(&self, val: bool) {
+        self.had_uncertain_norm.set(val);
     }
 
     /// Execute an ephemeral solver query inside a fresh `QueryArena`.

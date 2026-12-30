@@ -30,7 +30,9 @@ mod type_pos;
 pub(crate) use context::detect_line_ending;
 pub use context::{format_qualified_path_insert, ident_span_at};
 pub(crate) use rank::{match_dot_member_rank, prefix_matches};
-pub(crate) use record::{detect_record_context_anywhere, detect_record_field_context};
+pub(crate) use record::{
+    classify_record_brace_is_pattern, detect_record_context_anywhere, detect_record_field_context,
+};
 pub(crate) use snippet::{
     completion_detail_and_snippet, completion_detail_and_snippet_with_cfg,
     filter_active_fn_sig_params, strip_leading_rust_attrs,
@@ -962,8 +964,10 @@ impl NavEngine {
                 }
                 self.post_filter_and_rank_dot(
                     crate_id,
+                    file_id,
                     from_mod,
                     &inline_path,
+                    enclosing_item,
                     &resolved_path,
                     eff_src,
                     eff_dot_byte,

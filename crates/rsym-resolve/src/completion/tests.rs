@@ -816,3 +816,70 @@ fn utf8_multibyte_boundaries_never_panic_in_context_and_record_scanners() {
         0
     ));
 }
+
+#[test]
+fn record_pattern_classifier_and_call_arg_paren_scanner_handle_adversarial_contexts() {
+    // Nested patterns MUST classify as `is_pattern == true`.
+    for pat_case in [
+        "fn f(v: Option<Foo>) { match v { Some(Foo { a,  }) => {}, _ => {} } }",
+        "fn f(v: (Foo, u32)) { match v { (Foo { a,  }, b) => {}, } }",
+        "fn f(v: (Foo, u32)) { match v { (Foo { a,  }, ..) => {}, } }",
+    ] {
+        let pos = pat_case.find("a,  ").unwrap() + 3;
+        let ctx = super::detect_record_field_context(pat_case, pos)
+            .unwrap_or_else(|| panic!("expected record context for `{pat_case}`"));
+        assert!(
+            ctx.is_pattern,
+            "nested record pattern must be classified as pattern: `{pat_case}`"
+        );
+    }
+
+    // Struct literal expressions inside match arm RHS / calls / comparisons MUST NOT be
+    // misclassified as patterns!
+    for expr_case in [
+        "fn f(x: u32) -> Option<Foo> { match x { 0 => Some(Foo { a: 1,  }), _ => None } }",
+        "fn f() { foo(Bar { a: 1,  })\nlet x = 2; }",
+        "fn f() { let _ = foo(Bar { a: 1,  }) != other; }",
+        "fn f() { let _ = Some(Foo { a: 1,  }).unwrap(); }",
+    ] {
+        let pos = expr_case.find("1,  ").unwrap() + 3;
+        let ctx = super::detect_record_field_context(expr_case, pos)
+            .unwrap_or_else(|| panic!("expected record context for `{expr_case}`"));
+        assert!(
+            !ctx.is_pattern,
+            "struct literal expression must NOT be misclassified as pattern: `{expr_case}`"
+        );
+    }
+
+    // Unclosed call-arg paren scanner must NOT let binary `>` or closure `->` swallow commas!
+    let cmp_src = "fn f(a: u32, b: u32, c: u32) { take(a, b > c, ";
+    let cur = cmp_src.len() as u32;
+    let tree = crate::syntax_tree::SyntaxTree::build_for_offset(cmp_src, cur);
+    let site = super::analyze_site_context(&tree, cmp_src, cur, cur, false, false);
+    assert_eq!(
+        site.enclosing_call_arg.as_ref().map(|c| c.arg_idx),
+        Some(2),
+        "binary `>` must not swallow earlier commas in unclosed call arg list"
+    );
+
+    let clo_src = "fn f(a: u32) { take(a, |x: u32| -> u32 { x }, ";
+    let cur2 = clo_src.len() as u32;
+    let tree2 = crate::syntax_tree::SyntaxTree::build_for_offset(clo_src, cur2);
+    let site2 = super::analyze_site_context(&tree2, clo_src, cur2, cur2, false, false);
+    assert_eq!(
+        site2.enclosing_call_arg.as_ref().map(|c| c.arg_idx),
+        Some(2),
+        "closure `->` arrow must not swallow earlier commas in unclosed call arg list"
+    );
+
+    // Receiver of chained method call inside `let b: bool = obj.|.is_empty()` must NOT inherit `bool`!
+    let chain_src = "fn f(obj: S) { let b: bool = obj.foo.is_empty(); }";
+    let off = chain_src.find("foo").unwrap() as u32;
+    let tree3 = crate::syntax_tree::SyntaxTree::build_for_offset(chain_src, off);
+    let site3 = super::analyze_site_context(&tree3, chain_src, off, off + 3, false, true);
+    assert!(
+        site3.expected_ty.is_none(),
+        "receiver of `.is_empty()` must not inherit outer `bool` expected type: {:?}",
+        site3.expected_ty
+    );
+}

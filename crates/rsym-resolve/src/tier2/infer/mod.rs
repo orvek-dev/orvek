@@ -1,6 +1,8 @@
 //! Single-function bidirectional local type inference (`FnInferCtx`):
 //! scopes, patterns, statements, blocks, paths, `.await`, indexing, fields, records, binops.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ra_ap_rustc_ast_ir::UintTy;
 use rsym_parser::SyntaxKind;
 use rsym_store::DefKind;
@@ -26,9 +28,10 @@ mod exprs;
 mod macros_and_fmt;
 
 pub(super) use macros_and_fmt::{
-    CLOSURE_PARAM_PLACEHOLDER_PREFIX, branch_type_rank, extract_simple_local_name,
-    format_fn_item_binding, format_type_replacing_wildcards, format_type_with_wrappers,
-    format_wrapper_prefix, inlay_type_path, merge_branch_ty, type_expr_mentions_param,
+    CLOSURE_PARAM_PLACEHOLDER_PREFIX, branch_type_rank, expected_collect_item_type,
+    extract_simple_local_name, format_fn_item_binding, format_type_replacing_wildcards,
+    format_type_with_wrappers, format_wrapper_prefix, inlay_type_path, is_expected_sentinel,
+    merge_branch_ty, type_expr_mentions_param, unwrap_iter_item_expected, wrap_iter_item_expected,
     wrap_unwrap_expected,
 };
 use macros_and_fmt::{
@@ -57,6 +60,11 @@ pub(super) const NONE_ELEM_PLACEHOLDER: &str = "__RsymNoneElem";
 /// `Result<T, E>` / `Option<T>` producers (e.g. `serde_json::from_str(&s).expect(...)`) unify `T`.
 /// Never stored into `expr_types` or `tok_locals`.
 pub(super) const UNWRAP_EXPECTED_SENTINEL: &str = "__RsymUnwrapExpected";
+
+/// Internal expected-type wrapper propagated backward from `.collect()` (e.g. `Vec<T>`,
+/// `Result<Vec<T>, E>`) through iterator adapters into `.map`/`.filter_map`/`.flat_map` closures.
+/// Never stored into `expr_types` or `tok_locals`.
+pub(super) const ITER_ITEM_EXPECTED_SENTINEL: &str = "__RsymIterItemExpected";
 
 pub(super) type LocalVariantInfo = (String, Vec<TypeExpr>, Vec<(String, TypeExpr)>);
 
@@ -200,6 +208,22 @@ pub(super) struct FnInferCtx<'a, 'r> {
     /// Per-function read-only telemetry counters for `rsym stats`.
     pub(super) method_probe_count: u64,
     pub(super) field_probe_count: u64,
+    /// Optional cooperative cancellation token checked inside statement/expression inference.
+    pub(super) cancel: Option<&'a AtomicBool>,
+    /// Bounded inference step counter & budget (`u32::MAX` for exact F12/Hover/Refs/Rename;
+    /// bounded for viewport inlay hints so one huge generic fn never monopolizes the worker).
+    pub(super) infer_steps: u32,
+    pub(super) infer_step_budget: u32,
+    /// Bounded per-function method+field probe budget (`u64::MAX` for exact queries).
+    pub(super) probe_budget: u64,
+    /// Method/field byte offsets whose receiver or proof relied on `Certainty::Maybe` deep
+    /// normalization (still usable for display/ranking, rejected by strict rename/refs verify).
+    pub(super) uncertain_norm_offsets: FxHashSet<u32>,
+    /// Expression nodes whose inferred type passed through an uncertain deep normalization.
+    pub(super) uncertain_expr_nodes: FxHashSet<u32>,
+    /// Local declaration byte offsets (`decl_start`) whose initializer passed through an
+    /// uncertain deep normalization (`let x = ambig(); x.foo()`).
+    pub(super) uncertain_local_decls: FxHashSet<u32>,
     /// Count of active locals in scope that still have unresolved generic placeholders.
     pub(super) unresolved_any_count: usize,
     /// Count of active unresolved locals overlapping `active_range` (requiring forward walk).
@@ -272,11 +296,45 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             seen_local_fns: FxHashSet::default(),
             method_probe_count: 0,
             field_probe_count: 0,
+            cancel: None,
+            infer_steps: 0,
+            infer_step_budget: u32::MAX,
+            probe_budget: u64::MAX,
+            uncertain_norm_offsets: FxHashSet::default(),
+            uncertain_expr_nodes: FxHashSet::default(),
+            uncertain_local_decls: FxHashSet::default(),
             unresolved_any_count: 0,
             unresolved_tracked_count: 0,
             backprop_extra_budget: 16,
             ephemeral_macro_depth: 0,
         }
+    }
+
+    /// Cooperative cancellation and per-function step budget guard checked during inference.
+    #[inline]
+    pub(super) fn should_stop_infer(&mut self) -> bool {
+        self.infer_steps = self.infer_steps.saturating_add(1);
+        if self.infer_steps > self.infer_step_budget {
+            return true;
+        }
+        if (self.infer_steps & 0xF) == 0 && self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn is_canceled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(super) fn probe_budget_exhausted(&self) -> bool {
+        self.probe_budget < u64::MAX
+            && self
+                .method_probe_count
+                .saturating_add(self.field_probe_count)
+                >= self.probe_budget
     }
 
     #[inline]

@@ -2681,10 +2681,12 @@ impl NavEngine {
             file_id,
             from_mod,
             inline_path,
+            enclosing_item,
             src,
             prefix_start,
             byte_offset,
             prefix,
+            in_use,
             allow_auto_import,
             allow_unstable,
             overlay,
@@ -3039,6 +3041,25 @@ impl NavEngine {
         let mut dedup_keys: FxHashSet<(String, Option<String>, String)> = FxHashSet::default();
         items
             .retain(|it| dedup_keys.insert((it.label.clone(), it.detail.clone(), it.kind.clone())));
+
+        // Stage-2 deterministic reranker on top 16 identifier candidates (using substituted
+        // call-arg/binding/return expected types, local types, and enclosing-fn recency).
+        self.rerank_ident_top_candidates_stage2(
+            crate_id,
+            file_id,
+            from_mod,
+            inline_path,
+            enclosing_item,
+            tree,
+            src,
+            prefix_start,
+            prefix,
+            in_use,
+            boost_traits,
+            site_ctx,
+            overlay,
+            &mut items,
+        );
 
         let effective_limit = if prefix.len() <= 1 {
             limit.max(256)

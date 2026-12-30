@@ -196,6 +196,23 @@ impl EphemeralLineCache {
         self.files.get(path).and_then(Option::as_ref)
     }
 
+    pub(crate) fn get_loaded_text(&self, path: &str) -> Option<Arc<str>> {
+        if let Some(Some((src, _))) = self.files.get(path) {
+            return Some(Arc::clone(src));
+        }
+        if !self.files.is_empty() {
+            let target_canon = rsym_store::canonicalize_clean(Path::new(path));
+            for (k, v) in &self.files {
+                if let Some((src, _)) = v
+                    && rsym_store::canonicalize_clean(Path::new(k)) == target_canon
+                {
+                    return Some(Arc::clone(src));
+                }
+            }
+        }
+        self.lookup_open_text(path)
+    }
+
     fn lookup_open_text(&self, path: &str) -> Option<Arc<str>> {
         let open = self.open_texts.as_ref()?;
         if open.is_empty() {
@@ -254,11 +271,14 @@ pub struct NavEngine {
     pub(crate) world: Arc<MmapWorld>,
     pub(crate) cache: Arc<ShardCache>,
     pub(crate) resolver: Resolver,
+    pub(crate) world_path: PathBuf,
+    pub(crate) world_sig: Option<(u64, u64, u32)>,
 }
 
 impl NavEngine {
     /// Open a merged `world.ridx` super-index for semantic navigation queries.
     pub fn open(world_path: &Path) -> io::Result<Self> {
+        let world_sig = rsym_store::world_file_sig(world_path);
         let world = Arc::new(MmapWorld::open(world_path)?);
         let cache = Arc::new(ShardCache::new(Arc::clone(&world)));
         let resolver = Resolver::new(Arc::clone(&cache));
@@ -266,7 +286,21 @@ impl NavEngine {
             world,
             cache,
             resolver,
+            world_path: world_path.to_path_buf(),
+            world_sig,
         })
+    }
+
+    /// Return `true` iff the on-disk `world.ridx` generation still matches the opened snapshot.
+    /// Fails closed (`false`) if `world.ridx` was replaced or removed on disk.
+    pub(crate) fn world_generation_unchanged(&self) -> bool {
+        let Some(orig_sig) = self.world_sig else {
+            return true;
+        };
+        match rsym_store::world_file_sig(&self.world_path) {
+            Some(cur_sig) => cur_sig == orig_sig,
+            None => false,
+        }
     }
 
     /// Return `true` if exact target/feature cfg metadata from `.rsym/plan.json` is attached.

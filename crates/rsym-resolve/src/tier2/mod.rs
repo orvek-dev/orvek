@@ -38,6 +38,11 @@ pub(super) const MAX_IMPLS_PER_TRAIT: usize = 256;
 pub(super) const MAX_DEREF_STEPS: usize = 10;
 pub(super) const MAX_LOAD_TRAIT_DEPTH: u8 = 3;
 pub(super) const MAX_VIEWPORT_INLAY_FNS: usize = 20;
+/// Bounded per-function inference node/step budget for viewport inlay hints so one huge generic
+/// function cannot monopolize the single semantic worker while large functions finish cleanly.
+pub(super) const MAX_VIEWPORT_FN_INFER_STEPS: u32 = 5_000;
+/// Bounded per-function method+field probe budget for viewport inlay hints.
+pub(super) const MAX_VIEWPORT_FN_PROBES: u64 = 280;
 
 // ============================================================================
 // Public Query Results
@@ -80,6 +85,9 @@ pub(crate) struct FnInferResult {
     pub method_calls: FxHashMap<u32, (TypeExpr, Option<MethodProbeHit>)>,
     /// All field accesses in this function: `field_name_byte_start -> (receiver_ty, resolved_field)`.
     pub field_accesses: FxHashMap<u32, (TypeExpr, Option<GlobalDefId>)>,
+    /// Method/field byte offsets whose receiver or proof depended on `Certainty::Maybe` deep
+    /// normalization (still usable for display/ranking, treated as `Unresolved` by strict refs/rename).
+    pub uncertain_norm_offsets: FxHashSet<u32>,
 }
 
 /// Complete read-only per-function Tier 2 snapshot produced by [`analyze_fn_for_stats`].
@@ -666,6 +674,7 @@ pub(crate) fn analyze_fn_in_tree_with_session_opts<'r>(
     }
 
     let call_substs = ctx.call_substs;
+    let uncertain_norm_offsets = ctx.uncertain_norm_offsets;
     let method_calls = ctx
         .method_hits
         .into_iter()
@@ -688,7 +697,62 @@ pub(crate) fn analyze_fn_in_tree_with_session_opts<'r>(
         call_substs,
         method_calls,
         field_accesses,
+        uncertain_norm_offsets,
     })
+}
+
+/// Fast, strictly budgeted single-method-call probe used by completion call-argument expected-type
+/// extraction (`x.bar(<cursor>)`). Skips giant functions (> 10 KiB) and bounds steps/probes so
+/// completion P95 stays fast (`<= 5–7 ms`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_fn_method_call_budgeted(
+    tree: &SyntaxTree,
+    resolver: &Resolver,
+    overlay: Option<&DirtyOverlay>,
+    scope: Tier2Scope<'_>,
+    method_tok_start: u32,
+    method_name: &str,
+) -> Option<(TypeExpr, MethodProbeHit)> {
+    let cursor_tok = tree.find_token_at(method_tok_start)?;
+    let fn_node = tree
+        .ancestors(tree.tokens[cursor_tok as usize].parent)
+        .into_iter()
+        .find(|&n| tree.nodes[n as usize].kind == SyntaxKind::FN)?;
+    let fn_len = tree.nodes[fn_node as usize]
+        .byte_end
+        .saturating_sub(tree.nodes[fn_node as usize].byte_start);
+    if fn_len > 10 * 1024 {
+        return None;
+    }
+    let mut session = Tier2Session::new(resolver, overlay);
+    session.pending_fn_local_uses = collect_fn_local_use_texts(tree, scope.src, fn_node);
+    collect_file_cfg_use_aliases(scope.src, &mut session.pending_fn_local_uses);
+    session.parsed_fn_local_uses = None;
+    session.resolved_fn_local_traits = None;
+    session.resolved_fn_local_items = None;
+    let param_env = build_fn_param_env(tree, fn_node, &mut session, scope);
+    let mut in_scope_traits = None;
+    let method_tok_end = method_tok_start.saturating_add(method_name.len() as u32);
+    let mut ctx = FnInferCtx::new(
+        tree,
+        &mut session,
+        scope,
+        param_env,
+        &mut in_scope_traits,
+        infer::FnInferOpts {
+            collect_inlays: false,
+            active_range: Some((method_tok_start, method_tok_end)),
+            cursor_tok_opt: Some((cursor_tok, method_tok_start)),
+        },
+    );
+    ctx.need_method_hits = true;
+    ctx.target_method_name = Some(method_name);
+    ctx.infer_step_budget = 800;
+    ctx.probe_budget = 24;
+    ctx.walk_fn(fn_node);
+    ctx.method_hits
+        .remove(&method_tok_start)
+        .and_then(|(rty, hit_opt, _)| hit_opt.map(|hit| (rty, hit)))
 }
 
 /// Infer the type of the tightest expression node matching `[range.0, range.1]` inside
@@ -1264,6 +1328,9 @@ pub(crate) fn collect_viewport_inlay_hints(
             },
         );
         ctx.collect_param_hints = include_param_names;
+        ctx.cancel = cancel;
+        ctx.infer_step_budget = MAX_VIEWPORT_FN_INFER_STEPS;
+        ctx.probe_budget = MAX_VIEWPORT_FN_PROBES;
         ctx.walk_fn(nid as u32);
         ctx.session.pending_fn_local_uses.clear();
         ctx.session.parsed_fn_local_uses = None;
@@ -1340,6 +1407,7 @@ pub(crate) fn complete_dot_members_in_tree(
         );
         ctx.stop_dot_byte = Some(dot_byte);
         ctx.need_method_hits = false;
+        ctx.cancel = cancel;
 
         // Locate the direct receiver expression before `dot_byte` up-front so pure typed-parameter /
         // `self` receivers (e.g. `args.|`, `low.co|`, `args.walk_builder()?.build_pa|`, `self.m.|`)

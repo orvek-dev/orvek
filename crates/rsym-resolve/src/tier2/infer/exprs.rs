@@ -9,6 +9,11 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         nid: u32,
         expected: Option<&TypeExpr>,
     ) -> Option<TypeExpr> {
+        if self.should_stop_infer() {
+            return None;
+        }
+        let prev_uncertain = self.session.had_uncertain_norm();
+        self.session.set_uncertain_norm(false);
         let kind = self.tree.nodes[nid as usize].kind;
         let result = match kind {
             SyntaxKind::BLOCK_EXPR => {
@@ -80,9 +85,11 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                 Some(TypeExpr::tuple(elems))
             }
             SyntaxKind::ARRAY_EXPR => {
-                let exp_elem = expected
-                    .filter(|e| e.is_slice())
-                    .and_then(|e| e.args.first());
+                let exp_elem = unwrap_iter_item_expected(expected).or_else(|| {
+                    expected
+                        .filter(|e| e.is_slice())
+                        .and_then(|e| e.args.first())
+                });
                 let has_semi = self.tree.nodes[nid as usize].children.iter().any(|ch| {
                     matches!(*ch, Child::Tok(tid) if self.tree.tokens[tid as usize].kind == SyntaxKind::SEMICOLON)
                 });
@@ -229,7 +236,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     && let Some(exp) = expected
                     && !contains_wildcard(exp)
                     && exp.head_name() != Some("_")
-                    && exp.head_name() != Some(UNWRAP_EXPECTED_SENTINEL)
+                    && !is_expected_sentinel(exp)
                 {
                     let mut ref_exp = exp.clone();
                     ref_exp.is_ref = true;
@@ -316,7 +323,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     .filter(|e| {
                         !contains_wildcard(e)
                             && e.head_name() != Some("_")
-                            && e.head_name() != Some(UNWRAP_EXPECTED_SENTINEL)
+                            && !is_expected_sentinel(e)
                     })
                     .map(wrap_unwrap_expected);
                 let mut inner_ty = self.infer_expr(inner_node, wrapped_exp.as_ref())?;
@@ -487,7 +494,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                         };
                         if let Some(exp) = expected
                             && !contains_wildcard(exp)
-                            && exp.head_name() != Some(UNWRAP_EXPECTED_SENTINEL)
+                            && !is_expected_sentinel(exp)
                         {
                             if parsed.is_raw_ptr {
                                 let mut out = unref_ty(exp);
@@ -508,7 +515,7 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     if contains_wildcard(&parsed)
                         && let Some(exp) = expected
                         && !contains_wildcard(exp)
-                        && exp.head_name() != Some(UNWRAP_EXPECTED_SENTINEL)
+                        && !is_expected_sentinel(exp)
                     {
                         parsed = fill_wildcards(&parsed, exp);
                     }
@@ -723,6 +730,27 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             }
         };
 
+        let mut this_uncertain = self.session.had_uncertain_norm();
+        if !this_uncertain
+            && matches!(
+                kind,
+                SyntaxKind::PAREN_EXPR
+                    | SyntaxKind::REF_EXPR
+                    | SyntaxKind::PREFIX_EXPR
+                    | SyntaxKind::TRY_EXPR
+                    | SyntaxKind::AWAIT_EXPR
+            )
+            && let Some(inner_child) = self.tree.first_non_attr_child(nid)
+            && self.uncertain_expr_nodes.contains(&inner_child)
+        {
+            this_uncertain = true;
+        }
+        if this_uncertain {
+            self.uncertain_expr_nodes.insert(nid);
+        }
+        // Restore `prev_uncertain` without leaking this subexpression's uncertainty into
+        // unrelated sibling statements or expressions.
+        self.session.set_uncertain_norm(prev_uncertain);
         if let Some(ref t) = result {
             self.expr_types.insert(nid, t.clone());
         }
@@ -828,6 +856,10 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         }
         let mut tail_ty = None;
         for (i, &c) in kids.iter().enumerate() {
+            if self.is_canceled() || self.infer_steps > self.infer_step_budget {
+                break;
+            }
+            self.session.set_uncertain_norm(false);
             if self.node_starts_after_active_range(c) {
                 if self.unresolved_tracked_count == 0 || self.backprop_extra_budget == 0 {
                     break;
@@ -1088,6 +1120,19 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                     rhs_init_nid,
                     false,
                 );
+            }
+            // Propagate solver uncertainty (`Certainty::Maybe`) from an unannotated RHS through
+            // the bound local so subsequent `x.field` / `x.method()` uses know `x` is uncertain.
+            if !has_complete_annotation
+                && rhs.is_some_and(|r| self.uncertain_expr_nodes.contains(&r))
+                && self.tree.nodes[p as usize].kind == SyntaxKind::IDENT_PAT
+                && let Some(name_node) = self.tree.find_child(p, SyntaxKind::NAME)
+                && let Some(tid) = self.tree.first_ident_tok(name_node)
+            {
+                let vname = self.tree.tok_text(self.src, tid);
+                if let Some(e) = self.lookup_var(vname) {
+                    self.uncertain_local_decls.insert(e.decl_start);
+                }
             }
             // Capture closure parameter names for call-site parameter inlay hints (`let clo = |a, b| ...; clo(1, 2);`).
             if let Some(r_nid) = rhs
@@ -1688,6 +1733,9 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
                         }
                         break;
                     }
+                }
+                if self.uncertain_local_decls.contains(&entry.decl_start) {
+                    self.uncertain_expr_nodes.insert(nid);
                 }
                 self.tok_locals.insert(
                     tid,
@@ -2449,6 +2497,12 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         let field_tok = self.tree.first_ident_tok(nr)?;
         let field_name = self.tree.tok_text(self.src, field_tok).to_owned();
         let field_start = self.tree.tokens[field_tok as usize].byte_start;
+        if self.probe_budget_exhausted() {
+            return None;
+        }
+        if self.uncertain_expr_nodes.contains(&base_node) {
+            self.uncertain_norm_offsets.insert(field_start);
+        }
         self.field_probe_count += 1;
 
         // Multi-line field access chaining inlay hint (`a\n .b\n .c\n .0;` -> `B`, `C` at end of
@@ -2492,6 +2546,8 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
         }
 
         // Walk autoderef ladder (handles `&T`, `Box<T>`, AND custom `impl Deref` chains!).
+        let prev_deref_unc = self.session.had_uncertain_norm();
+        self.session.set_uncertain_norm(false);
         let ladder = self.session.deref_chain(
             self.crate_id,
             self.from_mod,
@@ -2500,6 +2556,11 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
             &self.param_env,
             &base_ty,
         );
+        let deref_uncertain = self.session.had_uncertain_norm();
+        if deref_uncertain {
+            self.uncertain_norm_offsets.insert(field_start);
+        }
+        self.session.set_uncertain_norm(prev_deref_unc);
 
         // Tuple index `.0`, `.1`, ...
         if let Ok(idx) = field_name.parse::<usize>() {

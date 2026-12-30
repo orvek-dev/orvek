@@ -2191,11 +2191,72 @@ impl NavEngine {
                 .collect();
             let mut alias_names: Vec<(String, GlobalDefId)> = Vec::new();
             let world = self.world();
+            // Fast path: narrow workspace crates & files using item-level identifier postings
+            // for `query_name` (`fn_idx == u16::MAX`) instead of linearly scanning every shard!
+            let use_postings_filter = world.header().num_ident_keys > 0;
+            let mut posting_ws_crates: FxHashSet<u16> = FxHashSet::default();
+            let mut posting_ws_paths: FxHashSet<&str> = FxHashSet::default();
+            if use_postings_filter {
+                let mut postings_buf: Vec<(u16, u16, u8)> = Vec::new();
+                world.decode_ident_postings(hash64_str(&query_name), &mut postings_buf);
+                let ws_files = world.ws_files();
+                for &(wf_idx, fn_idx, _) in &postings_buf {
+                    if fn_idx != u16::MAX {
+                        continue;
+                    }
+                    if let Some(wf) = ws_files.get(wf_idx as usize) {
+                        posting_ws_crates.insert(wf.crate_id);
+                        posting_ws_paths.insert(world.ws_file_path(wf_idx));
+                    }
+                }
+            }
+            // Include live dirty-overlay `type Alias = Target;` declarations.
+            if let Some(ov) = overlay {
+                for of in ov.all_files() {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    if of.crate_id != td.crate_id && !world.crate_reaches(td.crate_id, of.crate_id)
+                    {
+                        continue;
+                    }
+                    if !self.resolver.is_overlay_file_active(of, overlay) {
+                        continue;
+                    }
+                    for od in &of.defs {
+                        if od.kind != DefKind::TypeAlias
+                            || !od.signature.contains(&query_name)
+                            || !self.resolver.is_overlay_def_cfg_active(of, od)
+                        {
+                            continue;
+                        }
+                        let agid = of.global_def_id(od.idx);
+                        if self
+                            .resolver
+                            .unwrap_type_alias_with_overlay(agid, 0, overlay)
+                            == td
+                            && !od.name.is_empty()
+                            && od.name != query_name
+                        {
+                            alias_names.push((od.name.clone(), agid));
+                        }
+                    }
+                }
+            }
             for c in world.crates() {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
                 if c.crate_id != td.crate_id && !world.crate_reaches(td.crate_id, c.crate_id) {
                     continue;
                 }
                 if c.is_workspace == 0 && c.crate_id != td.crate_id {
+                    continue;
+                }
+                if c.is_workspace != 0
+                    && use_postings_filter
+                    && !posting_ws_crates.contains(&c.crate_id)
+                {
                     continue;
                 }
                 let Some(sh) = self.cache.get_shard(c.crate_id) else {
@@ -2203,7 +2264,19 @@ impl NavEngine {
                 };
                 let vw = sh.view();
                 for (di, rec) in vw.defs().iter().enumerate() {
+                    if (di & 0xFF) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
                     if unpack_kind(rec.kind_flags) != DefKind::TypeAlias {
+                        continue;
+                    }
+                    if overlay.is_some_and(|ov| ov.is_file_dirty(c.crate_id, rec.file_id)) {
+                        continue;
+                    }
+                    if c.is_workspace != 0
+                        && use_postings_filter
+                        && !posting_ws_paths.contains(vw.file_path(rec.file_id))
+                    {
                         continue;
                     }
                     let (_, sig) = vw.def_sig(rec);
@@ -2228,6 +2301,9 @@ impl NavEngine {
             }
             let world = self.world();
             for (aname, agid) in alias_names {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
                 for imp in self.find_impls_for_target_cancel_cache(
                     &aname,
                     ImplFilter::ForType,

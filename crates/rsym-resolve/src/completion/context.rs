@@ -800,6 +800,14 @@ pub(super) fn in_use_statement(src: &str, byte_offset: u32) -> bool {
         || rest.starts_with("use{")
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct EnclosingCallArgCtx {
+    pub(super) call_nid: Option<u32>,
+    pub(super) is_method_call: bool,
+    pub(super) arg_idx: usize,
+    pub(super) open_paren_byte: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct CompletionSiteCtx {
     pub(super) followed_by_open_paren: bool,
@@ -834,6 +842,8 @@ pub(super) struct CompletionSiteCtx {
     pub(super) is_assoc_item_list_slot: bool,
     pub(super) is_use_as_rename: bool,
     pub(super) expected_ty_head: Option<String>,
+    pub(super) expected_ty: Option<crate::sig::TypeExpr>,
+    pub(super) enclosing_call_arg: Option<EnclosingCallArgCtx>,
     pub(super) expected_name: Option<String>,
     pub(super) enclosing_fn_name: Option<String>,
     pub(super) call_arg_words: Vec<String>,
@@ -1874,17 +1884,32 @@ pub(super) fn analyze_site_context(
             }
         }
 
-        // Extract simple expected return/binding type head from enclosing `let x: Ty = ...` or `fn -> Ty`.
+        // Extract expected return/binding type (`let x: Ty = ...`, `fn -> Ty`) OR enclosing
+        // call/method argument position (`foo(a, <cursor>)`, `x.bar(<cursor>)`) for substituted
+        // expected-type extraction in Stage-2 completion ranking!
         for &anc in &ancestors {
             let k = tree.nodes[anc as usize].kind;
             if k == SyntaxKind::LET_STMT {
-                if let Some(ty_node) = tree
-                    .child_nodes(anc)
-                    .find(|&c| tree.nodes[c as usize].kind == SyntaxKind::PATH_TYPE)
-                {
-                    let head = extract_type_head_from_text(tree.node_text(src, ty_node));
+                if let Some(ty_node) = tree.child_nodes(anc).find(|&c| {
+                    matches!(
+                        tree.nodes[c as usize].kind,
+                        SyntaxKind::PATH_TYPE
+                            | SyntaxKind::REF_TYPE
+                            | SyntaxKind::SLICE_TYPE
+                            | SyntaxKind::TUPLE_TYPE
+                            | SyntaxKind::ARRAY_TYPE
+                            | SyntaxKind::PTR_TYPE
+                            | SyntaxKind::IMPL_TRAIT_TYPE
+                            | SyntaxKind::DYN_TRAIT_TYPE
+                    )
+                }) {
+                    let ty_txt = tree.node_text(src, ty_node);
+                    let head = extract_type_head_from_text(ty_txt);
                     if !head.is_empty() {
                         ctx.expected_ty_head = Some(head.to_owned());
+                    }
+                    if let Some(te) = crate::sig::parse_type_expr(ty_txt) {
+                        ctx.expected_ty = Some(te);
                     }
                 }
                 break;
@@ -1894,11 +1919,13 @@ pub(super) fn analyze_site_context(
                 for &fn_anc in &ancestors {
                     if tree.nodes[fn_anc as usize].kind == SyntaxKind::FN {
                         if let Some(rt) = tree.find_child(fn_anc, SyntaxKind::RET_TYPE) {
-                            let head = extract_type_head_from_text(
-                                tree.node_text(src, rt).trim_start_matches("->"),
-                            );
+                            let raw_rt = tree.node_text(src, rt).trim_start_matches("->").trim();
+                            let head = extract_type_head_from_text(raw_rt);
                             if !head.is_empty() {
                                 ctx.expected_ty_head = Some(head.to_owned());
+                            }
+                            if let Some(te) = crate::sig::parse_type_expr(raw_rt) {
+                                ctx.expected_ty = Some(te);
                             }
                         }
                         break;
@@ -1906,9 +1933,117 @@ pub(super) fn analyze_site_context(
                 }
                 break;
             }
-            if matches!(k, SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR) {
+            if k == SyntaxKind::ARG_LIST {
+                let parent = tree.nodes[anc as usize].parent;
+                if parent != u32::MAX {
+                    let pk = tree.nodes[parent as usize].kind;
+                    if matches!(pk, SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR) {
+                        let lparen = tree.nodes[anc as usize].children.iter().find_map(|c| {
+                            if let crate::syntax_tree::Child::Tok(tid) = *c {
+                                (tree.tokens[tid as usize].kind == SyntaxKind::L_PAREN)
+                                    .then_some(tree.tokens[tid as usize].byte_start)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(lp) = lparen
+                            && prefix_start > lp
+                        {
+                            let mut arg_idx = 0usize;
+                            for ch in &tree.nodes[anc as usize].children {
+                                if let crate::syntax_tree::Child::Tok(tid) = *ch
+                                    && tree.tokens[tid as usize].kind == SyntaxKind::COMMA
+                                    && tree.tokens[tid as usize].byte_end <= prefix_start
+                                {
+                                    arg_idx += 1;
+                                }
+                            }
+                            ctx.enclosing_call_arg = Some(EnclosingCallArgCtx {
+                                call_nid: Some(parent),
+                                is_method_call: pk == SyntaxKind::METHOD_CALL_EXPR,
+                                arg_idx,
+                                open_paren_byte: lp,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            if k == SyntaxKind::METHOD_CALL_EXPR {
+                // If cursor is in the RECEIVER of `.bar()` (strictly before `.bar`'s method name),
+                // do NOT inherit the outer `let x: Ty` / `fn -> Ty` / outer call arg type!
+                if let Some(nr) = tree.find_child(anc, SyntaxKind::NAME_REF)
+                    && prefix_start < tree.nodes[nr as usize].byte_start
+                {
+                    break;
+                }
+            }
+            if k == SyntaxKind::FIELD_EXPR {
+                // If cursor is in the BASE expression of `a.|.field`, do NOT inherit outer type!
+                if let Some(nr) = tree.find_child(anc, SyntaxKind::NAME_REF)
+                    && prefix_start < tree.nodes[nr as usize].byte_start
+                {
+                    break;
+                }
+            }
+            if matches!(
+                k,
+                SyntaxKind::CLOSURE_EXPR
+                    | SyntaxKind::BLOCK_EXPR
+                    | SyntaxKind::BIN_EXPR
+                    | SyntaxKind::INDEX_EXPR
+                    | SyntaxKind::TUPLE_EXPR
+                    | SyntaxKind::ARRAY_EXPR
+            ) {
                 break;
             }
+        }
+        // Fallback for unclosed call parens (`foo(a, <cursor>` or `x.bar(<cursor>`) where the
+        // error-recovering parser did not form a complete `ARG_LIST` node.
+        if ctx.expected_ty.is_none()
+            && ctx.enclosing_call_arg.is_none()
+            && !in_use
+            && let Some((lp, arg_idx)) =
+                find_enclosing_unclosed_call_paren(src, prefix_start as usize)
+        {
+            let mut before_lp = lp;
+            while before_lp > 0 && bytes[before_lp - 1].is_ascii_whitespace() {
+                before_lp -= 1;
+            }
+            let is_method_call = before_lp > 0 && {
+                let mut s = before_lp;
+                if bytes[s - 1] == b'>' {
+                    let mut ang = 1i32;
+                    s -= 1;
+                    while s > 0 && ang > 0 {
+                        s -= 1;
+                        match bytes[s] {
+                            b'>' => ang += 1,
+                            b'<' => ang -= 1,
+                            _ => {}
+                        }
+                    }
+                    if s >= 2 && bytes[s - 1] == b':' && bytes[s - 2] == b':' {
+                        s -= 2;
+                    }
+                    while s > 0 && bytes[s - 1].is_ascii_whitespace() {
+                        s -= 1;
+                    }
+                }
+                while s > 0 && is_ident_byte(bytes[s - 1]) {
+                    s -= 1;
+                }
+                while s > 0 && bytes[s - 1].is_ascii_whitespace() {
+                    s -= 1;
+                }
+                s > 0 && bytes[s - 1] == b'.'
+            };
+            ctx.enclosing_call_arg = Some(EnclosingCallArgCtx {
+                call_nid: None,
+                is_method_call,
+                arg_idx,
+                open_paren_byte: lp as u32,
+            });
         }
         // Extract LHS pattern words when cursor sits on the RHS of a `MATCH_ARM`
         // (`VARIANT_LIST => items::|`, `Content::UnitStruct(n) => serializer.|(n)`),
@@ -2913,4 +3048,670 @@ pub(super) fn is_type_position_for_path_completion(
         }
     }
     false
+}
+
+/// Bounded backward scan (<= 512 bytes) to locate an enclosing unmatched `(` of a function/method
+/// call and count top-level `,` separators before `cursor_byte`.
+fn find_enclosing_unclosed_call_paren(src: &str, cursor_byte: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let mut i = cursor_byte.min(bytes.len());
+    let floor = i.saturating_sub(512);
+    let mut paren = 0i32;
+    let mut brace = 0i32;
+    let mut brack = 0i32;
+    let mut angle = 0i32;
+    let mut commas = 0usize;
+    while i > floor {
+        i -= 1;
+        match bytes[i] {
+            b')' => paren += 1,
+            b'(' => {
+                if paren == 0 && brace == 0 && brack == 0 {
+                    // Reject control-flow / fn headers (`if (`, `fn foo(`, `for (`).
+                    let mut p = i;
+                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    if p == 0 || (!is_ident_byte(bytes[p - 1]) && bytes[p - 1] != b'>') {
+                        return None;
+                    }
+                    let id_end = p;
+                    let mut id_start = p;
+                    while id_start > 0 && is_ident_byte(bytes[id_start - 1]) {
+                        id_start -= 1;
+                    }
+                    let word = &src[id_start..id_end];
+                    if matches!(word, "if" | "while" | "match" | "for" | "fn" | "return") {
+                        return None;
+                    }
+                    return Some((i, commas));
+                }
+                paren -= 1;
+            }
+            b'}' => brace += 1,
+            b'{' => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            b']' => brack += 1,
+            b'[' => {
+                if brack == 0 {
+                    return None;
+                }
+                brack -= 1;
+            }
+            b'>' if paren == 0 && brace == 0 && brack == 0 => {
+                // Only treat `>` as closing generic args (e.g. `Foo::<A, B>`), NEVER `->`, `>=`,
+                // `>>`, or spaced binary comparison `a > b` (which would swallow earlier commas!).
+                let prev = i.checked_sub(1).and_then(|p| bytes.get(p).copied());
+                let next = bytes.get(i + 1).copied();
+                if !matches!(
+                    prev,
+                    Some(b'-' | b'=' | b'>' | b' ' | b'\t' | b'\r' | b'\n')
+                ) && next != Some(b'=')
+                {
+                    angle += 1;
+                }
+            }
+            b'<' if paren == 0 && brace == 0 && brack == 0 && angle > 0 => angle -= 1,
+            b',' if paren == 0 && brace == 0 && brack == 0 && angle == 0 => commas += 1,
+            b';' if paren == 0 && brace == 0 && brack == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extract explicitly annotated local variable / parameter types (`param: Ty`, `let x: Ty = ...`)
+/// visible in the enclosing function strictly before `prefix_start` (zero Tier 2 / zero I/O).
+pub(super) fn extract_local_declared_types_in_tree(
+    tree: &crate::syntax_tree::SyntaxTree,
+    src: &str,
+    prefix_start: u32,
+) -> FxHashMap<String, crate::sig::TypeExpr> {
+    use rsym_parser::SyntaxKind;
+    let mut out: FxHashMap<String, crate::sig::TypeExpr> = FxHashMap::default();
+    let mut fn_nid: Option<u32> = None;
+    for (nid, node) in tree.nodes.iter().enumerate() {
+        if node.kind == SyntaxKind::FN
+            && node.byte_start != u32::MAX
+            && node.byte_start <= prefix_start
+            && prefix_start <= node.byte_end
+            && fn_nid.is_none_or(|best| node.byte_start >= tree.nodes[best as usize].byte_start)
+        {
+            fn_nid = Some(nid as u32);
+        }
+    }
+    let Some(fn_nid) = fn_nid else {
+        return out;
+    };
+    let fn_start = tree.nodes[fn_nid as usize].byte_start;
+    let fn_end = tree.nodes[fn_nid as usize].byte_end;
+
+    // 1. Function parameters (`name: Ty`).
+    if let Some(pl) = tree.find_child(fn_nid, SyntaxKind::PARAM_LIST) {
+        for p in tree.child_nodes(pl) {
+            if tree.nodes[p as usize].kind == SyntaxKind::PARAM {
+                let ptxt = tree.node_text(src, p);
+                if let Some((lhs, rhs)) = ptxt.split_once(':') {
+                    let pname = strip_raw_ident(
+                        lhs.trim()
+                            .trim_start_matches("mut ")
+                            .trim_start_matches("ref ")
+                            .trim(),
+                    );
+                    if !pname.is_empty()
+                        && pname != "_"
+                        && let Some(te) = crate::sig::parse_type_expr(rhs.trim())
+                    {
+                        out.insert(pname.to_owned(), te);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Preceding `let` statements inside the enclosing fn (`let x: Ty = ...;` or simple
+    //    literal/struct-literal/constructor initializers).
+    for (nid, node) in tree.nodes.iter().enumerate() {
+        if node.kind != SyntaxKind::LET_STMT
+            || node.byte_start < fn_start
+            || node.byte_end > fn_end
+            || node.byte_end > prefix_start
+        {
+            continue;
+        }
+        let ltxt = tree.node_text(src, nid as u32).trim();
+        let Some(rest) = ltxt.strip_prefix("let") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((lhs, rhs_after_eq)) = rest.split_once('=') else {
+            continue;
+        };
+        let (pat_part, ty_part) = match lhs.split_once(':') {
+            Some((p, t)) => (p.trim(), Some(t.trim())),
+            None => (lhs.trim(), None),
+        };
+        let vname = strip_raw_ident(
+            pat_part
+                .trim_start_matches("mut ")
+                .trim_start_matches("ref ")
+                .trim(),
+        );
+        if vname.is_empty()
+            || vname == "_"
+            || !vname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        if let Some(ty_s) = ty_part
+            && let Some(te) = crate::sig::parse_type_expr(ty_s)
+            && te.head_name() != Some("_")
+        {
+            out.insert(vname.to_owned(), te);
+            continue;
+        }
+        let init = rhs_after_eq.trim().trim_end_matches(';').trim();
+        if init.starts_with('"') || init.starts_with("r\"") || init.starts_with("r#\"") {
+            let mut s = crate::sig::TypeExpr::simple("str");
+            s.is_ref = true;
+            out.insert(vname.to_owned(), s);
+        } else if init == "true" || init == "false" {
+            out.insert(vname.to_owned(), crate::sig::TypeExpr::simple("bool"));
+        } else if let Some((head, _)) = init.split_once("::new(")
+            && let Some(te) = crate::sig::parse_type_expr(head.trim())
+        {
+            out.insert(vname.to_owned(), te);
+        } else if let Some((head, _)) = init.split_once("::from(")
+            && let Some(te) = crate::sig::parse_type_expr(head.trim())
+        {
+            out.insert(vname.to_owned(), te);
+        }
+    }
+    out
+}
+
+impl NavEngine {
+    /// Resolve the expected parameter `(TypeExpr, Option<param_name>)` at `call_arg.arg_idx`
+    /// for an enclosing function or method call (`foo(a, <cursor>)`, `x.bar(<cursor>)`),
+    /// performing basic generic receiver/turbofish substitution when available.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_call_arg_expected_type(
+        &self,
+        tree: &crate::syntax_tree::SyntaxTree,
+        crate_id: u16,
+        _file_id: u16,
+        from_mod: u32,
+        inline_path: &[String],
+        enclosing_item: Option<u32>,
+        src: &str,
+        call_arg: &EnclosingCallArgCtx,
+        overlay: Option<&DirtyOverlay>,
+    ) -> Option<(crate::sig::TypeExpr, Option<String>)> {
+        use rsym_parser::SyntaxKind;
+
+        let arg_idx = call_arg.arg_idx;
+        if call_arg.is_method_call {
+            let (method_tok_start, method_name_str) = if let Some(cnid) = call_arg.call_nid
+                && let Some(nr) = tree.find_child(cnid, SyntaxKind::NAME_REF)
+                && let Some(mt) = tree.first_ident_tok(nr)
+            {
+                (
+                    tree.tokens[mt as usize].byte_start,
+                    strip_raw_ident(tree.tok_text(src, mt)),
+                )
+            } else {
+                let bytes = src.as_bytes();
+                let mut p = (call_arg.open_paren_byte as usize).min(bytes.len());
+                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                if p > 0 && bytes[p - 1] == b'>' {
+                    let mut ang = 1i32;
+                    p -= 1;
+                    while p > 0 && ang > 0 {
+                        p -= 1;
+                        match bytes[p] {
+                            b'>' => ang += 1,
+                            b'<' => ang -= 1,
+                            _ => {}
+                        }
+                    }
+                    if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
+                        p -= 2;
+                    }
+                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                }
+                let end = p;
+                while p > 0 && is_ident_byte(bytes[p - 1]) {
+                    p -= 1;
+                }
+                if p == end {
+                    return None;
+                }
+                (p as u32, strip_raw_ident(&src[p..end]))
+            };
+            if method_name_str.is_empty() {
+                return None;
+            }
+            // Fast path (zero Tier-2 inference, < 0.05 ms): if receiver before `.method(` is a
+            // simple typed local/param (`h.put(<cursor>)`) or `self`, look up the inherent method
+            // directly on the receiver ADT and substitute receiver generic args!
+            if let Some(fast_res) = self.try_resolve_simple_method_call_arg_fast(
+                tree,
+                crate_id,
+                from_mod,
+                inline_path,
+                enclosing_item,
+                src,
+                method_tok_start,
+                method_name_str,
+                arg_idx,
+                overlay,
+            ) {
+                return Some(fast_res);
+            }
+            let (recv_ty, hit) = crate::tier2::analyze_fn_method_call_budgeted(
+                tree,
+                &self.resolver,
+                overlay,
+                crate::tier2::Tier2Scope {
+                    crate_id,
+                    from_mod,
+                    inline_path,
+                    enclosing_item,
+                    src,
+                },
+                method_tok_start,
+                method_name_str,
+            )?;
+            let info = self.resolver.def_info(hit.method_def, overlay)?;
+            let fsig = crate::sig::parse_fn_sig(&info.signature);
+            let (pname_raw, pty) = fsig.params.get(arg_idx)?;
+            let mut subst = hit.subst.clone();
+            if !subst.contains_key("Self") {
+                subst.insert("Self".to_owned(), hit.receiver_step_ty.clone());
+            }
+            let self_sub = subst
+                .get("Self")
+                .cloned()
+                .unwrap_or_else(|| recv_ty.clone());
+            let subst_ty = pty.substitute_params(&subst).substitute_self(&self_sub);
+            if subst_ty
+                .head_name()
+                .is_some_and(|h| !h.is_empty() && h != "_")
+            {
+                let pname = (!pname_raw.is_empty() && pname_raw != "_")
+                    .then(|| strip_raw_ident(pname_raw).to_owned());
+                return Some((subst_ty, pname));
+            }
+            return None;
+        }
+
+        // Regular `CALL_EXPR`: extract callee path text before `(`.
+        let raw_callee = if let Some(cnid) = call_arg.call_nid
+            && let Some(callee_n) = tree.first_non_attr_child(cnid)
+            && tree.nodes[callee_n as usize].kind == SyntaxKind::PATH_EXPR
+        {
+            tree.node_text(src, callee_n).trim()
+        } else {
+            let lp = (call_arg.open_paren_byte as usize).min(src.len());
+            let before = src[..lp].trim_end();
+            let bytes = before.as_bytes();
+            let mut p = bytes.len();
+            let mut ang = 0i32;
+            while p > 0 {
+                let b = bytes[p - 1];
+                if b == b'>' {
+                    ang += 1;
+                    p -= 1;
+                } else if b == b'<' && ang > 0 {
+                    ang -= 1;
+                    p -= 1;
+                } else if ang > 0 || is_ident_byte(b) || b == b':' || b == b'#' {
+                    p -= 1;
+                } else {
+                    break;
+                }
+            }
+            before[p..].trim()
+        };
+        if raw_callee.is_empty() {
+            return None;
+        }
+        let is_global = raw_callee.starts_with("::");
+        let parsed_callee = crate::sig::parse_type_expr(raw_callee)?;
+        let segs: Vec<&str> = parsed_callee.path.iter().map(String::as_str).collect();
+        if segs.is_empty() {
+            return None;
+        }
+
+        // Fast path 1: nested local `fn` inside enclosing `FN`.
+        if segs.len() == 1 && !is_global {
+            let target_fn = strip_raw_ident(segs[0]);
+            for (nid, node) in tree.nodes.iter().enumerate() {
+                if node.kind == SyntaxKind::FN
+                    && node.byte_start != u32::MAX
+                    && node.byte_start < call_arg.open_paren_byte
+                    && let Some(nn) = tree.find_child(nid as u32, SyntaxKind::NAME)
+                    && let Some(tid) = tree.first_ident_tok(nn)
+                    && strip_raw_ident(tree.tok_text(src, tid)) == target_fn
+                {
+                    let ftxt = tree.node_text(src, nid as u32);
+                    let hdr = ftxt.split_once('{').map_or(ftxt, |(h, _)| h);
+                    let fsig = crate::sig::parse_fn_sig(hdr);
+                    if let Some((pname_raw, pty)) = fsig.params.get(arg_idx) {
+                        let mut subst: FxHashMap<String, crate::sig::TypeExpr> =
+                            FxHashMap::default();
+                        for (tp, arg) in fsig
+                            .generics
+                            .type_params
+                            .iter()
+                            .zip(parsed_callee.args.iter())
+                        {
+                            subst.insert(tp.name.clone(), arg.clone());
+                        }
+                        let ty = pty.substitute_params(&subst);
+                        if ty.head_name().is_some_and(|h| !h.is_empty() && h != "_") {
+                            let pname = (!pname_raw.is_empty() && pname_raw != "_")
+                                .then(|| strip_raw_ident(pname_raw).to_owned());
+                            return Some((ty, pname));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fast path 2: resolve callee path (including associated fns `Type::func`) via Resolver.
+        let resolved = self.resolver.resolve_path_with_overlay(
+            crate_id,
+            from_mod,
+            inline_path,
+            enclosing_item,
+            &segs,
+            is_global,
+            0,
+            overlay,
+        );
+        let self_ty_for_assoc: Option<crate::sig::TypeExpr> = if segs.len() >= 2 {
+            let ty_segs = &segs[..segs.len() - 1];
+            self.resolver
+                .resolve_path_with_overlay(
+                    crate_id,
+                    from_mod,
+                    inline_path,
+                    enclosing_item,
+                    ty_segs,
+                    is_global,
+                    0,
+                    overlay,
+                )
+                .into_iter()
+                .find_map(|td| {
+                    let utd = self.resolver.unwrap_type_alias_with_overlay(td, 0, overlay);
+                    let ti = self.resolver.def_info(utd, overlay)?;
+                    matches!(ti.kind, DefKind::Struct | DefKind::Enum | DefKind::Union)
+                        .then(|| crate::sig::TypeExpr::simple(&ti.name))
+                })
+        } else {
+            None
+        };
+
+        for gid in resolved {
+            let ugid = self
+                .resolver
+                .unwrap_type_alias_with_overlay(gid, 0, overlay);
+            let Some(info) = self.resolver.def_info(ugid, overlay) else {
+                continue;
+            };
+            match info.kind {
+                DefKind::Fn => {
+                    let fsig = crate::sig::parse_fn_sig(&info.signature);
+                    let mut subst: FxHashMap<String, crate::sig::TypeExpr> = FxHashMap::default();
+                    for (tp, arg) in fsig
+                        .generics
+                        .type_params
+                        .iter()
+                        .zip(parsed_callee.args.iter())
+                    {
+                        subst.insert(tp.name.clone(), arg.clone());
+                    }
+                    if let Some(ref st) = self_ty_for_assoc {
+                        subst.insert("Self".to_owned(), st.clone());
+                    }
+                    let eff_idx = if info.has_self_param {
+                        if arg_idx == 0 {
+                            if let Some(st) = self_ty_for_assoc {
+                                return Some((st, Some("self".to_owned())));
+                            }
+                            return None;
+                        }
+                        arg_idx - 1
+                    } else {
+                        arg_idx
+                    };
+                    if let Some((pname_raw, pty)) = fsig.params.get(eff_idx) {
+                        let mut ty = pty.substitute_params(&subst);
+                        if let Some(ref st) = self_ty_for_assoc {
+                            ty = ty.substitute_self(st);
+                        }
+                        if ty.head_name().is_some_and(|h| !h.is_empty() && h != "_") {
+                            let pname = (!pname_raw.is_empty() && pname_raw != "_")
+                                .then(|| strip_raw_ident(pname_raw).to_owned());
+                            return Some((ty, pname));
+                        }
+                    }
+                }
+                DefKind::Struct | DefKind::Variant => {
+                    let (tparams, fields) =
+                        crate::sig::parse_adt_generics_and_tuple_fields(&info.signature);
+                    if let Some(fty) = fields.get(arg_idx) {
+                        let mut subst: FxHashMap<String, crate::sig::TypeExpr> =
+                            FxHashMap::default();
+                        for (tp, arg) in tparams.type_params.iter().zip(parsed_callee.args.iter()) {
+                            subst.insert(tp.name.clone(), arg.clone());
+                        }
+                        let ty = fty.substitute_params(&subst);
+                        if ty.head_name().is_some_and(|h| !h.is_empty() && h != "_") {
+                            return Some((ty, None));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Zero-Tier-2 fast path for `var.method(<cursor>)` and `self.method(<cursor>)`: resolves the
+    /// receiver's declared/impl type and inherent method signature with generic arg substitution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_resolve_simple_method_call_arg_fast(
+        &self,
+        tree: &crate::syntax_tree::SyntaxTree,
+        crate_id: u16,
+        from_mod: u32,
+        inline_path: &[String],
+        enclosing_item: Option<u32>,
+        src: &str,
+        method_tok_start: u32,
+        method_name: &str,
+        arg_idx: usize,
+        overlay: Option<&DirtyOverlay>,
+    ) -> Option<(crate::sig::TypeExpr, Option<String>)> {
+        use rsym_parser::SyntaxKind;
+        let bytes = src.as_bytes();
+        let mut p = (method_tok_start as usize).min(bytes.len());
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p == 0 || bytes[p - 1] != b'.' {
+            return None;
+        }
+        p -= 1;
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        let id_end = p;
+        while p > 0 && is_ident_byte(bytes[p - 1]) {
+            p -= 1;
+        }
+        if p == id_end {
+            return None;
+        }
+        let mut before_id = p;
+        while before_id > 0 && bytes[before_id - 1].is_ascii_whitespace() {
+            before_id -= 1;
+        }
+        if before_id > 0 && matches!(bytes[before_id - 1], b'.' | b':') {
+            return None;
+        }
+        let recv_ident = strip_raw_ident(&src[p..id_end]);
+        let recv_ty = if recv_ident == "self" {
+            let mut best_impl: Option<u32> = None;
+            for (nid, node) in tree.nodes.iter().enumerate() {
+                if node.kind == SyntaxKind::IMPL
+                    && node.byte_start != u32::MAX
+                    && node.byte_start <= method_tok_start
+                    && method_tok_start <= node.byte_end
+                    && best_impl
+                        .is_none_or(|b| node.byte_start >= tree.nodes[b as usize].byte_start)
+                {
+                    best_impl = Some(nid as u32);
+                }
+            }
+            let impl_nid = best_impl?;
+            let impl_txt = tree.node_text(src, impl_nid);
+            let hdr = impl_txt.split_once('{').map_or(impl_txt, |(h, _)| h);
+            crate::sig::parse_full_impl(hdr).self_ty?
+        } else {
+            let locals = extract_local_declared_types_in_tree(tree, src, method_tok_start);
+            locals.get(recv_ident)?.clone()
+        };
+        let mut peeled = recv_ty.clone();
+        peeled.is_ref = false;
+        peeled.is_mut_ref = false;
+        let head = peeled.head_name()?;
+        if head.is_empty() || head == "_" {
+            return None;
+        }
+        let resolved = self.resolver.resolve_type_expr_with_overlay(
+            crate_id,
+            from_mod,
+            inline_path,
+            enclosing_item,
+            &peeled,
+            0,
+            overlay,
+        );
+        let adt_gid = resolved.into_iter().find_map(|d| {
+            let u = self.resolver.unwrap_type_alias_with_overlay(d, 0, overlay);
+            let info = self.resolver.def_info(u, overlay)?;
+            matches!(info.kind, DefKind::Struct | DefKind::Enum | DefKind::Union).then_some(u)
+        })?;
+        let adt_info = self.resolver.def_info(adt_gid, overlay)?;
+        let adt_head = strip_raw_ident(&adt_info.name);
+        let try_impl = |impl_sig: &str, method_sig: &str| {
+            let parsed_imp = crate::sig::parse_full_impl(impl_sig);
+            let fsig = crate::sig::parse_fn_sig(method_sig);
+            let (pname_raw, pty) = fsig.params.get(arg_idx)?;
+            let mut subst: FxHashMap<String, crate::sig::TypeExpr> = FxHashMap::default();
+            if let Some(ref imp_sty) = parsed_imp.self_ty {
+                for (ip, ra) in imp_sty.args.iter().zip(peeled.args.iter()) {
+                    if !ip.is_global && ip.path.len() == 1 {
+                        subst.insert(ip.path[0].clone(), ra.clone());
+                    }
+                }
+            }
+            subst.insert("Self".to_owned(), peeled.clone());
+            let subst_ty = pty.substitute_params(&subst).substitute_self(&peeled);
+            if subst_ty
+                .head_name()
+                .is_some_and(|h| !h.is_empty() && h != "_")
+            {
+                let pname = (!pname_raw.is_empty() && pname_raw != "_")
+                    .then(|| strip_raw_ident(pname_raw).to_owned());
+                return Some((subst_ty, pname));
+            }
+            None
+        };
+        // 1. Check overlay inherent impls in `adt_gid.crate_id`.
+        if let Some(ov) = overlay {
+            for of in ov.all_files() {
+                if of.crate_id != adt_gid.crate_id {
+                    continue;
+                }
+                for imp in &of.impls {
+                    if imp.trait_head.is_some() || strip_raw_ident(&imp.self_type_head) != adt_head
+                    {
+                        continue;
+                    }
+                    let Some(imp_def) = of.defs.get(imp.overlay_def_idx as usize) else {
+                        continue;
+                    };
+                    for &cidx in &imp.children {
+                        if let Some(cd) = of.defs.get(cidx as usize)
+                            && cd.kind == DefKind::Fn
+                            && cd.has_self_param
+                            && strip_raw_ident(&cd.name) == method_name
+                            && let Some(hit) = try_impl(&imp_def.signature, &cd.signature)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Check indexed shard inherent impls on `adt_head` in `adt_gid.crate_id`.
+        let fp = rsym_store::hash64_str(adt_head);
+        let impls = self.world.impls();
+        let by_self = self.world.impls_by_self();
+        let lo = by_self.partition_point(|&idx| impls[idx as usize].self_ty_fp < fp);
+        let hi = by_self[lo..].partition_point(|&idx| impls[idx as usize].self_ty_fp == fp);
+        for &imp_idx in &by_self[lo..lo + hi] {
+            let rec = impls[imp_idx as usize];
+            if rec.trait_key != 0 || rec.crate_idx() != adt_gid.crate_id {
+                continue;
+            }
+            if !self.world.is_cfg_active(rec.crate_idx(), rec.cfg_id()) {
+                continue;
+            }
+            let Some(sh) = self.cache.get_shard(rec.crate_idx()) else {
+                continue;
+            };
+            let view = sh.view();
+            let imp_ldef = rec.local_def_id();
+            let Some(imp_rec) = view.defs().get(imp_ldef as usize) else {
+                continue;
+            };
+            if overlay.is_some_and(|ov| ov.is_file_dirty(rec.crate_idx(), imp_rec.file_id)) {
+                continue;
+            }
+            let (_, imp_sig) = view.def_sig(imp_rec);
+            let imp_gid = crate::types::GlobalDefId {
+                crate_id: rec.crate_idx(),
+                local_def: imp_ldef,
+            };
+            for cgid in self
+                .resolver
+                .find_direct_child_by_name(imp_gid, method_name, true, overlay)
+            {
+                if let Some(cinfo) = self.resolver.def_info(cgid, overlay)
+                    && cinfo.kind == DefKind::Fn
+                    && cinfo.has_self_param
+                    && let Some(hit) = try_impl(imp_sig, &cinfo.signature)
+                {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    }
 }

@@ -4759,6 +4759,55 @@ pub fn collect_impl_self_ty_tokens_for_header_hit(
     out
 }
 
+/// Batched single-file helper reusing one ephemeral `SyntaxTree` across multiple `SelfTy` header
+/// hits in the same file (keeps [`collect_impl_self_ty_tokens_for_header_hit`] intact).
+pub fn collect_impl_self_ty_tokens_for_header_hits(
+    src: &str,
+    hit_byte_offsets: &[u32],
+) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    if hit_byte_offsets.is_empty() || !src.contains("Self") {
+        return out;
+    }
+    if hit_byte_offsets.len() == 1 {
+        return collect_impl_self_ty_tokens_for_header_hit(src, hit_byte_offsets[0]);
+    }
+    // Single zero-body skeleton parse over `src` (only impl headers are needed to find enclosing
+    // `IMPL` spans, then `collect_direct_impl_self_ty_tokens` lexes each matched impl span once!).
+    let tree = SyntaxTree::build_for_range(src, 0, 0, 0);
+    let mut seen_impl_spans: FxHashSet<(u32, u32)> = FxHashSet::default();
+    for &hit_off in hit_byte_offsets {
+        let Some(tid) = tree.find_token_at(hit_off) else {
+            continue;
+        };
+        let Some(impl_nid) = crate::engine::nav::find_enclosing_impl_before_trait(
+            &tree,
+            tree.tokens[tid as usize].parent,
+        ) else {
+            continue;
+        };
+        let impl_node = &tree.nodes[impl_nid as usize];
+        let span_key = (impl_node.byte_start, impl_node.byte_end);
+        if !seen_impl_spans.insert(span_key) {
+            continue;
+        }
+        if let Some((fs, fl)) = crate::engine::nav::impl_self_ty_focus_span(&tree, impl_nid)
+            && hit_off >= fs
+            && hit_off < fs.saturating_add(fl)
+        {
+            collect_direct_impl_self_ty_tokens(
+                src,
+                impl_node.byte_start,
+                impl_node.byte_end,
+                &mut out,
+            );
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn matching_nested_fn_call_token(
     tree: &SyntaxTree,
     src: &str,

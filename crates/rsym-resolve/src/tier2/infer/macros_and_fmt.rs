@@ -1530,6 +1530,89 @@ pub(in crate::tier2) fn wrap_unwrap_expected(inner: &TypeExpr) -> TypeExpr {
     w
 }
 
+#[inline]
+pub(in crate::tier2) fn is_expected_sentinel(ty: &TypeExpr) -> bool {
+    matches!(
+        ty.head_name(),
+        Some(UNWRAP_EXPECTED_SENTINEL | ITER_ITEM_EXPECTED_SENTINEL)
+    )
+}
+
+pub(in crate::tier2) fn wrap_iter_item_expected(item: &TypeExpr) -> TypeExpr {
+    let mut w = TypeExpr::simple(ITER_ITEM_EXPECTED_SENTINEL);
+    w.args = vec![item.clone()];
+    w
+}
+
+#[inline]
+pub(in crate::tier2) fn unwrap_iter_item_expected(
+    expected: Option<&TypeExpr>,
+) -> Option<&TypeExpr> {
+    let exp = expected?;
+    (exp.head_name() == Some(ITER_ITEM_EXPECTED_SENTINEL))
+        .then(|| exp.args.first())
+        .flatten()
+}
+
+/// Derive the expected iterator `Item` type from a known `.collect()` target collection type
+/// (e.g. `Vec<String>` -> `String`, `Result<Vec<T>, E>` -> `Result<T, E>`, `Option<Vec<T>>` ->
+/// `Option<T>`, `HashMap<K, V>` -> `(K, V)`). Returns `None` when multiple valid item types
+/// exist (e.g. `String`, which can be collected from `char`, `&str`, or `String`) or when the
+/// item type is still a wildcard `_`.
+pub(in crate::tier2) fn expected_collect_item_type(target: &TypeExpr) -> Option<TypeExpr> {
+    if target.is_tuple() && target.args.len() == 2 {
+        let a = expected_collect_item_type(&target.args[0])?;
+        let b = expected_collect_item_type(&target.args[1])?;
+        return Some(TypeExpr::tuple(vec![a, b]));
+    }
+    let head = target.head_name()?;
+    match head {
+        "Vec" | "HashSet" | "BTreeSet" | "FxHashSet" | "VecDeque" | "LinkedList" | "BinaryHeap"
+        | "IndexSet" => {
+            let elem = target.args.first()?;
+            (elem.head_name() != Some("_")).then(|| elem.clone())
+        }
+        "Box" | "Arc" | "Rc" | "Cow" => {
+            let inner = target.args.first()?;
+            if inner.is_slice()
+                && let Some(elem) = inner.args.first()
+                && elem.head_name() != Some("_")
+            {
+                return Some(elem.clone());
+            }
+            None
+        }
+        "HashMap" | "BTreeMap" | "FxHashMap" | "IndexMap" => {
+            let k = target.args.first()?;
+            let v = target.args.get(1)?;
+            if k.head_name() == Some("_") && v.head_name() == Some("_") {
+                return None;
+            }
+            Some(TypeExpr::tuple(vec![k.clone(), v.clone()]))
+        }
+        "Result" => {
+            let ok_target = target.args.first()?;
+            let inner_item = expected_collect_item_type(ok_target)?;
+            let err_ty = target
+                .args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| TypeExpr::simple("_"));
+            let mut r = TypeExpr::simple("Result");
+            r.args = vec![inner_item, err_ty];
+            Some(r)
+        }
+        "Option" => {
+            let some_target = target.args.first()?;
+            let inner_item = expected_collect_item_type(some_target)?;
+            let mut o = TypeExpr::simple("Option");
+            o.args = vec![inner_item];
+            Some(o)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn make_impl_fn_once(params: Vec<TypeExpr>, ret: Option<TypeExpr>) -> TypeExpr {
     let out = ret.unwrap_or_else(|| TypeExpr::simple("()"));
     TypeExpr {

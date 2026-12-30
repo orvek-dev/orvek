@@ -1468,6 +1468,74 @@ impl Resolver {
         })
     }
 
+    /// Canonical owning module path (`"crate"` or `"crate::a::b"`) for either a shard or overlay def.
+    pub(crate) fn def_module_path(
+        &self,
+        id: GlobalDefId,
+        overlay: Option<&DirtyOverlay>,
+    ) -> Option<String> {
+        if is_overlay_def(id.local_def) {
+            let ov = overlay?;
+            let (of, odef) = ov.get_def(id)?;
+            return Some(if odef.inline_mod_path.is_empty() {
+                of.base_module_path.clone()
+            } else {
+                format!(
+                    "{}::{}",
+                    of.base_module_path,
+                    odef.inline_mod_path.join("::")
+                )
+            });
+        }
+        let shard = self.cache.get_shard(id.crate_id)?;
+        let view = shard.view();
+        if (id.local_def as usize) >= view.defs().len() {
+            return None;
+        }
+        let owner_mod = Self::def_owner_mod_fast(&view, id.local_def);
+        Some(Self::module_path_fast(&view, owner_mod))
+    }
+
+    /// Verify that an overlay def and a shard def in the same crate originate from the same source file.
+    pub(crate) fn def_file_provenance_matches(
+        &self,
+        overlay_id: GlobalDefId,
+        shard_id: GlobalDefId,
+        overlay: Option<&DirtyOverlay>,
+    ) -> bool {
+        if overlay_id.crate_id != shard_id.crate_id {
+            return false;
+        }
+        let Some(ov) = overlay else {
+            return false;
+        };
+        let Some((of, odef)) = ov.get_def(overlay_id) else {
+            return false;
+        };
+        let Some(shard) = self.cache.get_shard(shard_id.crate_id) else {
+            return false;
+        };
+        let view = shard.view();
+        let Some(srec) = view.defs().get(shard_id.local_def as usize) else {
+            return false;
+        };
+        if odef.source_file_idx == 0 {
+            if of.file_id != u16::MAX && srec.file_id == of.file_id {
+                return true;
+            }
+            let shard_path = std::path::Path::new(view.file_path(srec.file_id));
+            of.path == shard_path
+                || rsym_store::canonicalize_clean(&of.path)
+                    == rsym_store::canonicalize_clean(shard_path)
+        } else {
+            let (ov_path, _) = of.source_for_def(odef);
+            let shard_path = std::path::Path::new(view.file_path(srec.file_id));
+            ov_path == shard_path
+                || rsym_store::canonicalize_clean(ov_path)
+                    == rsym_store::canonicalize_clean(shard_path)
+        }
+    }
+
     /// Direct child defs of a struct/enum/trait/impl (works uniformly for shard & overlay).
     pub(crate) fn def_children(
         &self,
