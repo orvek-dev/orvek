@@ -644,7 +644,8 @@ fn compat_detects_copied_workspace_missing_manifest_missing_shards_and_version_m
     fs::write(&ext_shard_path, &ext_shard_backup).unwrap();
 
     // 6. WorldHeader.semantic_version vs WorldHeader.version inspection distinction!
-    let orig_world_bytes = fs::read(&world_path).unwrap();
+    let world_data_path = rsym_store::resolve_world_data_path(&world_path);
+    let orig_world_bytes = fs::read(&world_data_path).unwrap();
     let hdr_sz = std::mem::size_of::<WorldHeader>();
 
     // 6a. SemanticVersionMismatch (format_version == 1, semantic_version == 99)
@@ -653,7 +654,7 @@ fn compat_detects_copied_workspace_missing_manifest_missing_shards_and_version_m
         let h: &mut WorldHeader = bytemuck::from_bytes_mut(&mut sem_bytes[..hdr_sz]);
         h.semantic_version = 99;
     }
-    fs::write(&world_path, &sem_bytes).unwrap();
+    fs::write(&world_data_path, &sem_bytes).unwrap();
     let sem_info = inspect_world_header(&world_path).expect("inspect semantic mismatch");
     assert_eq!(sem_info.format_version, FORMAT_VERSION);
     assert_eq!(sem_info.semantic_version, 99);
@@ -684,7 +685,7 @@ fn compat_detects_copied_workspace_missing_manifest_missing_shards_and_version_m
         let h: &mut WorldHeader = bytemuck::from_bytes_mut(&mut fmt_bytes[..hdr_sz]);
         h.version = 77;
     }
-    fs::write(&world_path, &fmt_bytes).unwrap();
+    fs::write(&world_data_path, &fmt_bytes).unwrap();
     let fmt_rep = check_index_compatibility(
         &world_path,
         Some(&opts.manifest_path),
@@ -704,7 +705,7 @@ fn compat_detects_copied_workspace_missing_manifest_missing_shards_and_version_m
     assert!(MmapWorld::open(&world_path).is_err());
 
     // Restore valid world and check missing stamp -> Unverifiable(MissingStamp).
-    fs::write(&world_path, &orig_world_bytes).unwrap();
+    fs::write(&world_data_path, &orig_world_bytes).unwrap();
     fs::remove_file(world_stamp_path(&world_path)).unwrap();
     let no_stamp_rep = check_index_compatibility(
         &world_path,
@@ -1482,13 +1483,14 @@ fn copied_workspace_and_semantic_mismatch_reject_incremental_fast_path_and_rebui
     );
 
     // Semantic version mismatch in `world.ridx` must ALSO reject incremental fast path & rebuild to s1.
-    let mut world_bytes = fs::read(&copied_world).unwrap();
+    let copied_data_path = rsym_store::resolve_world_data_path(&copied_world);
+    let mut world_bytes = fs::read(&copied_data_path).unwrap();
     let hdr_sz = std::mem::size_of::<WorldHeader>();
     {
         let h: &mut WorldHeader = bytemuck::from_bytes_mut(&mut world_bytes[..hdr_sz]);
         h.semantic_version = SEMANTIC_VERSION + 5;
     }
-    fs::write(&copied_world, &world_bytes).unwrap();
+    fs::write(&copied_data_path, &world_bytes).unwrap();
     let mut sem_plan = IndexPlan::load(&copied_world).unwrap();
     sem_plan.world_sig = world_file_sig(&copied_world).unwrap();
     sem_plan.save(&copied_world).unwrap();
@@ -1748,7 +1750,8 @@ fn compat_pointer_snapshot_corrupt_stamp_manifest_mismatch_config_nostd_and_gc_s
     //    and `run_cache_gc` protects all shards referenced by the pointer snapshot!
     let snap_name = "world.999.1.snap.ridx";
     let snap_path = default_world_dir(&ws).join(snap_name);
-    fs::rename(&world_path, &snap_path).unwrap();
+    let existing_data_path = rsym_store::resolve_world_data_path(&world_path);
+    fs::rename(&existing_data_path, &snap_path).unwrap();
     fs::write(&world_path, format!("RSYM_PTR\n{snap_name}\n")).unwrap();
     let ptr_sig = world_file_sig(&world_path).expect("pointer world sig");
     let mut ptr_lines = orig_stamp.lines();
@@ -1895,7 +1898,7 @@ fn compat_concurrent_writer_churn_never_false_reports_corrupt_or_missing_shard()
 
     // Continuously republish `world.ridx` + `world.ridx.stamp` with alternating valid snapshots
     // while another thread checks `check_index_compatibility` in a tight loop.
-    let snap_a = fs::read(&world_path).unwrap();
+    let snap_a = fs::read(rsym_store::resolve_world_data_path(&world_path)).unwrap();
     let stamp_p = world_stamp_path(&world_path);
     let stamp_orig = fs::read_to_string(&stamp_p).unwrap();
     let mut lines = stamp_orig.lines();
@@ -1919,7 +1922,7 @@ fn compat_concurrent_writer_churn_never_false_reports_corrupt_or_missing_shard()
             // Flip mtime/bytes slightly? Keep valid `world.ridx` bytes; touching mtime via atomic
             // rewrite changes `world_file_sig` cleanly on every publish.
             let _ = fs::write(&tmp_w, &snap_a);
-            let _ = rsym_store::atomic_replace_file(&tmp_w, &wp_w);
+            let _ = rsym_store::publish_world_atomic(&tmp_w, &wp_w);
             if let Some((wlen, wsec, wnsec)) = world_file_sig(&wp_w) {
                 let hdr = format!(
                     "{} {} {} {} {} {wlen} {wsec} {wnsec} {} {}",
