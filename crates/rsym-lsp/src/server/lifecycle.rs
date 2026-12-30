@@ -2941,11 +2941,13 @@ pub(super) fn poll_fallback_watched_files(state: &mut ServerState) -> bool {
     if state.indexing_in_flight || !state.manifest_path.is_file() {
         return false;
     }
-    let interval_ms = std::env::var("RSYM_FALLBACK_POLL_MS")
+    let interval_override = std::env::var("RSYM_FALLBACK_POLL_MS")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0);
-    let interval = interval_ms
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if interval_override == Some(0) {
+        return false;
+    }
+    let interval = interval_override
         .map(Duration::from_millis)
         .unwrap_or(FALLBACK_WATCHER_RECHECK_INTERVAL);
     if state.last_fallback_sig_check.elapsed() < interval {

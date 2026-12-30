@@ -664,10 +664,14 @@ def run_repo_refactor_bench(
     rename_cands = discover_rename_candidates(ws_dir, rs_files, rng, rename_samples)
     action_sites = discover_code_action_sites(ws_dir, rs_files, rng, action_samples)
 
-    # Start persistent rsym-lsp on the isolated workspace copy
+    # Start persistent rsym-lsp on the isolated workspace copy.
+    # Disable fallback disk-polling because this harness mutates & restores disk files
+    # externally during `cargo check` while testing against the initial static snapshot.
+    lsp_env = dict(env)
+    lsp_env["RSYM_FALLBACK_POLL_MS"] = "0"
     client = GenericLspClient(
         [lsp_bin, "--manifest-path", os.path.join(ws_dir, "Cargo.toml"), "--world", world_path, "--no-diagnostics"],
-        env=env,
+        env=lsp_env,
     )
     client.request("initialize", {"rootUri": file_uri(ws_dir), "capabilities": {}})
     client.notify("initialized", {})
