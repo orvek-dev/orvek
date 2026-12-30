@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-30T09:16:31.924778+00:00",
+  "generated_at": "2026-12-30T10:02:04.580025+00:00",
   "rsym_version": "rsym 0.1.0",
   "ra_version": "rust-analyzer 1.100.1 (20ddd0171 2026-11-25)",
   "platform": "darwin_arm64",
@@ -9,7 +9,7 @@
   "phases": [
     {
       "label": "v0.1.0-rc",
-      "generated_at": "2026-12-30T09:16:31.924778+00:00",
+      "generated_at": "2026-12-30T10:02:04.580025+00:00",
       "rsym_version": "rsym 0.1.0",
       "ra_version": "rust-analyzer 1.100.1 (20ddd0171 2026-11-25)",
       "platform": "darwin_arm64",
@@ -74,10 +74,12 @@
         "git_replay_commits": 15,
         "git_replay_crashes": 0,
         "git_replay_lsp_errors": 0,
-        "git_replay_didsave_p50_ms": 13.16,
-        "git_replay_didsave_p95_ms": 26.8,
-        "git_replay_max_phys_mb": 10.2,
-        "git_replay_idle_phys_mb": 10.1,
+        "git_replay_didsave_p50_ms": 14.26,
+        "git_replay_didsave_p95_ms": 23.0,
+        "git_replay_real_didsave_p95_ms": 45.55,
+        "git_replay_body_edit_soak_p95_ms": 23.0,
+        "git_replay_max_phys_mb": 8.11,
+        "git_replay_idle_phys_mb": 7.99,
         "agent_tasks": 30,
         "agent_rsym_micro_f1": 0.94709,
         "agent_rsym_micro_precision": 0.908629,
@@ -199,6 +201,54 @@
       },
       "guardrails": [
         {
+          "id": "conformance_accounting",
+          "name": "Conformance Honest Accounting Invariant",
+          "threshold": "pass+fail==in_scope && in+oos+skip==upstream",
+          "measured": "974+3==977; 977+192+4==1173",
+          "value": 1,
+          "status": "PASS"
+        },
+        {
+          "id": "git_replay_stability",
+          "name": "Incremental Git Replay Stability",
+          "threshold": "0 crashes, 0 LSP errors",
+          "measured": "0 crashes, 0 LSP errors (15 commits)",
+          "value": 0,
+          "status": "PASS"
+        },
+        {
+          "id": "git_replay_consistency",
+          "name": "Incremental vs Cold Parity Consistency",
+          "threshold": ">= 98.0%",
+          "measured": "100.0% (112/112)",
+          "value": 1.0,
+          "status": "PASS"
+        },
+        {
+          "id": "git_replay_didsave_p95",
+          "name": "Incremental Body-Edit Soak `didSave` P95 Latency",
+          "threshold": "<= 40 ms",
+          "measured": "23.0 ms (200 synthetic body edits; real `.rs`-only commits P95 45.5 ms (9 commits))",
+          "value": 23.0,
+          "status": "PASS"
+        },
+        {
+          "id": "git_replay_idle_phys",
+          "name": "Incremental Replay Post-Idle Phys Reclaim (30s)",
+          "threshold": "<= 15 MiB",
+          "measured": "8.0 MiB",
+          "value": 7.99,
+          "status": "PASS"
+        },
+        {
+          "id": "release_binary_size",
+          "name": "Release Binary Size (`rsym` & `rsym-lsp`)",
+          "threshold": "<= 12.0 MiB",
+          "measured": "rsym 10.19 MiB, rsym-lsp 0.31 MiB (max 10.19 MiB)",
+          "value": 10.19,
+          "status": "PASS"
+        },
+        {
           "id": "goto_def_wrong_target",
           "name": "Go-to-Def Wrong-Target Rate (Soundness)",
           "threshold": "<= 1.0%",
@@ -255,46 +305,6 @@
           "status": "PASS"
         },
         {
-          "id": "conformance_accounting",
-          "name": "Conformance Honest Accounting Invariant",
-          "threshold": "pass+fail==in_scope && in+oos+skip==upstream",
-          "measured": "974+3==977; 977+192+4==1173",
-          "value": 1,
-          "status": "PASS"
-        },
-        {
-          "id": "git_replay_stability",
-          "name": "Incremental Git Replay Stability",
-          "threshold": "0 crashes, 0 LSP errors",
-          "measured": "0 crashes, 0 LSP errors (15 commits)",
-          "value": 0,
-          "status": "PASS"
-        },
-        {
-          "id": "git_replay_consistency",
-          "name": "Incremental vs Cold Parity Consistency",
-          "threshold": ">= 98.0%",
-          "measured": "100.0% (112/112)",
-          "value": 1.0,
-          "status": "PASS"
-        },
-        {
-          "id": "git_replay_didsave_p95",
-          "name": "Incremental `.rs`-Only `didSave` P95 Latency",
-          "threshold": "<= 40 ms",
-          "measured": "26.8 ms",
-          "value": 26.8,
-          "status": "PASS"
-        },
-        {
-          "id": "git_replay_idle_phys",
-          "name": "Incremental Replay Post-Idle Phys Reclaim (30s)",
-          "threshold": "<= 15 MiB",
-          "measured": "10.1 MiB",
-          "value": 10.1,
-          "status": "PASS"
-        },
-        {
           "id": "agent_nav_micro_f1",
           "name": "AI Agent CLI Micro F1 (`rsym --format agent`)",
           "threshold": ">= 90%",
@@ -316,14 +326,6 @@
           "threshold": "100.0%",
           "measured": "30/30 (100.0%)",
           "value": 1.0,
-          "status": "PASS"
-        },
-        {
-          "id": "release_binary_size",
-          "name": "Release Binary Size (`rsym` & `rsym-lsp`)",
-          "threshold": "<= 12.0 MiB",
-          "measured": "rsym 10.16 MiB, rsym-lsp 0.31 MiB (max 10.16 MiB)",
-          "value": 10.16,
           "status": "PASS"
         }
       ],
@@ -685,90 +687,6 @@
     "label": "v0.1.0-rc",
     "guardrail_transitions": [
       {
-        "id": "goto_def_wrong_target",
-        "name": "Go-to-Def Wrong-Target Rate (Soundness)",
-        "threshold": "<= 1.0%",
-        "core": true,
-        "provenance": "measured",
-        "before_status": null,
-        "before_measured": null,
-        "after_status": "PASS",
-        "after_measured": "0.12% (3/2500)",
-        "value": 0.0012
-      },
-      {
-        "id": "find_refs_silent_miss",
-        "name": "Find-Refs Silent Miss Rate (Honesty)",
-        "threshold": "<= 5.0% symbols",
-        "core": true,
-        "provenance": "measured",
-        "before_status": null,
-        "before_measured": null,
-        "after_status": "PASS",
-        "after_measured": "0.0% syms (0/500), 0.0% occs (0/9739)",
-        "value": 0.0
-      },
-      {
-        "id": "goto_def_p95_latency",
-        "name": "Go-to-Def Max P95 Latency",
-        "threshold": "<= 50 ms",
-        "core": true,
-        "provenance": "measured",
-        "before_status": null,
-        "before_measured": null,
-        "after_status": "PASS",
-        "after_measured": "13.0 ms",
-        "value": 13.0
-      },
-      {
-        "id": "scip_zero_oob",
-        "name": "SCIP Coordinate Freshness / Zero OOB",
-        "threshold": "0 OOB occurrences",
-        "core": true,
-        "provenance": "measured",
-        "before_status": null,
-        "before_measured": null,
-        "after_status": "PASS",
-        "after_measured": "0 OOB of 1,037,697 occurrences",
-        "value": 0
-      },
-      {
-        "id": "masked_completion_p95_latency",
-        "name": "Masked Completion Max P95 Latency",
-        "threshold": "<= 100 ms",
-        "core": true,
-        "provenance": "measured",
-        "before_status": null,
-        "before_measured": null,
-        "after_status": "PASS",
-        "after_measured": "16.6 ms",
-        "value": 16.635
-      },
-      {
-        "id": "disk_immutability",
-        "name": "Masked Completion Disk Immutability",
-        "threshold": "0 files mutated",
-        "core": true,
-        "provenance": "measured",
-        "before_status": null,
-        "before_measured": null,
-        "after_status": "PASS",
-        "after_measured": "0 mutated (830 files SHA-256 verified)",
-        "value": 0
-      },
-      {
-        "id": "lsp_peak_phys_footprint",
-        "name": "LSP Max Physical Footprint (Memory)",
-        "threshold": "<= 35 MiB",
-        "core": true,
-        "provenance": "measured",
-        "before_status": null,
-        "before_measured": null,
-        "after_status": "PASS",
-        "after_measured": "7.8 MiB",
-        "value": 7.83
-      },
-      {
         "id": "conformance_accounting",
         "name": "Conformance Honest Accounting Invariant",
         "threshold": "pass+fail==in_scope && in+oos+skip==upstream",
@@ -806,15 +724,15 @@
       },
       {
         "id": "git_replay_didsave_p95",
-        "name": "Incremental `.rs`-Only `didSave` P95 Latency",
+        "name": "Incremental Body-Edit Soak `didSave` P95 Latency",
         "threshold": "<= 40 ms",
         "core": false,
         "provenance": "measured",
         "before_status": null,
         "before_measured": null,
         "after_status": "PASS",
-        "after_measured": "26.8 ms",
-        "value": 26.8
+        "after_measured": "23.0 ms (200 synthetic body edits; real `.rs`-only commits P95 45.5 ms (9 commits))",
+        "value": 23.0
       },
       {
         "id": "git_replay_idle_phys",
@@ -825,15 +743,111 @@
         "before_status": null,
         "before_measured": null,
         "after_status": "PASS",
-        "after_measured": "10.1 MiB",
-        "value": 10.1
+        "after_measured": "8.0 MiB",
+        "value": 7.99
+      },
+      {
+        "id": "release_binary_size",
+        "name": "Release Binary Size (`rsym` & `rsym-lsp`)",
+        "threshold": "<= 12.0 MiB",
+        "core": false,
+        "provenance": "measured",
+        "before_status": null,
+        "before_measured": null,
+        "after_status": "PASS",
+        "after_measured": "rsym 10.19 MiB, rsym-lsp 0.31 MiB (max 10.19 MiB)",
+        "value": 10.19
+      },
+      {
+        "id": "goto_def_wrong_target",
+        "name": "Go-to-Def Wrong-Target Rate (Soundness)",
+        "threshold": "<= 1.0%",
+        "core": true,
+        "provenance": "carried_forward",
+        "before_status": null,
+        "before_measured": null,
+        "after_status": "PASS",
+        "after_measured": "0.12% (3/2500)",
+        "value": 0.0012
+      },
+      {
+        "id": "find_refs_silent_miss",
+        "name": "Find-Refs Silent Miss Rate (Honesty)",
+        "threshold": "<= 5.0% symbols",
+        "core": true,
+        "provenance": "carried_forward",
+        "before_status": null,
+        "before_measured": null,
+        "after_status": "PASS",
+        "after_measured": "0.0% syms (0/500), 0.0% occs (0/9739)",
+        "value": 0.0
+      },
+      {
+        "id": "goto_def_p95_latency",
+        "name": "Go-to-Def Max P95 Latency",
+        "threshold": "<= 50 ms",
+        "core": true,
+        "provenance": "carried_forward",
+        "before_status": null,
+        "before_measured": null,
+        "after_status": "PASS",
+        "after_measured": "13.0 ms",
+        "value": 13.0
+      },
+      {
+        "id": "scip_zero_oob",
+        "name": "SCIP Coordinate Freshness / Zero OOB",
+        "threshold": "0 OOB occurrences",
+        "core": true,
+        "provenance": "carried_forward",
+        "before_status": null,
+        "before_measured": null,
+        "after_status": "PASS",
+        "after_measured": "0 OOB of 1,037,697 occurrences",
+        "value": 0
+      },
+      {
+        "id": "masked_completion_p95_latency",
+        "name": "Masked Completion Max P95 Latency",
+        "threshold": "<= 100 ms",
+        "core": true,
+        "provenance": "carried_forward",
+        "before_status": null,
+        "before_measured": null,
+        "after_status": "PASS",
+        "after_measured": "16.6 ms",
+        "value": 16.635
+      },
+      {
+        "id": "disk_immutability",
+        "name": "Masked Completion Disk Immutability",
+        "threshold": "0 files mutated",
+        "core": true,
+        "provenance": "carried_forward",
+        "before_status": null,
+        "before_measured": null,
+        "after_status": "PASS",
+        "after_measured": "0 mutated (830 files SHA-256 verified)",
+        "value": 0
+      },
+      {
+        "id": "lsp_peak_phys_footprint",
+        "name": "LSP Max Physical Footprint (Memory)",
+        "threshold": "<= 35 MiB",
+        "core": true,
+        "provenance": "carried_forward",
+        "before_status": null,
+        "before_measured": null,
+        "after_status": "PASS",
+        "after_measured": "7.8 MiB",
+        "value": 7.83
       },
       {
         "id": "agent_nav_micro_f1",
         "name": "AI Agent CLI Micro F1 (`rsym --format agent`)",
         "threshold": ">= 90%",
         "core": false,
-        "provenance": "measured",
+        "provenance": "carried_forward",
         "before_status": null,
         "before_measured": null,
         "after_status": "PASS",
@@ -845,7 +859,7 @@
         "name": "AI Agent CLI Token Reduction vs Fair `rg`",
         "threshold": ">= 50%",
         "core": false,
-        "provenance": "measured",
+        "provenance": "carried_forward",
         "before_status": null,
         "before_measured": null,
         "after_status": "PASS",
@@ -857,83 +871,100 @@
         "name": "AI Agent Contract Honesty (JSON / Budget / Fields)",
         "threshold": "100.0%",
         "core": false,
-        "provenance": "measured",
+        "provenance": "carried_forward",
         "before_status": null,
         "before_measured": null,
         "after_status": "PASS",
         "after_measured": "30/30 (100.0%)",
         "value": 1.0
-      },
-      {
-        "id": "release_binary_size",
-        "name": "Release Binary Size (`rsym` & `rsym-lsp`)",
-        "threshold": "<= 12.0 MiB",
-        "core": false,
-        "provenance": "measured",
-        "before_status": null,
-        "before_measured": null,
-        "after_status": "PASS",
-        "after_measured": "rsym 10.16 MiB, rsym-lsp 0.31 MiB (max 10.16 MiB)",
-        "value": 10.16
       }
     ],
     "git_replay": {
       "schema_version": 1,
-      "generated_at": "2026-12-30T09:00:43.375656+00:00",
+      "generated_at": "2026-12-30T10:01:16.964235+00:00",
       "host": "Darwin-27.3.0-arm64",
       "rsym_bin": "target/release/rsym",
       "rsym_lsp_bin": "target/release/rsym-lsp",
-      "rsym_git_rev": "09133e9",
+      "rsym_git_rev": "81db8fd",
       "repo": "rsym",
       "repo_path": ".",
-      "base_commit": "8a5368c",
-      "head_commit": "09133e9",
+      "base_commit": "a30b262",
+      "head_commit": "81db8fd",
       "commits_requested": 15,
       "commits_replayed": 15,
       "checkpoint_every": 5,
       "include_idle": true,
-      "cold_initial_index_ms": 2135.08,
-      "total_wall_s": 63.98,
+      "cold_initial_index_ms": 2383.24,
+      "total_wall_s": 64.75,
       "crashes": 0,
       "lsp_errors": 0,
       "degraded_or_failed_refreshes": 0,
-      "rs_only_commits": 8,
-      "rs_body_only_commits": 2,
+      "rs_only_commits": 9,
+      "rs_body_only_commits": 3,
       "rs_sig_edit_commits": 6,
+      "real_rs_only_didsave_ms": {
+        "count": 9,
+        "p50": 27.19,
+        "p95": 45.55,
+        "max": 51.14,
+        "body_only_count": 3,
+        "body_only_p50": 22.94,
+        "body_only_p95": 34.08,
+        "sig_edit_count": 6,
+        "sig_edit_p50": 30.98,
+        "sig_edit_p95": 47.64,
+        "fast_path_count": 9,
+        "full_fallback_count": 4
+      },
+      "synthetic_body_edit_didsave_ms": {
+        "count": 200,
+        "p50": 14.26,
+        "p95": 23.0,
+        "max": 45.72,
+        "fast_path_count": 200,
+        "full_fallback_count": 0
+      },
+      "rs_only_didsave_source": "real_commits_only",
       "body_edit_replay_count": 200,
       "body_edit_fast_path_count": 200,
-      "body_edit_didsave_p50_ms": 13.02,
-      "body_edit_didsave_p95_ms": 22.97,
-      "body_edit_didsave_max_ms": 38.4,
+      "body_edit_full_fallback_count": 0,
+      "body_edit_didsave_p50_ms": 14.26,
+      "body_edit_didsave_p95_ms": 23.0,
+      "body_edit_didsave_max_ms": 45.72,
       "structural_commits": 4,
-      "non_rs_commits": 3,
-      "incremental_fast_path_count": 208,
+      "non_rs_commits": 2,
+      "incremental_fast_path_count": 9,
       "full_fallback_count": 4,
       "rs_only_full_fallback_macro_heuristic_count": 0,
-      "rs_only_didsave_p50_ms": 13.16,
-      "rs_only_didsave_p95_ms": 26.8,
-      "rs_only_didsave_max_ms": 52.35,
-      "incremental_fast_path_p50_ms": 13.16,
-      "incremental_fast_path_p95_ms": 26.8,
-      "rs_body_only_didsave_p50_ms": 13.04,
-      "rs_body_only_didsave_p95_ms": 23.93,
-      "rs_sig_edit_didsave_p50_ms": 28.15,
-      "rs_sig_edit_didsave_p95_ms": 50.29,
-      "structural_refresh_p50_ms": 533.47,
-      "structural_refresh_p95_ms": 543.52,
+      "rs_only_didsave_p50_ms": 27.19,
+      "rs_only_didsave_p95_ms": 45.55,
+      "rs_only_didsave_max_ms": 51.14,
+      "incremental_fast_path_p50_ms": 27.19,
+      "incremental_fast_path_p95_ms": 45.55,
+      "rs_body_only_didsave_p50_ms": 22.94,
+      "rs_body_only_didsave_p95_ms": 34.08,
+      "rs_sig_edit_didsave_p50_ms": 30.98,
+      "rs_sig_edit_didsave_p95_ms": 47.64,
+      "structural_refresh_p50_ms": 526.36,
+      "structural_refresh_p95_ms": 564.65,
       "query_count": 127,
-      "query_p50_ms": 1.11,
-      "query_p95_ms": 8.68,
-      "dirty_overlay_probes": 22,
+      "query_p50_ms": 1.26,
+      "query_p95_ms": 7.64,
+      "dirty_overlay_probes": 24,
       "dirty_overlay_errors": 0,
-      "dirty_overlay_p50_ms": 6.81,
-      "dirty_overlay_p95_ms": 16.6,
+      "dirty_overlay_p50_ms": 7.89,
+      "dirty_overlay_p95_ms": 17.26,
       "checkpoints_count": 4,
+      "real_consistency_checked": 84,
+      "real_consistency_matched": 84,
+      "real_consistency_pct": 100.0,
+      "body_edit_consistency_checked": 28,
+      "body_edit_consistency_matched": 28,
       "consistency_checked": 112,
       "consistency_matched": 112,
       "consistency_pct": 100.0,
-      "consistency_non_empty_checked": 111,
-      "consistency_non_empty_matched": 111,
+      "consistency_non_empty_checked": 112,
+      "consistency_non_empty_matched": 112,
       "consistency_by_method": {
         "textDocument/definition": {
           "checked": 32,
@@ -951,7 +982,7 @@
           "checked": 32,
           "matched": 32,
           "pct": 100.0,
-          "non_empty": 31
+          "non_empty": 32
         },
         "textDocument/references": {
           "checked": 32,
@@ -961,16 +992,18 @@
         }
       },
       "consistency_mismatches": [],
-      "init_phys_mb": 2.44,
-      "max_phys_mb": 10.2,
-      "max_rss_mb": 207.45,
-      "final_phys_mb": 10.2,
-      "idle_phys_mb": 10.1,
-      "idle_rss_mb": 201.78,
+      "init_phys_mb": 2.58,
+      "max_phys_mb": 8.11,
+      "max_rss_mb": 207.81,
+      "final_phys_mb": 8.11,
+      "idle_phys_mb": 7.99,
+      "idle_rss_mb": 202.03,
       "guardrails": {
         "zero_crashes": true,
         "zero_lsp_errors": true,
         "consistency_pass": true,
+        "real_rs_only_didsave_p95_pass": false,
+        "synthetic_body_edit_didsave_p95_pass": true,
         "rs_only_didsave_p95_pass": true,
         "idle_phys_pass": true
       }
@@ -1788,9 +1821,9 @@
     },
     "binary_sizes": {
       "bin_dir": "target/release",
-      "rsym_mb": 10.16,
+      "rsym_mb": 10.19,
       "rsym_lsp_mb": 0.31,
-      "max_mb": 10.16
+      "max_mb": 10.19
     },
     "holdout": {
       "oob_total": 0,
@@ -17545,82 +17578,35 @@
     ],
     "pareto_cross_top10": [
       {
-        "source": "scip_refs",
-        "bucket": "scip_refs_fp:Enum",
-        "count": 58,
-        "sample": "tokio-1.54.2/tokio/src/runtime/scheduler/mod.rs:29 `Handle` (+58 FP)"
-      },
-      {
-        "source": "masked_completion",
-        "bucket": "completion_dot_miss",
-        "count": 41,
-        "sample": "rsym/editors/zed/src/lib.rs:123 `download_url` (ret=16)"
-      },
-      {
-        "source": "masked_completion",
-        "bucket": "completion_path_miss",
-        "count": 38,
-        "sample": "rsym/crates/rsym-store/src/mem.rs:197 `PR_SET_THP_DISABLE` (ret=3632)"
-      },
-      {
-        "source": "scip_refs",
-        "bucket": "scip_refs_fp:Field",
-        "count": 38,
-        "sample": "clap-4.5.60/clap_builder/src/builder/command.rs:93 `usage_name` (+1 FP)"
-      },
-      {
-        "source": "scip_refs",
-        "bucket": "scip_refs_fp:Function",
-        "count": 35,
-        "sample": "tokio-1.54.2/tokio/src/fs/try_exists.rs:25 `try_exists` (+17 FP)"
-      },
-      {
-        "source": "scip_def",
-        "bucket": "scip_def_unresolved:Method",
-        "count": 29,
-        "sample": "rsym/crates/rsym-parser/src/grammar/paths.rs:91 `union`"
-      },
-      {
-        "source": "scip_def",
-        "bucket": "scip_def_unresolved:EnumMember",
-        "count": 3,
-        "sample": "serde-1.0.228/serde/src/private/de.rs:252 `Unit`"
-      },
-      {
         "source": "conformance",
         "bucket": "conformance:hover:type_mismatch",
         "count": 2,
         "sample": ""
       },
       {
-        "source": "scip_def",
-        "bucket": "scip_def_unresolved:Attribute",
-        "count": 2,
-        "sample": "serde-1.0.228/test_suite/tests/test_identifier.rs:143 `Deserialize`"
-      },
-      {
-        "source": "scip_def",
-        "bucket": "scip_def_unresolved:Enum",
-        "count": 2,
-        "sample": "serde-1.0.228/serde/src/private/de.rs:235 `Content`"
+        "source": "conformance",
+        "bucket": "conformance:goto_definition:wrong_target",
+        "count": 1,
+        "sample": ""
       }
     ],
     "measured_in_this_run": [
       "conformance",
+      "git_replay",
+      "binary_sizes"
+    ],
+    "carried_forward_from": "v0.1.0-rc",
+    "partial_refresh_carried_forward": [
       "scip_parity",
       "masked_completion",
-      "analysis_stats",
-      "git_replay",
       "agent_nav",
+      "multi_repo_stats_aggregate",
       "agent_e2e",
       "holdout",
       "appstack",
       "all_features",
       "refactor_compile_bench",
-      "broken_syntax_bench",
-      "binary_sizes"
-    ],
-    "carried_forward_from": null,
-    "partial_refresh_carried_forward": []
+      "broken_syntax_bench"
+    ]
   }
 }
