@@ -16,6 +16,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -271,6 +272,7 @@ jobs:
     name: Package VS Code Extensions (.vsix)
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -349,7 +351,7 @@ jobs:
               chmod +x "editors/vscode/bin/${bin_name}"
             fi
             local out_file="${OUT_DIR}/rsym-${vsix_target}-${EXT_VER}.vsix"
-            (cd editors/vscode && npx --yes @vscode/vsce@3.4.2 package --no-dependencies --target "${vsix_target}" -o "${out_file}")
+            (cd editors/vscode && npx --yes @vscode/vsce@4.1.1 package --no-dependencies --target "${vsix_target}" -o "${out_file}")
             rm -rf editors/vscode/bin "${stage}"
           }
 
@@ -361,7 +363,7 @@ jobs:
 
           # Universal fallback VSIX (no bundled binary; uses rsym.server.path or PATH)
           rm -rf editors/vscode/bin
-          (cd editors/vscode && npx --yes @vscode/vsce@3.4.2 package --no-dependencies -o "${OUT_DIR}/rsym-universal-${EXT_VER}.vsix")
+          (cd editors/vscode && npx --yes @vscode/vsce@4.1.1 package --no-dependencies -o "${OUT_DIR}/rsym-universal-${EXT_VER}.vsix")
 
           cd "${OUT_DIR}"
           for f in *.vsix; do
@@ -382,6 +384,7 @@ jobs:
     needs: [build, package-vscode]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -411,15 +414,23 @@ jobs:
     needs: [package-vscode]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
       - name: Download VSIX artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: vscode-vsix
           path: artifacts
 
-      - name: Publish platform-specific VSIXs (when VSCE_PAT is configured)
-        if: ${{ env.VSCE_PAT != '' }}
+      - name: Publish platform-specific VSIXs (OIDC Trusted Publishing or VSCE_PAT)
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         shell: bash
@@ -428,19 +439,37 @@ jobs:
           # Only publish platform-specific VSIXs to Marketplaces (mixing target-less universal VSIX
           # with targeted VSIXs on the same version is rejected by VS Code Marketplace).
           # `--skip-duplicate` keeps retries idempotent if an earlier target already published.
+          shopt -s nullglob
+          VSIXS=()
           for vsix in artifacts/rsym-*.vsix; do
             case "$(basename "${vsix}")" in
               rsym-universal-*.vsix) continue ;;
             esac
-            npx --yes @vscode/vsce@3.4.2 publish --skip-duplicate --packagePath "${vsix}" -p "${VSCE_PAT}"
+            VSIXS+=("${vsix}")
           done
+          if [ "${#VSIXS[@]}" -eq 0 ]; then
+            echo "ERROR: No platform-specific VSIX files found under artifacts/" >&2
+            exit 1
+          fi
+          if [ -n "${VSCE_PAT}" ]; then
+            npx --yes @vscode/vsce@4.1.1 publish -p "${VSCE_PAT}" --skip-duplicate --packagePath "${VSIXS[@]}"
+          else
+            unset VSCE_PAT
+            npx --yes @vscode/vsce@4.1.1 publish --oidc --skip-duplicate --packagePath "${VSIXS[@]}"
+          fi
 
   publish-open-vsx:
     name: Publish to Open VSX Registry
     needs: [package-vscode]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
       - name: Download VSIX artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -455,9 +484,18 @@ jobs:
         run: |
           set -euo pipefail
           # `--skip-duplicate` keeps reruns idempotent if some platform targets already published.
+          shopt -s nullglob
+          VSIXS=()
           for vsix in artifacts/rsym-*.vsix; do
             case "$(basename "${vsix}")" in
               rsym-universal-*.vsix) continue ;;
             esac
-            npx --yes ovsx@0.10.2 publish --skip-duplicate "${vsix}" -p "${OVSX_PAT}"
+            VSIXS+=("${vsix}")
+          done
+          if [ "${#VSIXS[@]}" -eq 0 ]; then
+            echo "ERROR: No platform-specific VSIX files found under artifacts/" >&2
+            exit 1
+          fi
+          for vsix in "${VSIXS[@]}"; do
+            npx --yes ovsx@1.5.0 publish --skip-duplicate -p "${OVSX_PAT}" "${vsix}"
           done

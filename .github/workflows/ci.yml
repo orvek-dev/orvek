@@ -159,11 +159,11 @@ jobs:
           test -s out/extension.js
           test -x out/terminateProcess.sh
 
-      - name: Install Rust toolchain (with wasm32-wasip1 for Zed extension)
+      - name: Install Rust toolchain (with wasm32-wasip1/wasip2 for Zed extension)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
-          targets: wasm32-wasip1
+          targets: wasm32-wasip1, wasm32-wasip2
 
       - name: Rust cache (Zed extension)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -175,5 +175,8 @@ jobs:
       - name: Test and WASM-check Zed extension
         working-directory: editors/zed
         run: |
+          test -s LICENSE-MIT
+          test -s LICENSE-APACHE
           cargo test --locked
           cargo check --target wasm32-wasip1 --locked
+          cargo check --target wasm32-wasip2 --locked
