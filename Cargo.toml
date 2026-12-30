@@ -60,6 +60,13 @@ ra-ap-rustc_index = "0.170.1"
 ra-ap-rustc_next_trait_solver = "0.170.1"
 ra-ap-rustc_type_ir = "0.170.1"
 
+# Optimize third-party dependencies (e.g. `ra-ap-rustc_next_trait_solver`, `blake3`, `fst`,
+# `hashbrown`, `serde`) in dev/test builds while keeping workspace crates at `opt-level = 0`
+# for fast incremental rebuilds. Cuts CI & local `cargo test` execution time sharply with
+# zero effect on release builds.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "fat"

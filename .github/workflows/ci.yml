@@ -14,11 +14,14 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep panic file:line diagnostics while roughly halving `target/debug` and cache size.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -42,27 +45,43 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy, rust-src
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
+        with:
+          tool: nextest@0.9.154
+
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Check forbidden dependencies (no salsa / rowan / chalk / roaring)
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          if cargo tree --workspace --locked | grep -iE 'salsa|rowan|chalk|roaring'; then
-            echo "ERROR: Forbidden dependency detected!"
-            exit 1
-          fi
+          set -euo pipefail
+          cargo tree --locked --workspace --target all --color never --prefix none |
+            awk 'tolower($1) ~ /(salsa|rowan|chalk|roaring)/ {
+              print "ERROR: Forbidden dependency detected: " $0 > "/dev/stderr"
+              bad = 1
+            } END { exit bad }'
 
       - name: Clippy (all targets, warnings denied)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run workspace test suite
-        run: cargo test --workspace --locked
+      - name: Run workspace tests (nextest)
+        run: cargo nextest run --workspace --locked --no-fail-fast
+
+      - name: Run workspace doctests
+        run: cargo test --doc --workspace --locked
 
       - name: Check rustdoc (warnings denied)
+        if: matrix.os == 'ubuntu-latest'
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --locked
@@ -70,12 +89,17 @@ jobs:
       - name: Smoke test cargo install & CLI binaries
         shell: bash
         run: |
+          set -euo pipefail
           SMOKE_BASE="$(cygpath -m "${RUNNER_TEMP}" 2>/dev/null || printf '%s' "${RUNNER_TEMP}")"
+          TARGET_BASE="$(cygpath -m "${GITHUB_WORKSPACE}/target" 2>/dev/null || printf '%s' "${GITHUB_WORKSPACE}/target")"
           EXT=""
           if [ "${RUNNER_OS:-}" = "Windows" ]; then
             EXT=".exe"
           fi
-          cargo install --path crates/rsym --locked --root "${SMOKE_BASE}/rsym-smoke"
+          # Reuse debug workspace target to verify `cargo install` dual-binary installation & CLI
+          # smoke path without triggering a full fat-LTO release build on every push/PR
+          # (release fat-LTO builds are verified by `pr-bench.yml` and `release.yml`).
+          CARGO_TARGET_DIR="${TARGET_BASE}" cargo install --debug --path crates/rsym --locked --offline --root "${SMOKE_BASE}/rsym-smoke"
           "${SMOKE_BASE}/rsym-smoke/bin/rsym${EXT}" --version
           "${SMOKE_BASE}/rsym-smoke/bin/rsym${EXT}" --help >/dev/null
           "${SMOKE_BASE}/rsym-smoke/bin/rsym-lsp${EXT}" --version
@@ -86,6 +110,7 @@ jobs:
   msrv:
     name: MSRV (Rust 1.96.0)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -100,6 +125,9 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci-msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Verify MSRV check
         run: cargo check --workspace --all-targets --locked
@@ -107,6 +135,7 @@ jobs:
   editors:
     name: Editor Extensions (VS Code & Zed WASM)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -135,6 +164,13 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: wasm32-wasip1
+
+      - name: Rust cache (Zed extension)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: editors/zed
+          shared-key: ci-editors-zed
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test and WASM-check Zed extension
         working-directory: editors/zed

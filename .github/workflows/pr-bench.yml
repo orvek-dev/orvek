@@ -42,23 +42,122 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  build-candidate:
+    name: Build Candidate Release Binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout candidate (PR head)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo dependencies and release build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rsym-release
+
+      - name: Build candidate release binaries
+        run: cargo build --release --locked -p rsym
+
+      - name: Package candidate release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/cand-bins"
+          mkdir -p "${OUT_DIR}"
+          tar -czf "${OUT_DIR}/cand-bins.tar.gz" -C target/release rsym rsym-lsp
+          ls -lh "${OUT_DIR}/cand-bins.tar.gz"
+
+      - name: Upload candidate release binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-bench-cand-bins
+          path: ${{ runner.temp }}/cand-bins/cand-bins.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
+  build-baseline:
+    name: Build Baseline Release Binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      base_sha: ${{ steps.base_sha.outputs.sha }}
+
+    steps:
+      - name: Checkout baseline (target branch)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.baseline_ref || 'main' }}
+          persist-credentials: false
+
+      - name: Resolve exact baseline commit SHA
+        id: base_sha
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Baseline SHA: ${SHA}"
+
+      - name: Restore cached baseline release binaries
+        id: base_cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/base-bins/base-bins.tar.gz
+          key: rsym-base-bins-${{ runner.os }}-${{ runner.arch }}-1.100.1-${{ steps.base_sha.outputs.sha }}
+
+      - name: Install Rust toolchain (on baseline cache miss)
+        if: steps.base_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Restore Cargo release cache (on baseline cache miss)
+        if: steps.base_cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rsym-release
+          save-if: "false"
+
+      - name: Build & package baseline release binaries (on cache miss)
+        if: steps.base_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p rsym
+          OUT_DIR="${RUNNER_TEMP}/base-bins"
+          mkdir -p "${OUT_DIR}"
+          tar -czf "${OUT_DIR}/base-bins.tar.gz" -C target/release rsym rsym-lsp
+          ls -lh "${OUT_DIR}/base-bins.tar.gz"
+
+      - name: Upload baseline release binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-bench-base-bins
+          path: ${{ runner.temp }}/base-bins/base-bins.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
   regression-guard:
     name: Alternating A/B Perf, RSS & Semantic Guard
+    needs: [build-candidate, build-baseline]
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
 
     steps:
       - name: Checkout candidate (PR head)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: cand
-          persist-credentials: false
-
-      - name: Checkout baseline (target branch)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.baseline_ref || 'main' }}
-          path: base
           persist-credentials: false
 
       - name: Checkout pinned real-world corpus (BurntSushi/ripgrep 14.1.1)
@@ -69,31 +168,33 @@ jobs:
           path: ripgrep
           persist-credentials: false
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (for cargo metadata & rust-src sysroot)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
           components: rust-src
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Download candidate release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          workspaces: |
-            base
-            cand
-            ripgrep
+          name: pr-bench-cand-bins
+          path: ${{ runner.temp }}/cand-bins
 
-      - name: Fetch ripgrep dependencies
-        working-directory: ripgrep
-        run: cargo fetch --locked
+      - name: Download baseline release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pr-bench-base-bins
+          path: ${{ runner.temp }}/base-bins
 
-      - name: Build baseline release binaries
-        working-directory: base
-        run: cargo build --release --locked -p rsym
-
-      - name: Build candidate release binaries
-        working-directory: cand
-        run: cargo build --release --locked -p rsym
+      - name: Extract binaries and fetch workspace/corpus Cargo registries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p cand/target/release base/target/release
+          tar -xzf "${RUNNER_TEMP}/cand-bins/cand-bins.tar.gz" -C cand/target/release
+          tar -xzf "${RUNNER_TEMP}/base-bins/base-bins.tar.gz" -C base/target/release
+          (cd cand && cargo fetch --locked)
+          (cd ripgrep && cargo fetch --locked)
 
       - name: Run alternating A/B regression guard (rsym + ripgrep 14.1.1)
         id: guard
@@ -102,10 +203,10 @@ jobs:
           ROUNDS: ${{ inputs.rounds || '3' }}
           INCLUDE_IDLE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.include_idle) || 'true' }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.baseline_ref || 'main' }}
+          BASE_SHA: ${{ needs.build-baseline.outputs.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          set +e
+          set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/pr-bench-ab"
           mkdir -p "${OUT_DIR}"
 
@@ -122,6 +223,7 @@ jobs:
           # Shared CI runners have higher latency jitter than bare metal; require a
           # majority-of-rounds regression above both relative and absolute floors while
           # keeping every semantic correctness gate (including ripgrep 30-site replay) blocking.
+          GUARD_RC=0
           python3 cand/bench/regression_guard.py \
             --workspace cand \
             --baseline-dir base/target/release \
@@ -135,8 +237,8 @@ jobs:
             --fail-on-regression \
             --json-out "${OUT_DIR}/report.json" \
             --markdown-out "${OUT_DIR}/report.md" \
-            "${EXTRA_ARGS[@]}"
-          export GUARD_RC=$?
+            "${EXTRA_ARGS[@]}" || GUARD_RC=$?
+          export GUARD_RC
 
           if [ -f "${OUT_DIR}/report.md" ]; then
             {
@@ -182,8 +284,9 @@ jobs:
 
   ripgrep-ra-parity:
     name: Real-World Parity vs rust-analyzer (ripgrep 14.1.1)
+    needs: [build-candidate]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
 
     steps:
       - name: Checkout candidate (PR head)
@@ -206,29 +309,30 @@ jobs:
           toolchain: "1.100.1"
           components: rust-src, rust-analyzer
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Download candidate release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          workspaces: |
-            cand
-            ripgrep
+          name: pr-bench-cand-bins
+          path: ${{ runner.temp }}/cand-bins
 
-      - name: Fetch ripgrep dependencies
-        working-directory: ripgrep
-        run: cargo fetch --locked
-
-      - name: Build candidate release binaries
-        working-directory: cand
-        run: cargo build --release --locked -p rsym
+      - name: Extract binaries and fetch ripgrep dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p cand/target/release
+          tar -xzf "${RUNNER_TEMP}/cand-bins/cand-bins.tar.gz" -C cand/target/release
+          (cd ripgrep && cargo fetch --locked)
 
       - name: Run 50-probe ripgrep 14.1.1 parity vs rust-analyzer
         shell: bash
         run: |
-          set +e
+          set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/pr-bench-parity"
           mkdir -p "${OUT_DIR}"
           RA_BIN="$(rustup which rust-analyzer)"
+          test -x "${RA_BIN}"
 
+          PARITY_RC=0
           python3 cand/bench/ripgrep_ra_parity.py \
             --ripgrep-root ripgrep \
             --bin-dir cand/target/release \
@@ -240,8 +344,7 @@ jobs:
             --max-rsym-p95-ms 60 \
             --fail-on-regression \
             --json-out "${OUT_DIR}/parity.json" \
-            --markdown-out "${OUT_DIR}/parity.md"
-          PARITY_RC=$?
+            --markdown-out "${OUT_DIR}/parity.md" || PARITY_RC=$?
 
           if [ -f "${OUT_DIR}/parity.md" ]; then
             cat "${OUT_DIR}/parity.md" >> "${GITHUB_STEP_SUMMARY}"
@@ -268,8 +371,9 @@ jobs:
 
   ra-conformance-ratchet:
     name: rust-analyzer $0 Conformance Ratchet
+    needs: [build-candidate]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout candidate (PR head)
@@ -284,29 +388,32 @@ jobs:
           toolchain: "1.100.1"
           components: rust-src
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Download candidate release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          workspaces: |
-            cand
+          name: pr-bench-cand-bins
+          path: ${{ runner.temp }}/cand-bins
 
-      - name: Build candidate release binaries
-        working-directory: cand
-        run: cargo build --release --locked -p rsym
+      - name: Extract candidate binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p cand/target/release
+          tar -xzf "${RUNNER_TEMP}/cand-bins/cand-bins.tar.gz" -C cand/target/release
 
       - name: Run rust-analyzer $0 Conformance Ratchet (from committed catalog)
         shell: bash
         run: |
-          set +e
+          set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/pr-bench-conformance"
           mkdir -p "${OUT_DIR}"
 
+          RATCHET_RC=0
           python3 cand/bench/ra_conformance.py \
             --from-catalog \
             --ratchet \
             --bin-dir cand/target/release \
-            > "${OUT_DIR}/ratchet.log" 2>&1
-          RATCHET_RC=$?
+            > "${OUT_DIR}/ratchet.log" 2>&1 || RATCHET_RC=$?
 
           cat "${OUT_DIR}/ratchet.log"
           {
@@ -326,3 +433,38 @@ jobs:
           path: ${{ runner.temp }}/pr-bench-conformance/ratchet.log
           retention-days: 14
           if-no-files-found: ignore
+
+  pr-bench-gate:
+    name: PR Benchmark Gate
+    needs:
+      - build-candidate
+      - build-baseline
+      - regression-guard
+      - ripgrep-ra-parity
+      - ra-conformance-ratchet
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Verify all benchmark build & evaluation jobs succeeded
+        shell: bash
+        env:
+          BUILD_CAND: ${{ needs.build-candidate.result }}
+          BUILD_BASE: ${{ needs.build-baseline.result }}
+          REGRESSION: ${{ needs.regression-guard.result }}
+          PARITY: ${{ needs.ripgrep-ra-parity.result }}
+          CONFORMANCE: ${{ needs.ra-conformance-ratchet.result }}
+        run: |
+          set -euo pipefail
+          echo "build-candidate=${BUILD_CAND}"
+          echo "build-baseline=${BUILD_BASE}"
+          echo "regression-guard=${REGRESSION}"
+          echo "ripgrep-ra-parity=${PARITY}"
+          echo "ra-conformance-ratchet=${CONFORMANCE}"
+          for status in "${BUILD_CAND}" "${BUILD_BASE}" "${REGRESSION}" "${PARITY}" "${CONFORMANCE}"; do
+            if [ "${status}" != "success" ]; then
+              echo "ERROR: Required PR benchmark job did not succeed (got: ${status})." >&2
+              exit 1
+            fi
+          done
