@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use rsym_resolve::{
     GlobalDefId, IncomingCallsReport, NESTED_FN_LOCAL_DEF, NavEngine, OutlineNode, RefHit,
@@ -27,6 +29,84 @@ pub const MAX_IMPACT_DEPTH: usize = 6;
 const MAX_BFS_EXPANSIONS: usize = 64;
 /// Maximum number of enclosing workspace functions resolved as hop-1 seeds for non-fn targets.
 const MAX_NON_FN_SEEDS: usize = 16;
+/// Default cap on modified symbols analyzed in a single `--diff` / `--changed-files` run.
+const DEFAULT_MAX_DIFF_SYMBOLS: usize = 48;
+
+/// Compute-time / candidate-verification budget separated from output `--max-bytes` trimming.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImpactBudget {
+    /// Optional wall-time budget in milliseconds (`--max-ms`).
+    pub max_ms: Option<u64>,
+    /// Optional cap on verified candidates / symbol expansions (`--max-candidates`).
+    pub max_candidates: Option<usize>,
+}
+
+struct BudgetTracker {
+    deadline: Option<Instant>,
+    max_candidates: Option<usize>,
+    candidates_used: usize,
+    stop_reason: Option<&'static str>,
+}
+
+impl BudgetTracker {
+    fn new(budget: ImpactBudget) -> Self {
+        let deadline = budget
+            .max_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        Self {
+            deadline,
+            max_candidates: budget.max_candidates,
+            candidates_used: 0,
+            stop_reason: None,
+        }
+    }
+
+    fn time_exceeded(&mut self) -> bool {
+        if self.stop_reason.is_some() {
+            return true;
+        }
+        if let Some(dl) = self.deadline
+            && Instant::now() >= dl
+        {
+            self.stop_reason = Some("compute_budget_time_exceeded");
+            return true;
+        }
+        false
+    }
+
+    fn try_consume_candidate(&mut self) -> bool {
+        if self.time_exceeded() {
+            return false;
+        }
+        if let Some(cap) = self.max_candidates
+            && self.candidates_used >= cap
+        {
+            self.stop_reason = Some("compute_budget_candidates_exceeded");
+            return false;
+        }
+        self.candidates_used += 1;
+        true
+    }
+
+    fn remaining_candidates(&self) -> Option<usize> {
+        self.max_candidates
+            .map(|cap| cap.saturating_sub(self.candidates_used))
+    }
+
+    fn record_verified(&mut self, n: usize) {
+        self.candidates_used = self.candidates_used.saturating_add(n);
+        if let Some(cap) = self.max_candidates
+            && self.candidates_used >= cap
+            && self.stop_reason.is_none()
+        {
+            self.stop_reason = Some("compute_budget_candidates_exceeded");
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.stop_reason.is_some()
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ImpactCaller {
@@ -71,6 +151,8 @@ pub struct ImpactReport {
     pub ref_sites: Vec<ImpactFileSites>,
     pub impacted_tests: Vec<ImpactedTest>,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
     pub incomplete: Vec<String>,
 }
 
@@ -165,6 +247,7 @@ fn find_innermost_enclosing_fn(nodes: &[OutlineNode], line: u32) -> Option<&Outl
 }
 
 /// Compute semantic change-impact radius for `target_def` using ONLY public `NavEngine` APIs.
+#[allow(dead_code)]
 pub fn compute_impact(
     engine: &NavEngine,
     spec: &TargetSpec,
@@ -173,31 +256,36 @@ pub fn compute_impact(
     depth: usize,
     eff_limit: usize,
 ) -> io::Result<ImpactReport> {
+    compute_impact_with_budget(
+        engine,
+        spec,
+        target_def,
+        confidence,
+        depth,
+        eff_limit,
+        ImpactBudget::default(),
+    )
+}
+
+/// Compute semantic change-impact radius with an explicit compute budget (`--max-ms` /
+/// `--max-candidates`) separated from JSON output trimming (`--max-bytes`).
+pub fn compute_impact_with_budget(
+    engine: &NavEngine,
+    spec: &TargetSpec,
+    target_def: &ResolvedDef,
+    confidence: ResolutionConfidence,
+    depth: usize,
+    eff_limit: usize,
+    budget: ImpactBudget,
+) -> io::Result<ImpactReport> {
     let eff_depth = depth.min(MAX_IMPACT_DEPTH);
     let snap = engine.snapshot_id();
     let ws_root = engine.workspace_root();
     let mut incomplete_set: BTreeSet<String> = BTreeSet::new();
     let mut truncated = depth > MAX_IMPACT_DEPTH;
-
-    // 1. Workspace references (`refs_files` + direct test-site detection).
-    let refs_report = match spec {
-        TargetSpec::Position { file, line, col } => {
-            engine.find_refs_opts(file, *line, *col, 0, false)?
-        }
-        _ => {
-            let gid = GlobalDefId {
-                crate_id: target_def.crate_id,
-                local_def: target_def.local_def,
-            };
-            engine.find_refs_for_def_opts(gid, 0, false)?
-        }
-    };
-    if refs_report.truncated {
-        truncated = true;
-    }
-    for r in &refs_report.incomplete {
-        incomplete_set.insert(r.clone());
-    }
+    let mut truncation_reason: Option<String> =
+        (depth > MAX_IMPACT_DEPTH).then(|| "depth_capped".to_owned());
+    let mut tracker = BudgetTracker::new(budget);
 
     let mut file_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut file_lines: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
@@ -211,16 +299,51 @@ pub fn compute_impact(
         tests_map.insert((rf, tline, tname), (tkind, 0));
     }
 
-    for h in &refs_report.hits {
-        let rf = rel_path(ws_root, &h.file);
-        *file_counts.entry(rf.clone()).or_insert(0) += 1;
-        file_lines.entry(rf.clone()).or_default().insert(h.line);
-        if let Some((tname, tline, tkind)) = runnable_cache.test_info_for_ref(h) {
-            tests_map
-                .entry((rf, tline, tname))
-                .and_modify(|e| e.1 = e.1.min(1))
-                .or_insert((tkind, 1));
+    // 1. Workspace references (`refs_files` + direct test-site detection), bounded by compute budget!
+    let mut refs_hits: Vec<RefHit> = Vec::new();
+    if !tracker.time_exceeded() && tracker.remaining_candidates().is_none_or(|rem| rem > 0) {
+        let refs_search_limit = tracker.remaining_candidates().unwrap_or(0);
+        let refs_report = match spec {
+            TargetSpec::Position { file, line, col } => {
+                engine.find_refs_opts(file, *line, *col, refs_search_limit, false)?
+            }
+            _ => {
+                let gid = GlobalDefId {
+                    crate_id: target_def.crate_id,
+                    local_def: target_def.local_def,
+                };
+                engine.find_refs_for_def_opts(gid, refs_search_limit, false)?
+            }
+        };
+        if refs_report.truncated {
+            truncated = true;
+            if tracker.max_candidates.is_some()
+                && refs_report.hits.len() >= refs_search_limit
+                && refs_search_limit > 0
+            {
+                tracker.stop_reason = Some("compute_budget_candidates_exceeded");
+            } else if truncation_reason.is_none() {
+                truncation_reason = Some("refs_truncated".to_owned());
+            }
         }
+        for r in &refs_report.incomplete {
+            incomplete_set.insert(r.clone());
+        }
+        tracker.record_verified(refs_report.hits.len().max(refs_report.fns_parsed));
+        refs_hits = refs_report.hits;
+        for h in &refs_hits {
+            let rf = rel_path(ws_root, &h.file);
+            *file_counts.entry(rf.clone()).or_insert(0) += 1;
+            file_lines.entry(rf.clone()).or_default().insert(h.line);
+            if let Some((tname, tline, tkind)) = runnable_cache.test_info_for_ref(h) {
+                tests_map
+                    .entry((rf, tline, tname))
+                    .and_modify(|e| e.1 = e.1.min(1))
+                    .or_insert((tkind, 1));
+            }
+        }
+    } else if tracker.remaining_candidates() == Some(0) && tracker.stop_reason.is_none() {
+        tracker.stop_reason = Some("compute_budget_candidates_exceeded");
     }
 
     // 2. Multi-hop incoming caller traversal (`1..=eff_depth`).
@@ -231,24 +354,28 @@ pub fn compute_impact(
         visited.insert((target_def.crate_id, target_def.local_def));
     }
 
-    let per_hop_limit = if eff_limit == 0 {
+    let base_per_hop_limit = if eff_limit == 0 {
         0
     } else {
         eff_limit.saturating_mul(2).max(40)
     };
+    let effective_hop_limit = |tracker: &BudgetTracker| -> usize {
+        match (base_per_hop_limit, tracker.remaining_candidates()) {
+            (0, Some(rem)) => rem.max(1),
+            (lim, Some(rem)) => lim.min(rem.max(1)),
+            (lim, None) => lim,
+        }
+    };
 
     let mut frontier: Vec<ResolvedDef> = Vec::new();
 
-    if eff_depth >= 1 {
+    if eff_depth >= 1 && !tracker.time_exceeded() && !tracker.exhausted() {
+        let hop1_limit = effective_hop_limit(&tracker);
         let hop1_report: IncomingCallsReport = if target_def.local_def == NESTED_FN_LOCAL_DEF {
             match spec {
                 TargetSpec::Position { file, line, col } => engine
                     .incoming_calls_report_for_nested_at_position(
-                        file,
-                        *line,
-                        *col,
-                        target_def,
-                        per_hop_limit,
+                        file, *line, *col, target_def, hop1_limit,
                     )?,
                 _ => IncomingCallsReport {
                     calls: Vec::new(),
@@ -261,16 +388,22 @@ pub fn compute_impact(
                 crate_id: target_def.crate_id,
                 local_def: target_def.local_def,
             };
-            engine.incoming_calls_report_for_def_with_overlay(gid, None, per_hop_limit)?
+            engine.incoming_calls_report_for_def_with_overlay(gid, None, hop1_limit)?
         };
         if hop1_report.truncated {
             truncated = true;
+            if truncation_reason.is_none() {
+                truncation_reason = Some("callers_limit_reached".to_owned());
+            }
         }
         for r in hop1_report.incomplete {
             incomplete_set.insert(r);
         }
 
         for c in hop1_report.calls {
+            if !tracker.try_consume_candidate() {
+                break;
+            }
             let is_syn = is_synthetic_local_def(c.caller.local_def);
             if !is_syn && !visited.insert((c.caller.crate_id, c.caller.local_def)) {
                 continue;
@@ -304,15 +437,25 @@ pub fn compute_impact(
         // For non-fn targets (structs, enums, fields, traits, consts), also resolve enclosing
         // workspace functions of direct reference hits so hop 2..=N discovers transitive callers
         // & tests that exercise functions using the modified type/field!
-        if target_def.kind != "fn" && eff_depth >= 2 && !refs_report.hits.is_empty() {
+        if target_def.kind != "fn"
+            && eff_depth >= 2
+            && !refs_hits.is_empty()
+            && !tracker.exhausted()
+        {
             let mut outline_cache: BTreeMap<String, Option<Vec<OutlineNode>>> = BTreeMap::new();
             let mut resolved_seeds = 0usize;
-            for h in &refs_report.hits {
+            for h in &refs_hits {
+                if tracker.time_exceeded() || tracker.exhausted() {
+                    break;
+                }
                 if h.enclosing_fn.is_empty() {
                     continue;
                 }
                 if resolved_seeds >= MAX_NON_FN_SEEDS {
                     truncated = true;
+                    if truncation_reason.is_none() {
+                        truncation_reason = Some("non_fn_seed_cap".to_owned());
+                    }
                     break;
                 }
                 let nodes_opt = outline_cache
@@ -358,13 +501,19 @@ pub fn compute_impact(
     // BFS hops 2..=eff_depth.
     let mut expansions = 0usize;
     for hop in 2..=eff_depth {
-        if frontier.is_empty() {
+        if frontier.is_empty() || tracker.time_exceeded() || tracker.exhausted() {
             break;
         }
         let mut next_frontier: Vec<ResolvedDef> = Vec::new();
         for caller_def in frontier {
+            if tracker.time_exceeded() || tracker.exhausted() {
+                break;
+            }
             if expansions >= MAX_BFS_EXPANSIONS {
                 truncated = true;
+                if truncation_reason.is_none() {
+                    truncation_reason = Some("bfs_expansion_cap".to_owned());
+                }
                 break;
             }
             expansions += 1;
@@ -372,15 +521,22 @@ pub fn compute_impact(
                 crate_id: caller_def.crate_id,
                 local_def: caller_def.local_def,
             };
+            let per_hop_limit = effective_hop_limit(&tracker);
             let rep =
                 engine.incoming_calls_report_for_def_with_overlay(gid, None, per_hop_limit)?;
             if rep.truncated {
                 truncated = true;
+                if truncation_reason.is_none() {
+                    truncation_reason = Some("callers_limit_reached".to_owned());
+                }
             }
             for r in rep.incomplete {
                 incomplete_set.insert(r);
             }
             for c in rep.calls {
+                if !tracker.try_consume_candidate() {
+                    break;
+                }
                 let is_syn = is_synthetic_local_def(c.caller.local_def);
                 if !is_syn && !visited.insert((c.caller.crate_id, c.caller.local_def)) {
                     continue;
@@ -413,6 +569,12 @@ pub fn compute_impact(
             }
         }
         frontier = next_frontier;
+    }
+
+    if let Some(stop) = tracker.stop_reason {
+        truncated = true;
+        truncation_reason = Some(stop.to_owned());
+        incomplete_set.insert("compute_budget_exceeded".to_owned());
     }
 
     // Deterministic ordering across every section.
@@ -448,25 +610,32 @@ pub fn compute_impact(
     });
 
     if eff_limit > 0 {
+        let mut hit_limit = false;
         if direct_callers.len() > eff_limit {
             direct_callers.truncate(eff_limit);
-            truncated = true;
+            hit_limit = true;
         }
         if transitive_callers.len() > eff_limit {
             transitive_callers.truncate(eff_limit);
-            truncated = true;
+            hit_limit = true;
         }
         if refs_files.len() > eff_limit {
             refs_files.truncate(eff_limit);
-            truncated = true;
+            hit_limit = true;
         }
         if ref_sites.len() > eff_limit {
             ref_sites.truncate(eff_limit);
-            truncated = true;
+            hit_limit = true;
         }
         if impacted_tests.len() > eff_limit {
             impacted_tests.truncate(eff_limit);
+            hit_limit = true;
+        }
+        if hit_limit {
             truncated = true;
+            if truncation_reason.is_none() {
+                truncation_reason = Some("limit_reached".to_owned());
+            }
         }
     }
 
@@ -480,6 +649,7 @@ pub fn compute_impact(
         ref_sites,
         impacted_tests,
         truncated,
+        truncation_reason,
         incomplete: incomplete_set.into_iter().collect(),
     })
 }
@@ -568,6 +738,13 @@ pub fn build_impact_agent_json(ctx: &AgentCtx<'_>, report: &ImpactReport) -> Str
         m.insert("impacted_tests".to_owned(), Value::Array(ts.to_vec()));
         m.insert("complete".to_owned(), json!(is_complete));
         m.insert("truncated".to_owned(), json!(trunc));
+        if trunc {
+            let reason = report
+                .truncation_reason
+                .as_deref()
+                .unwrap_or("output_max_bytes");
+            m.insert("truncation_reason".to_owned(), json!(reason));
+        }
         m.insert("incomplete".to_owned(), incomplete_val.clone());
         if let Some(ref st) = ctx.stats {
             m.insert("stats".to_owned(), st.clone());
@@ -811,9 +988,1069 @@ pub fn print_impact_text(ws_root: &str, snap: &str, report: &ImpactReport, elaps
         );
     }
     let msnap = mem::snapshot();
+    let trunc_label = if report.truncated {
+        match report.truncation_reason.as_deref() {
+            Some(r) => format!(" (truncated: {r})"),
+            None => " (truncated)".to_owned(),
+        }
+    } else {
+        String::new()
+    };
     eprintln!(
-        "(impact{} in {elapsed_ms:.2} ms | rss={:.2} MB, phys={:.2} MB)",
-        if report.truncated { " (truncated)" } else { "" },
+        "(impact{trunc_label} in {elapsed_ms:.2} ms | rss={:.2} MB, phys={:.2} MB)",
+        msnap.rss_mb(),
+        msnap.phys_mb()
+    );
+}
+
+// ============================================================================
+// Diff / Changed-Files Impact Analysis (`impact --diff <rev>` / `--changed-files`)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub enum DiffImpactSource {
+    GitDiff { rev: String },
+    ChangedFiles(Vec<PathBuf>),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModifiedSymbol {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub path: String,
+    pub kind: String,
+    pub visibility: String,
+    pub crate_name: String,
+    pub file: String,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AffectedPublicApi {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub path: String,
+    pub kind: String,
+    pub crate_name: String,
+    pub file: String,
+    pub line: u32,
+    /// `"modified"` when directly edited, or `"caller"` when reached via callers.
+    pub via: String,
+    pub hop: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CrateBlastRadius {
+    pub crate_name: String,
+    pub is_source_crate: bool,
+    pub modified_symbols: usize,
+    pub affected_public_apis: usize,
+    pub direct_callers: usize,
+    pub transitive_callers: usize,
+    pub refs_files: usize,
+    pub impacted_tests: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiffImpactReport {
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_rev: Option<String>,
+    pub depth: usize,
+    pub changed_files: Vec<String>,
+    pub modified_symbols: Vec<ModifiedSymbol>,
+    pub affected_public_apis: Vec<AffectedPublicApi>,
+    pub direct_callers: Vec<ImpactCaller>,
+    pub transitive_callers: Vec<ImpactCaller>,
+    pub refs_files: Vec<ImpactFileRefs>,
+    pub impacted_tests: Vec<ImpactedTest>,
+    pub cross_crate_blast_radius: Vec<CrateBlastRadius>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+    pub incomplete: Vec<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParsedGitDiff {
+    pub rs_hunks: BTreeMap<String, Vec<(u32, u32)>>,
+    pub deleted_rs_files: Vec<String>,
+    pub non_rs_files: Vec<String>,
+}
+
+fn strip_git_diff_prefix(p: &str) -> &str {
+    let trimmed = p.trim().trim_matches('"');
+    trimmed
+        .strip_prefix("a/")
+        .or_else(|| trimmed.strip_prefix("b/"))
+        .unwrap_or(trimmed)
+}
+
+fn parse_hunk_new_range(header: &str) -> Option<(u32, u32)> {
+    // Format: `@@ -a[,b] +c[,d] @@ ...`
+    let after_plus = header.split('+').nth(1)?;
+    let span_part = after_plus.split_whitespace().next()?;
+    let (start_s, count_s) = match span_part.split_once(',') {
+        Some((s, c)) => (s, Some(c)),
+        None => (span_part, None),
+    };
+    let start: u32 = start_s.parse().ok()?;
+    let count: u32 = match count_s {
+        Some(c) => c.parse().ok()?,
+        None => 1,
+    };
+    if count == 0 {
+        // Pure deletion hunk: anchor at surrounding line so enclosing symbol is still detected.
+        let anchor = start.max(1);
+        Some((anchor, anchor))
+    } else {
+        let s = start.max(1);
+        Some((s, s.saturating_add(count - 1)))
+    }
+}
+
+pub(crate) fn parse_unified_diff(diff_text: &str) -> ParsedGitDiff {
+    let mut parsed = ParsedGitDiff::default();
+    let mut cur_old: Option<String> = None;
+    let mut cur_new: Option<String> = None;
+
+    for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let _ = rest;
+            cur_old = None;
+            cur_new = None;
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let p = rest.trim();
+            cur_old = if p == "/dev/null" {
+                None
+            } else {
+                Some(strip_git_diff_prefix(p).to_owned())
+            };
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let p = rest.trim();
+            if p == "/dev/null" {
+                if let Some(ref old_p) = cur_old {
+                    if old_p.ends_with(".rs") {
+                        if !parsed.deleted_rs_files.contains(old_p) {
+                            parsed.deleted_rs_files.push(old_p.clone());
+                        }
+                    } else if !parsed.non_rs_files.contains(old_p) {
+                        parsed.non_rs_files.push(old_p.clone());
+                    }
+                }
+                cur_new = None;
+            } else {
+                let rel = strip_git_diff_prefix(p).to_owned();
+                if rel.ends_with(".rs") {
+                    parsed.rs_hunks.entry(rel.clone()).or_default();
+                } else if !parsed.non_rs_files.contains(&rel) {
+                    parsed.non_rs_files.push(rel.clone());
+                }
+                cur_new = Some(rel);
+            }
+        } else if line.starts_with("@@ ")
+            && let Some(ref file) = cur_new
+            && file.ends_with(".rs")
+            && let Some(range) = parse_hunk_new_range(line)
+        {
+            parsed.rs_hunks.entry(file.clone()).or_default().push(range);
+        }
+    }
+
+    parsed
+}
+
+fn ranges_overlap(a_start: u32, a_end: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges.iter().any(|&(s, e)| a_start <= e && s <= a_end)
+}
+
+fn is_leaf_impact_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "fn" | "struct"
+            | "enum"
+            | "union"
+            | "trait"
+            | "type"
+            | "const"
+            | "static"
+            | "macro_rules"
+            | "macro"
+    )
+}
+
+/// Collect outline nodes overlapping `hunk_ranges` (or all concrete definitions when
+/// `hunk_ranges` is `None`, i.e. `--changed-files`), preferring innermost concrete items inside
+/// `mod` / `impl` blocks.
+fn collect_matching_outline_nodes<'a>(
+    nodes: &'a [OutlineNode],
+    hunk_ranges: Option<&[(u32, u32)]>,
+    out: &mut Vec<&'a OutlineNode>,
+) {
+    for n in nodes {
+        if let Some(ranges) = hunk_ranges
+            && !ranges_overlap(n.line, n.end_line, ranges)
+        {
+            continue;
+        }
+        let before = out.len();
+        if !n.children.is_empty() {
+            collect_matching_outline_nodes(&n.children, hunk_ranges, out);
+        }
+        let child_matched = out.len() > before;
+        if is_leaf_impact_kind(&n.kind) {
+            if !child_matched {
+                out.push(n);
+            } else if let Some(ranges) = hunk_ranges
+                && ranges_overlap(n.line, n.line, ranges)
+            {
+                // Header line of struct/enum/trait itself changed as well as a nested item.
+                out.push(n);
+            }
+        }
+    }
+}
+
+fn crate_name_for_rel_file(engine: &NavEngine, ws_root: &str, rel_file: &str) -> String {
+    let abs = if Path::new(rel_file).is_absolute() {
+        PathBuf::from(rel_file)
+    } else if !ws_root.is_empty() {
+        Path::new(ws_root).join(rel_file)
+    } else {
+        PathBuf::from(rel_file)
+    };
+    let world = engine.world();
+    let mut best: Option<(usize, &str)> = None;
+    for c in world.crates() {
+        if c.is_workspace == 0 {
+            continue;
+        }
+        let root = world.str_at(c.root_path_off);
+        if root.is_empty() {
+            continue;
+        }
+        if abs.starts_with(Path::new(root)) && best.is_none_or(|(bl, _)| root.len() > bl) {
+            best = Some((root.len(), world.str_at(c.name_off)));
+        }
+    }
+    best.map(|(_, n)| n.to_owned()).unwrap_or_default()
+}
+
+/// Compute multi-symbol semantic blast radius from `git diff <rev>` or `--changed-files <paths...>`.
+pub fn compute_diff_impact(
+    engine: &NavEngine,
+    source: &DiffImpactSource,
+    depth: usize,
+    eff_limit: usize,
+    budget: ImpactBudget,
+) -> io::Result<DiffImpactReport> {
+    let eff_depth = depth.min(MAX_IMPACT_DEPTH);
+    let snap = engine.snapshot_id();
+    let ws_root = engine.workspace_root();
+    let mut incomplete_set: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = depth > MAX_IMPACT_DEPTH;
+    let mut truncation_reason: Option<String> =
+        (depth > MAX_IMPACT_DEPTH).then(|| "depth_capped".to_owned());
+    let mut tracker = BudgetTracker::new(budget);
+
+    // 1. Gather changed `.rs` files + optional per-file changed line ranges.
+    type FileHunkMap = BTreeMap<PathBuf, Option<Vec<(u32, u32)>>>;
+    let (mode, diff_rev, file_hunks): (String, Option<String>, FileHunkMap) = match source {
+        DiffImpactSource::GitDiff { rev } => {
+            let git_dir = if ws_root.is_empty() {
+                Path::new(".")
+            } else {
+                Path::new(ws_root)
+            };
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(git_dir)
+                .args(["diff", "--unified=0", "--no-color", "--no-ext-diff", rev])
+                .output()
+                .map_err(|e| {
+                    io::Error::other(format!("failed to execute `git diff {rev}`: {e}"))
+                })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "git diff `{rev}` failed: {}",
+                        if stderr.is_empty() {
+                            out.status.to_string()
+                        } else {
+                            stderr
+                        }
+                    ),
+                ));
+            }
+            let diff_text = String::from_utf8_lossy(&out.stdout);
+            let parsed = parse_unified_diff(&diff_text);
+            if !parsed.deleted_rs_files.is_empty() {
+                incomplete_set.insert("deleted_rs_files_skipped".to_owned());
+            }
+            if !parsed.non_rs_files.is_empty() {
+                incomplete_set.insert("non_rs_files_skipped".to_owned());
+            }
+            let mut map = BTreeMap::new();
+            for (rel, ranges) in parsed.rs_hunks {
+                let abs = git_dir.join(&rel);
+                map.insert(abs, Some(ranges));
+            }
+            ("diff".to_owned(), Some(rev.clone()), map)
+        }
+        DiffImpactSource::ChangedFiles(paths) => {
+            let mut map = BTreeMap::new();
+            for raw in paths {
+                let resolved = if raw.is_absolute() || raw.exists() {
+                    raw.clone()
+                } else if !ws_root.is_empty() {
+                    Path::new(ws_root).join(raw)
+                } else {
+                    raw.clone()
+                };
+                if resolved.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    incomplete_set.insert("non_rs_files_skipped".to_owned());
+                    continue;
+                }
+                map.insert(resolved, None);
+            }
+            ("changed_files".to_owned(), None, map)
+        }
+    };
+
+    // 2. Extract modified Rust definitions via `outline_file` + `resolve_position_target`.
+    let mut changed_files_rel: Vec<String> = Vec::new();
+    let mut seed_defs: Vec<ResolvedDef> = Vec::new();
+    let mut seen_seeds: BTreeSet<(u16, u32)> = BTreeSet::new();
+    let max_symbols = budget
+        .max_candidates
+        .unwrap_or(DEFAULT_MAX_DIFF_SYMBOLS)
+        .min(DEFAULT_MAX_DIFF_SYMBOLS);
+
+    for (abs_path, hunks_opt) in &file_hunks {
+        if tracker.time_exceeded() {
+            break;
+        }
+        let rf = rel_path(ws_root, &abs_path.to_string_lossy());
+        changed_files_rel.push(rf);
+        if !abs_path.is_file() {
+            incomplete_set.insert("changed_file_missing_on_disk".to_owned());
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(abs_path) else {
+            incomplete_set.insert("changed_file_unreadable".to_owned());
+            continue;
+        };
+        let Ok(outline) = engine.outline_file(abs_path, false) else {
+            incomplete_set.insert("unindexed_changed_file".to_owned());
+            continue;
+        };
+        let line_idx = LineIndex::new(&src);
+        let mut matched_nodes = Vec::new();
+        collect_matching_outline_nodes(&outline, hunks_opt.as_deref(), &mut matched_nodes);
+        if matched_nodes.is_empty() && hunks_opt.as_ref().is_some_and(|h| !h.is_empty()) {
+            incomplete_set.insert("diff_outside_indexed_items".to_owned());
+        }
+        for node in matched_nodes {
+            if tracker.time_exceeded() {
+                break;
+            }
+            if seed_defs.len() >= max_symbols {
+                truncated = true;
+                if budget.max_candidates.is_some() {
+                    tracker.stop_reason = Some("compute_budget_candidates_exceeded");
+                } else if truncation_reason.is_none() {
+                    truncation_reason = Some("diff_symbol_cap".to_owned());
+                }
+                break;
+            }
+            let (name_line, name_col) = line_idx.line_col(node.name_start);
+            if let Ok(pos_res) = engine.resolve_position_target(abs_path, name_line, name_col)
+                && let Some(def) = pos_res.target
+                && !is_synthetic_local_def(def.local_def)
+                && seen_seeds.insert((def.crate_id, def.local_def))
+            {
+                seed_defs.push(def);
+            }
+        }
+    }
+
+    // 3. Aggregate per-symbol semantic impact respecting the shared compute budget.
+    let mut modified_symbols: Vec<ModifiedSymbol> = Vec::new();
+    let mut pub_apis_map: BTreeMap<(String, String, u32), AffectedPublicApi> = BTreeMap::new();
+    let mut direct_map: BTreeMap<(String, String, u32), ImpactCaller> = BTreeMap::new();
+    let mut transitive_map: BTreeMap<(String, String, u32), ImpactCaller> = BTreeMap::new();
+    let mut refs_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tests_map: BTreeMap<(String, u32, String), ImpactedTest> = BTreeMap::new();
+    let mut source_crates: BTreeSet<String> = BTreeSet::new();
+
+    for def in &seed_defs {
+        let rf = rel_path(ws_root, &def.location.file);
+        source_crates.insert(def.crate_name.clone());
+        let id = Some(make_handle(&snap, def.crate_id, def.local_def));
+        let path = def_full_path(def);
+        modified_symbols.push(ModifiedSymbol {
+            id: id.clone(),
+            path: path.clone(),
+            kind: def.kind.clone(),
+            visibility: def.visibility.clone(),
+            crate_name: def.crate_name.clone(),
+            file: rf.clone(),
+            line: def.location.line,
+        });
+        if def.visibility == "pub" {
+            pub_apis_map.insert(
+                (path.clone(), rf.clone(), def.location.line),
+                AffectedPublicApi {
+                    id,
+                    path,
+                    kind: def.kind.clone(),
+                    crate_name: def.crate_name.clone(),
+                    file: rf,
+                    line: def.location.line,
+                    via: "modified".to_owned(),
+                    hop: 0,
+                },
+            );
+        }
+    }
+
+    let seed_paths: BTreeSet<String> = modified_symbols.iter().map(|m| m.path.clone()).collect();
+
+    for def in &seed_defs {
+        if tracker.time_exceeded() || tracker.exhausted() {
+            break;
+        }
+        let rem_ms = tracker
+            .deadline
+            .map(|dl| dl.saturating_duration_since(Instant::now()).as_millis() as u64);
+        let sym_budget = ImpactBudget {
+            max_ms: rem_ms,
+            max_candidates: tracker.remaining_candidates(),
+        };
+        let spec = TargetSpec::Handle {
+            snap: snap.clone(),
+            id: GlobalDefId {
+                crate_id: def.crate_id,
+                local_def: def.local_def,
+            },
+        };
+        let sym_rep = compute_impact_with_budget(
+            engine,
+            &spec,
+            def,
+            ResolutionConfidence::Exact,
+            eff_depth,
+            0, // Aggregate fully before applying top-level `eff_limit`.
+            sym_budget,
+        )?;
+        if sym_rep.truncated {
+            truncated = true;
+            if let Some(ref r) = sym_rep.truncation_reason {
+                if r.starts_with("compute_budget_") {
+                    tracker.stop_reason = Some(if r.contains("time") {
+                        "compute_budget_time_exceeded"
+                    } else {
+                        "compute_budget_candidates_exceeded"
+                    });
+                } else if truncation_reason.is_none() {
+                    truncation_reason = Some(r.clone());
+                }
+            }
+        }
+        for inc in sym_rep.incomplete {
+            incomplete_set.insert(inc);
+        }
+        tracker
+            .record_verified(sym_rep.direct_callers.len() + sym_rep.transitive_callers.len() + 1);
+
+        for c in sym_rep.direct_callers {
+            if seed_paths.contains(&c.path) {
+                continue;
+            }
+            if let Some(ref hid) = c.id
+                && let Ok(TargetSpec::Handle { id: gid, .. }) = crate::agent::parse_target_spec(hid)
+                && let Some(cdef) = engine.resolve_def_by_id(gid)
+                && cdef.visibility == "pub"
+            {
+                let key = (c.path.clone(), c.file.clone(), c.line);
+                pub_apis_map
+                    .entry(key)
+                    .or_insert_with(|| AffectedPublicApi {
+                        id: c.id.clone(),
+                        path: c.path.clone(),
+                        kind: cdef.kind,
+                        crate_name: cdef.crate_name,
+                        file: c.file.clone(),
+                        line: c.line,
+                        via: "caller".to_owned(),
+                        hop: 1,
+                    });
+            }
+            let key = (c.path.clone(), c.file.clone(), c.line);
+            direct_map
+                .entry(key)
+                .and_modify(|e| e.sites = e.sites.saturating_add(c.sites))
+                .or_insert(c);
+        }
+
+        for c in sym_rep.transitive_callers {
+            if seed_paths.contains(&c.path) {
+                continue;
+            }
+            let key = (c.path.clone(), c.file.clone(), c.line);
+            if direct_map.contains_key(&key) {
+                continue;
+            }
+            if let Some(ref hid) = c.id
+                && let Ok(TargetSpec::Handle { id: gid, .. }) = crate::agent::parse_target_spec(hid)
+                && let Some(cdef) = engine.resolve_def_by_id(gid)
+                && cdef.visibility == "pub"
+            {
+                pub_apis_map
+                    .entry(key.clone())
+                    .and_modify(|e| e.hop = e.hop.min(c.hop))
+                    .or_insert_with(|| AffectedPublicApi {
+                        id: c.id.clone(),
+                        path: c.path.clone(),
+                        kind: cdef.kind,
+                        crate_name: cdef.crate_name,
+                        file: c.file.clone(),
+                        line: c.line,
+                        via: "caller".to_owned(),
+                        hop: c.hop,
+                    });
+            }
+            transitive_map
+                .entry(key)
+                .and_modify(|e| {
+                    e.hop = e.hop.min(c.hop);
+                    e.sites = e.sites.saturating_add(c.sites);
+                })
+                .or_insert(c);
+        }
+
+        for f in sym_rep.refs_files {
+            *refs_counts.entry(f.file).or_insert(0) += f.count;
+        }
+        for t in sym_rep.impacted_tests {
+            let key = (t.file.clone(), t.line, t.name.clone());
+            tests_map
+                .entry(key)
+                .and_modify(|e| e.hop = e.hop.min(t.hop))
+                .or_insert(t);
+        }
+    }
+
+    if let Some(stop) = tracker.stop_reason {
+        truncated = true;
+        truncation_reason = Some(stop.to_owned());
+        incomplete_set.insert("compute_budget_exceeded".to_owned());
+    }
+
+    // 4. Compute cross-crate blast radius before applying per-section `eff_limit`.
+    let mut crate_map: BTreeMap<String, CrateBlastRadius> = BTreeMap::new();
+    fn ensure_crate_entry(
+        crate_map: &mut BTreeMap<String, CrateBlastRadius>,
+        name: String,
+        is_src: bool,
+    ) -> &mut CrateBlastRadius {
+        let entry = crate_map
+            .entry(name.clone())
+            .or_insert_with(|| CrateBlastRadius {
+                crate_name: name,
+                is_source_crate: is_src,
+                modified_symbols: 0,
+                affected_public_apis: 0,
+                direct_callers: 0,
+                transitive_callers: 0,
+                refs_files: 0,
+                impacted_tests: 0,
+            });
+        if is_src {
+            entry.is_source_crate = true;
+        }
+        entry
+    }
+    for m in &modified_symbols {
+        ensure_crate_entry(&mut crate_map, m.crate_name.clone(), true).modified_symbols += 1;
+    }
+    for api in pub_apis_map.values() {
+        let is_src = source_crates.contains(&api.crate_name);
+        ensure_crate_entry(&mut crate_map, api.crate_name.clone(), is_src).affected_public_apis +=
+            1;
+    }
+    for c in direct_map.values() {
+        let cname = c.path.split("::").next().unwrap_or("").to_owned();
+        if !cname.is_empty() {
+            let is_src = source_crates.contains(&cname);
+            ensure_crate_entry(&mut crate_map, cname, is_src).direct_callers += 1;
+        }
+    }
+    for c in transitive_map.values() {
+        let cname = c.path.split("::").next().unwrap_or("").to_owned();
+        if !cname.is_empty() {
+            let is_src = source_crates.contains(&cname);
+            ensure_crate_entry(&mut crate_map, cname, is_src).transitive_callers += 1;
+        }
+    }
+    for rf in refs_counts.keys() {
+        let cname = crate_name_for_rel_file(engine, ws_root, rf);
+        if !cname.is_empty() {
+            let is_src = source_crates.contains(&cname);
+            ensure_crate_entry(&mut crate_map, cname, is_src).refs_files += 1;
+        }
+    }
+    for t in tests_map.values() {
+        let cname = crate_name_for_rel_file(engine, ws_root, &t.file);
+        if !cname.is_empty() {
+            let is_src = source_crates.contains(&cname);
+            ensure_crate_entry(&mut crate_map, cname, is_src).impacted_tests += 1;
+        }
+    }
+
+    let mut affected_public_apis: Vec<AffectedPublicApi> = pub_apis_map.into_values().collect();
+    rsym_store::sort_unstable_by_cmp(&mut affected_public_apis, |a, b| {
+        (a.hop, &a.crate_name, &a.path).cmp(&(b.hop, &b.crate_name, &b.path))
+    });
+    let mut direct_callers: Vec<ImpactCaller> = direct_map.into_values().collect();
+    rsym_store::sort_unstable_by_cmp(&mut direct_callers, |a, b| {
+        (&a.file, a.line, &a.path).cmp(&(&b.file, b.line, &b.path))
+    });
+    let mut transitive_callers: Vec<ImpactCaller> = transitive_map.into_values().collect();
+    rsym_store::sort_unstable_by_cmp(&mut transitive_callers, |a, b| {
+        (a.hop, &a.file, a.line, &a.path).cmp(&(b.hop, &b.file, b.line, &b.path))
+    });
+    let mut refs_files: Vec<ImpactFileRefs> = refs_counts
+        .into_iter()
+        .map(|(file, count)| ImpactFileRefs { file, count })
+        .collect();
+    let mut impacted_tests: Vec<ImpactedTest> = tests_map.into_values().collect();
+    rsym_store::sort_unstable_by_cmp(&mut impacted_tests, |a, b| {
+        (a.hop, &a.file, a.line, &a.name).cmp(&(b.hop, &b.file, b.line, &b.name))
+    });
+    let mut cross_crate_blast_radius: Vec<CrateBlastRadius> = crate_map.into_values().collect();
+    rsym_store::sort_unstable_by_cmp(&mut cross_crate_blast_radius, |a, b| {
+        (b.is_source_crate, &a.crate_name).cmp(&(a.is_source_crate, &b.crate_name))
+    });
+
+    if eff_limit > 0 {
+        let mut hit_limit = false;
+        for len_exceeded in [
+            {
+                let x = modified_symbols.len() > eff_limit;
+                modified_symbols.truncate(eff_limit);
+                x
+            },
+            {
+                let x = affected_public_apis.len() > eff_limit;
+                affected_public_apis.truncate(eff_limit);
+                x
+            },
+            {
+                let x = direct_callers.len() > eff_limit;
+                direct_callers.truncate(eff_limit);
+                x
+            },
+            {
+                let x = transitive_callers.len() > eff_limit;
+                transitive_callers.truncate(eff_limit);
+                x
+            },
+            {
+                let x = refs_files.len() > eff_limit;
+                refs_files.truncate(eff_limit);
+                x
+            },
+            {
+                let x = impacted_tests.len() > eff_limit;
+                impacted_tests.truncate(eff_limit);
+                x
+            },
+        ] {
+            hit_limit |= len_exceeded;
+        }
+        if hit_limit {
+            truncated = true;
+            if truncation_reason.is_none() {
+                truncation_reason = Some("limit_reached".to_owned());
+            }
+        }
+    }
+
+    Ok(DiffImpactReport {
+        mode,
+        diff_rev,
+        depth: eff_depth,
+        changed_files: changed_files_rel,
+        modified_symbols,
+        affected_public_apis,
+        direct_callers,
+        transitive_callers,
+        refs_files,
+        impacted_tests,
+        cross_crate_blast_radius,
+        truncated,
+        truncation_reason,
+        incomplete: incomplete_set.into_iter().collect(),
+    })
+}
+
+#[cold]
+pub fn build_diff_impact_agent_json(ctx: &AgentCtx<'_>, report: &DiffImpactReport) -> String {
+    let mut mod_syms: Vec<Value> = report
+        .modified_symbols
+        .iter()
+        .map(|s| {
+            let mut m = Map::new();
+            if let Some(ref id) = s.id {
+                m.insert("id".to_owned(), json!(id));
+            }
+            m.insert("path".to_owned(), json!(s.path));
+            m.insert("kind".to_owned(), json!(s.kind));
+            m.insert("vis".to_owned(), json!(s.visibility));
+            m.insert("file".to_owned(), json!(s.file));
+            m.insert("line".to_owned(), json!(s.line));
+            Value::Object(m)
+        })
+        .collect();
+    let mut pub_apis: Vec<Value> = report
+        .affected_public_apis
+        .iter()
+        .map(|a| {
+            let mut m = Map::new();
+            if let Some(ref id) = a.id {
+                m.insert("id".to_owned(), json!(id));
+            }
+            m.insert("path".to_owned(), json!(a.path));
+            m.insert("kind".to_owned(), json!(a.kind));
+            m.insert("crate".to_owned(), json!(a.crate_name));
+            m.insert("file".to_owned(), json!(a.file));
+            m.insert("line".to_owned(), json!(a.line));
+            m.insert("via".to_owned(), json!(a.via));
+            m.insert("hop".to_owned(), json!(a.hop));
+            Value::Object(m)
+        })
+        .collect();
+    let mut direct: Vec<Value> = report
+        .direct_callers
+        .iter()
+        .map(|c| caller_to_json(c, false))
+        .collect();
+    let mut transitive: Vec<Value> = report
+        .transitive_callers
+        .iter()
+        .map(|c| caller_to_json(c, true))
+        .collect();
+    let mut rfiles: Vec<Value> = report
+        .refs_files
+        .iter()
+        .map(|f| json!([f.file, f.count]))
+        .collect();
+    let mut tests: Vec<Value> = report.impacted_tests.iter().map(test_to_json).collect();
+    let mut crates: Vec<Value> = report
+        .cross_crate_blast_radius
+        .iter()
+        .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+        .collect();
+
+    let merged_incomplete = merge_incomplete(&report.incomplete, ctx.extra_incomplete);
+    let incomplete_val = json!(merged_incomplete);
+
+    #[allow(clippy::too_many_arguments)]
+    let build = |ms: &[Value],
+                 pa: &[Value],
+                 d: &[Value],
+                 tr: &[Value],
+                 rf: &[Value],
+                 ts: &[Value],
+                 cr: &[Value],
+                 trunc: bool,
+                 reason_override: Option<&str>|
+     -> Value {
+        let is_complete = !trunc && merged_incomplete.is_empty();
+        let mut m = Map::new();
+        m.insert("v".to_owned(), json!(1));
+        insert_req_id(&mut m, &ctx.req_id);
+        m.insert("snapshot".to_owned(), json!(ctx.snap));
+        m.insert("mode".to_owned(), json!(report.mode));
+        if let Some(ref rev) = report.diff_rev {
+            m.insert("diff_rev".to_owned(), json!(rev));
+        }
+        m.insert("fresh".to_owned(), json!(ctx.fresh));
+        m.insert("depth".to_owned(), json!(report.depth));
+        m.insert("changed_files".to_owned(), json!(report.changed_files));
+        m.insert("modified_symbols".to_owned(), Value::Array(ms.to_vec()));
+        m.insert("affected_public_apis".to_owned(), Value::Array(pa.to_vec()));
+        m.insert("direct_callers".to_owned(), Value::Array(d.to_vec()));
+        if !tr.is_empty() {
+            m.insert("transitive_callers".to_owned(), Value::Array(tr.to_vec()));
+        }
+        m.insert("refs_files".to_owned(), Value::Array(rf.to_vec()));
+        m.insert("impacted_tests".to_owned(), Value::Array(ts.to_vec()));
+        m.insert(
+            "cross_crate_blast_radius".to_owned(),
+            Value::Array(cr.to_vec()),
+        );
+        m.insert("complete".to_owned(), json!(is_complete));
+        m.insert("truncated".to_owned(), json!(trunc));
+        if trunc {
+            let r = reason_override
+                .or(report.truncation_reason.as_deref())
+                .unwrap_or("output_max_bytes");
+            m.insert("truncation_reason".to_owned(), json!(r));
+        }
+        m.insert("incomplete".to_owned(), incomplete_val.clone());
+        if let Some(ref st) = ctx.stats {
+            m.insert("stats".to_owned(), st.clone());
+        }
+        Value::Object(m)
+    };
+
+    let initial = serde_json::to_string(&build(
+        &mod_syms,
+        &pub_apis,
+        &direct,
+        &transitive,
+        &rfiles,
+        &tests,
+        &crates,
+        report.truncated,
+        None,
+    ))
+    .unwrap_or_default();
+    if ctx.max_bytes == 0 || initial.len() <= ctx.max_bytes {
+        return initial;
+    }
+
+    fn shrink_arr<F>(arr: &mut Vec<Value>, max_bytes: usize, render: F) -> Option<String>
+    where
+        F: Fn(&[Value]) -> String,
+    {
+        if arr.is_empty() {
+            return None;
+        }
+        let empty = render(&[]);
+        if empty.len() > max_bytes {
+            arr.clear();
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = arr.len() - 1;
+        let mut best = empty;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let cand = render(&arr[..mid]);
+            if cand.len() <= max_bytes {
+                best = cand;
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        arr.truncate(lo);
+        Some(best)
+    }
+
+    let reason_out = report
+        .truncation_reason
+        .as_deref()
+        .unwrap_or("output_max_bytes");
+    if let Some(s) = shrink_arr(&mut transitive, ctx.max_bytes, |tr| {
+        serde_json::to_string(&build(
+            &mod_syms,
+            &pub_apis,
+            &direct,
+            tr,
+            &rfiles,
+            &tests,
+            &crates,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut rfiles, ctx.max_bytes, |rf| {
+        serde_json::to_string(&build(
+            &mod_syms,
+            &pub_apis,
+            &direct,
+            &transitive,
+            rf,
+            &tests,
+            &crates,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut direct, ctx.max_bytes, |d| {
+        serde_json::to_string(&build(
+            &mod_syms,
+            &pub_apis,
+            d,
+            &transitive,
+            &rfiles,
+            &tests,
+            &crates,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut mod_syms, ctx.max_bytes, |ms| {
+        serde_json::to_string(&build(
+            ms,
+            &pub_apis,
+            &direct,
+            &transitive,
+            &rfiles,
+            &tests,
+            &crates,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut pub_apis, ctx.max_bytes, |pa| {
+        serde_json::to_string(&build(
+            &mod_syms,
+            pa,
+            &direct,
+            &transitive,
+            &rfiles,
+            &tests,
+            &crates,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut tests, ctx.max_bytes, |ts| {
+        serde_json::to_string(&build(
+            &mod_syms,
+            &pub_apis,
+            &direct,
+            &transitive,
+            &rfiles,
+            ts,
+            &crates,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut crates, ctx.max_bytes, |cr| {
+        serde_json::to_string(&build(
+            &mod_syms,
+            &pub_apis,
+            &direct,
+            &transitive,
+            &rfiles,
+            &tests,
+            cr,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+
+    enforce_max_bytes(
+        build(&[], &[], &[], &[], &[], &[], &[], true, Some(reason_out)),
+        ctx.max_bytes,
+    )
+}
+
+#[cold]
+pub fn print_diff_impact_text(report: &DiffImpactReport, elapsed_ms: f64) {
+    let hdr = match &report.diff_rev {
+        Some(rev) => format!("diff {rev}"),
+        None => format!("{} changed file(s)", report.changed_files.len()),
+    };
+    println!(
+        "Diff impact ({hdr}, depth={}, modified_symbols={}):",
+        report.depth,
+        report.modified_symbols.len()
+    );
+    println!(
+        "  Affected public APIs ({}):",
+        report.affected_public_apis.len()
+    );
+    for a in &report.affected_public_apis {
+        println!(
+            "    [{} hop {}] {}  {}:{}",
+            a.via, a.hop, a.path, a.file, a.line
+        );
+    }
+    println!(
+        "  Cross-crate blast radius ({}):",
+        report.cross_crate_blast_radius.len()
+    );
+    for c in &report.cross_crate_blast_radius {
+        println!(
+            "    {}{}  mod={} pub_api={} direct={} transitive={} files={} tests={}",
+            c.crate_name,
+            if c.is_source_crate { " (source)" } else { "" },
+            c.modified_symbols,
+            c.affected_public_apis,
+            c.direct_callers,
+            c.transitive_callers,
+            c.refs_files,
+            c.impacted_tests
+        );
+    }
+    println!("  Direct callers ({}):", report.direct_callers.len());
+    for c in &report.direct_callers {
+        println!(
+            "    {}  {}:{} ({} site(s))",
+            c.path, c.file, c.line, c.sites
+        );
+    }
+    if !report.transitive_callers.is_empty() {
+        println!(
+            "  Transitive callers ({}):",
+            report.transitive_callers.len()
+        );
+        for c in &report.transitive_callers {
+            println!("    [hop {}] {}  {}:{}", c.hop, c.path, c.file, c.line);
+        }
+    }
+    println!("  Impacted tests ({}):", report.impacted_tests.len());
+    for t in &report.impacted_tests {
+        println!(
+            "    [hop {} {}] {}  {}:{}",
+            t.hop, t.kind, t.name, t.file, t.line
+        );
+    }
+    if !report.incomplete.is_empty() {
+        println!("  Incomplete: {}", report.incomplete.join(", "));
+    }
+    let msnap = mem::snapshot();
+    let trunc_label = if report.truncated {
+        match report.truncation_reason.as_deref() {
+            Some(r) => format!(" (truncated: {r})"),
+            None => " (truncated)".to_owned(),
+        }
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "(diff-impact{trunc_label} in {elapsed_ms:.2} ms | rss={:.2} MB, phys={:.2} MB)",
         msnap.rss_mb(),
         msnap.phys_mb()
     );
@@ -889,6 +2126,7 @@ mod tests {
                 hop: 1,
             }],
             truncated: false,
+            truncation_reason: None,
             incomplete: Vec::new(),
         };
 
@@ -950,6 +2188,7 @@ mod tests {
                 hop: 1,
             }],
             truncated: false,
+            truncation_reason: None,
             incomplete: Vec::new(),
         };
 
@@ -1042,6 +2281,7 @@ mod tests {
                 hop: 1,
             }],
             truncated: false,
+            truncation_reason: None,
             incomplete: Vec::new(),
         };
 
@@ -1058,5 +2298,38 @@ mod tests {
             "small ref_sites must be preserved when transitive_callers caused overflow: {out}"
         );
         assert!(v["transitive_callers"].as_array().unwrap().len() < 20);
+    }
+
+    #[test]
+    fn parse_unified_diff_extracts_rs_hunks_deletions_and_non_rs_files() {
+        let diff = "\
+diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs
+index 1111111..2222222 100644
+--- a/crates/a/src/lib.rs
++++ b/crates/a/src/lib.rs
+@@ -10,2 +10,4 @@ pub fn alpha() {
++    let x = 1;
++    let y = 2;
+@@ -42,3 +44,0 @@ pub fn beta() {
+-    old_line();
+diff --git a/crates/a/src/removed.rs b/crates/a/src/removed.rs
+deleted file mode 100644
+--- a/crates/a/src/removed.rs
++++ /dev/null
+@@ -1,5 +0,0 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1 +1 @@
+-old
++new
+";
+        let parsed = parse_unified_diff(diff);
+        assert_eq!(
+            parsed.rs_hunks.get("crates/a/src/lib.rs"),
+            Some(&vec![(10, 13), (44, 44)])
+        );
+        assert_eq!(parsed.deleted_rs_files, vec!["crates/a/src/removed.rs"]);
+        assert_eq!(parsed.non_rs_files, vec!["README.md"]);
     }
 }

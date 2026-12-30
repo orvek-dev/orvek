@@ -641,7 +641,36 @@ impl MmapWorld {
         }
     }
 
+    /// Decode function-level `(ws_file_id, local_fn_idx, ctx_mask)` postings for `ident_hash`
+    /// with full 32-bit global workspace file IDs (supports workspaces with `> 65,535` files
+    /// while remaining byte-identical on disk for `ws_file_id < 65,536`).
+    pub fn decode_ident_postings_u32(&self, ident_hash: u64, out: &mut Vec<(u32, u16, u8)>) {
+        out.clear();
+        let hs = self.ident_hashes();
+        let Ok(idx) = hs.binary_search(&ident_hash) else {
+            return;
+        };
+        let data = self.ident_posting_slice(idx);
+        let mut pos = 0usize;
+        let mut prev_fn_uid = 0u64;
+        while pos < data.len() {
+            let (delta, n) = decode_varint(&data[pos..]);
+            pos = pos.saturating_add(n);
+            if pos >= data.len() {
+                break;
+            }
+            let ctx = data[pos];
+            pos += 1;
+            let fn_uid = prev_fn_uid.wrapping_add(delta);
+            prev_fn_uid = fn_uid;
+            out.push(((fn_uid >> 16) as u32, (fn_uid & 0xFFFF) as u16, ctx));
+        }
+    }
+
     /// Decode function-level `(ws_file_id, local_fn_idx, ctx_mask)` postings for `ident_hash`.
+    ///
+    /// Legacy 16-bit file ID view (skips any posting whose `ws_file_id > u16::MAX` rather than
+    /// truncating); prefer [`Self::decode_ident_postings_u32`] for workspaces exceeding 65,535 files.
     pub fn decode_ident_postings(&self, ident_hash: u64, out: &mut Vec<(u16, u16, u8)>) {
         out.clear();
         let hs = self.ident_hashes();
@@ -661,7 +690,9 @@ impl MmapWorld {
             pos += 1;
             let fn_uid = prev_fn_uid.wrapping_add(delta);
             prev_fn_uid = fn_uid;
-            out.push(((fn_uid >> 16) as u16, (fn_uid & 0xFFFF) as u16, ctx));
+            if let Ok(g16) = u16::try_from((fn_uid >> 16) as u32) {
+                out.push((g16, (fn_uid & 0xFFFF) as u16, ctx));
+            }
         }
     }
 
@@ -1375,5 +1406,112 @@ mod tests {
         let p_magic = write_tmp("inspect-magic", &bad_magic);
         assert!(inspect_world_header(&p_magic).is_err());
         let _ = fs::remove_file(&p_magic);
+    }
+
+    #[test]
+    fn decode_ident_postings_u32_handles_file_ids_above_65535_with_zero_overhead_below() {
+        use crate::format::{CTX_METHOD_CALL, CTX_PATH_SEG, encode_varint, hash64_str};
+
+        let empty_fst = fst::MapBuilder::memory().into_inner().unwrap();
+        let ident_hash = hash64_str("LargeRepoSymbol");
+        let entries: Vec<(u32, u16, u8)> = vec![
+            (0, 1, CTX_PATH_SEG),
+            (65_535, 3, CTX_METHOD_CALL),
+            (65_536, 0, CTX_PATH_SEG),
+            (100_000, u16::MAX, CTX_PATH_SEG | CTX_METHOD_CALL),
+        ];
+        let mut postings = Vec::new();
+        let mut prev = 0u64;
+        for &(gfile, fn_idx, ctx) in &entries {
+            let key = (u64::from(gfile) << 16) | u64::from(fn_idx);
+            encode_varint(key - prev, &mut postings);
+            postings.push(ctx);
+            prev = key;
+        }
+        // Verify zero-overhead property for `gfile < 65_536`: u64 key == u32 key byte-for-byte.
+        let mut postings_u32_check = Vec::new();
+        let k0_u32: u32 = 1;
+        encode_varint(u64::from(k0_u32), &mut postings_u32_check);
+        postings_u32_check.push(CTX_PATH_SEG);
+        assert!(postings.starts_with(&postings_u32_check));
+
+        let hdr_sz = std::mem::size_of::<WorldHeader>();
+        let align8 = |n: usize| (n + 7) & !7;
+        let fst_off = align8(hdr_sz);
+        let ident_hashes_off = align8(fst_off + empty_fst.len());
+        let ident_offs_off = align8(ident_hashes_off + 8);
+        let ident_postings_off = ident_offs_off + 8;
+
+        let header = WorldHeader {
+            magic: WORLD_MAGIC,
+            version: FORMAT_VERSION,
+            flags: 0,
+            num_crates: 0,
+            num_ws_crates: 0,
+            num_ws_files: 0,
+            num_ws_fns: 0,
+            num_global_impls: 0,
+            num_ident_keys: 1,
+            num_crate_deps: 0,
+            semantic_version: crate::format::SEMANTIC_VERSION,
+            ws_root_off: 0,
+            shards_dir_off: 0,
+            crates_off: hdr_sz as u32,
+            crates_len: 0,
+            crate_deps_off: hdr_sz as u32,
+            crate_deps_len: 0,
+            rev_deps_off: hdr_sz as u32,
+            rev_deps_len: 0,
+            cfg_bits_off: hdr_sz as u32,
+            cfg_bits_len: 0,
+            ws_files_off: hdr_sz as u32,
+            ws_files_len: 0,
+            ws_fn_spans_off: hdr_sz as u32,
+            ws_fn_spans_len: 0,
+            ws_str_pool_off: hdr_sz as u32,
+            ws_str_pool_len: 0,
+            impls_off: hdr_sz as u32,
+            impls_len: 0,
+            impls_by_self_off: hdr_sz as u32,
+            impls_by_self_len: 0,
+            sym_fst_off: fst_off as u32,
+            sym_fst_len: empty_fst.len() as u32,
+            sym_multi_off: ident_hashes_off as u32,
+            sym_multi_len: 0,
+            ident_hashes_off: ident_hashes_off as u32,
+            ident_hashes_len: 8,
+            ident_offs_off: ident_offs_off as u32,
+            ident_offs_len: 8,
+            ident_postings_off: ident_postings_off as u32,
+            ident_postings_len: postings.len() as u32,
+        };
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(bytemuck::bytes_of(&header));
+        buf.resize(fst_off, 0);
+        buf.extend_from_slice(&empty_fst);
+        buf.resize(ident_hashes_off, 0);
+        buf.extend_from_slice(&ident_hash.to_le_bytes());
+        buf.resize(ident_offs_off, 0);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(postings.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&postings);
+        let digest = blake3::hash(&buf);
+        buf.extend_from_slice(digest.as_bytes());
+
+        let p = write_tmp("wide-postings", &buf);
+        let world = MmapWorld::open(&p).expect("open wide-postings world");
+        let mut decoded_u32 = Vec::new();
+        world.decode_ident_postings_u32(ident_hash, &mut decoded_u32);
+        assert_eq!(decoded_u32, entries);
+
+        let mut decoded_u16 = Vec::new();
+        world.decode_ident_postings(ident_hash, &mut decoded_u16);
+        assert_eq!(
+            decoded_u16,
+            vec![(0, 1, CTX_PATH_SEG), (65_535, 3, CTX_METHOD_CALL)],
+            "legacy u16 decoder must skip >u16::MAX entries instead of wrapping"
+        );
+        let _ = fs::remove_file(&p);
     }
 }

@@ -54,9 +54,25 @@ PM_CACHE_VERSION: 1
 compat dir: f1-s1
 ```
 
+### `rsym doctor [--json]` and `rsym bugreport --redact`
+
+Run comprehensive local diagnostics composing `--version --verbose`, `index status`, `cache info`, Rust toolchain & `rust-src` probes, `.rsym.toml` / `config-state.json` effective Cargo features, missing `OUT_DIR` / `include!()` generated-source detection, cache budget checks (`ws_cache_warn_mb`), and editor/LSP PATH checks:
+
+```sh
+rsym doctor
+rsym doctor --json
+```
+
+Generate a local, zero-telemetry, path- and username-redacted Markdown or JSON bundle for GitHub issue reports:
+
+```sh
+rsym bugreport --redact
+rsym bugreport --redact --json --output rsym-bugreport.json
+```
+
 ### `rsym index status [--json]`
 
-Inspect active format/semantic versions, unified compatibility status and reason code, last build timestamp, crate/file counts, and referenced vs. reclaimable shard sizes:
+Inspect active format/semantic versions, unified compatibility status and reason code, last build timestamp, crate/file counts, and referenced vs. reclaimable shard sizes (plus over-budget warnings when workspace or global cache exceeds configured thresholds):
 
 ```sh
 rsym index status
@@ -65,7 +81,7 @@ rsym index status --json
 
 ### `rsym cache info` and `rsym cache gc`
 
-Inspect workspace-local, inactive version directories, legacy root artifacts, global CAS, and proc-macro disk caches:
+Inspect workspace-local, inactive version directories, legacy root artifacts, global CAS, and proc-macro disk caches, including `ws_total_bytes`, `ws_reclaimable_bytes`, and `cache_over_budget` telemetry (configurable via `[cache] ws_cache_warn_mb = 512` and `global_cache_warn_mb = 2048` in `.rsym.toml`):
 
 ```sh
 rsym cache info
@@ -129,4 +145,4 @@ Exit code `4` (`EXIT_STALE_SNAPSHOT`) is used consistently across `--fresh check
 | **`SEMANTIC_VERSION` mismatch** | Exit `4` (`semantic_version_mismatch`) | Readable (`FORMAT_VERSION` matches): `fresh: false`, `incomplete: ["semantic_version_mismatch"]` | Offline rebuild -> `fresh: true` | Reject + background rebuild |
 | **`FORMAT_VERSION` mismatch** | Exit `4` (`binary_format_mismatch`, suggests `rsym index`) | Exit `4` (`binary_format_mismatch`, suggests `rsym index`) | Offline rebuild (when workspace identity is verified) -> `fresh: true` | Reject + background rebuild |
 | **Deleted `plan.bin` / `plan.json` / `.stamp`** | `plan.bin` falls back to `plan.json`; missing `.stamp` -> Exit `4` (`missing_stamp`) | Readable (`fresh: false` if `.stamp` missing) | Transparently recovers & recreates missing sidecar | Transparently recovers in background |
-| **Stale `@<snap8>.<c>.<d>` handle** | Exit `4` (reports `expected_snapshot` vs `snapshot`) | Exit `4` | Exit `4` (re-query `rsym symbols` for fresh handles) | N/A |
+| **Stale `@<snap8>.<c>.<d>` handle** | Exit `4` (reports `expected_snapshot` vs `snapshot`) | Exit `4` | Exit `4` (re-query `rsym symbols` for fresh handles; in `rsym batch`, a mid-stream shard repair that opens a new snapshot generation emits `snapshot_changed: true` and `prev_snapshot`) | N/A |

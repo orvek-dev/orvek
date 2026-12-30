@@ -289,6 +289,69 @@ fn parse_rsym_toml_cargo_cfg(text: &str) -> Option<CargoConfig> {
     found_any.then(|| cfg.normalized())
 }
 
+/// Declarative cache budget settings from `[cache]` in `<ws_root>/.rsym.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCacheConfig {
+    /// Warn when workspace `.rsym/` cache exceeds this threshold in MiB.
+    pub ws_cache_warn_mb: Option<u64>,
+    /// Warn when global CAS + proc-macro cache exceeds this threshold in MiB.
+    pub global_cache_warn_mb: Option<u64>,
+}
+
+/// Load declarative `[cache]` settings (`ws_cache_warn_mb`, `global_cache_warn_mb`) from
+/// `<ws_root>/.rsym.toml`, if present.
+pub fn load_workspace_cache_config(ws_root: &Path) -> WorkspaceCacheConfig {
+    let path = ws_root.join(".rsym.toml");
+    let Ok(md) = fs::metadata(&path) else {
+        return WorkspaceCacheConfig::default();
+    };
+    if !md.is_file() || md.len() > 64 * 1024 {
+        return WorkspaceCacheConfig::default();
+    }
+    let Ok(text) = fs::read_to_string(&path) else {
+        return WorkspaceCacheConfig::default();
+    };
+    parse_rsym_toml_cache_cfg(&text)
+}
+
+fn parse_rsym_toml_cache_cfg(text: &str) -> WorkspaceCacheConfig {
+    let mut cfg = WorkspaceCacheConfig::default();
+    let mut in_cache = false;
+    for raw_line in text.lines() {
+        let line = strip_toml_line_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_cache = section == "cache";
+            continue;
+        }
+        if !in_cache {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().replace('_', "");
+        match key {
+            "ws_cache_warn_mb" | "wsCacheWarnMb" => {
+                if let Ok(n) = val.parse::<u64>() {
+                    cfg.ws_cache_warn_mb = Some(n);
+                }
+            }
+            "global_cache_warn_mb" | "globalCacheWarnMb" => {
+                if let Ok(n) = val.parse::<u64>() {
+                    cfg.global_cache_warn_mb = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
 /// A single Cargo or sysroot compilation unit (crate target) discovered for indexing.
 #[derive(Debug, Clone)]
 pub struct DiscoveredCrate {
@@ -2535,6 +2598,12 @@ fn choose_root_dir(pkg_dir: &Path, root_file: &Path) -> PathBuf {
     } else {
         root_file.parent().unwrap_or(pkg_dir).to_path_buf()
     }
+}
+
+/// Discover the active Rust toolchain's `rust-src` library directory (`<sysroot>/lib/rustlib/src/rust/library`),
+/// honoring `$RUSTC` and workspace toolchain overrides (`rust-toolchain.toml`).
+pub fn discover_sysroot_library_dir_for(workspace_dir: Option<&Path>) -> Option<PathBuf> {
+    discover_sysroot_library_dir(workspace_dir)
 }
 
 fn discover_sysroot_library_dir(workspace_dir: Option<&Path>) -> Option<PathBuf> {

@@ -9,7 +9,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod agent;
 mod batch;
+mod doctor;
 mod impact;
+mod query;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -32,8 +34,8 @@ use rsym_index::{
 };
 use rsym_lsp::LspConfig;
 use rsym_resolve::{
-    AnalysisStatsOptions, AnalysisStatsReport, DEFAULT_MAX_BODY_BYTES, GlobalDefId, ImplFilter,
-    NESTED_FN_LOCAL_DEF, NavEngine, OutlineNode, ResolutionConfidence, is_synthetic_local_def,
+    AnalysisStatsOptions, AnalysisStatsReport, DEFAULT_MAX_BODY_BYTES, ImplFilter, NavEngine,
+    OutlineNode, ResolutionConfidence, is_synthetic_local_def,
 };
 use rsym_store::{
     FORMAT_VERSION, SEMANTIC_VERSION, default_global_shards_dir, mem, resolve_world_data_path,
@@ -49,12 +51,21 @@ use crate::agent::{
     build_def_agent_json, build_error_agent_json, build_impls_agent_json, build_outline_agent_json,
     build_refs_agent_json, build_stale_json, build_stale_json_with_reason,
     build_symbols_agent_json, build_unresolved_detail_json, build_unresolved_json,
-    confidence_label, def_full_path, enforce_max_bytes, filter_and_sort_impls,
-    filter_refs_report_in_place, make_handle, merge_incomplete, parse_target_spec, rel_path,
-    resolve_target,
+    confidence_label, def_full_path, enforce_max_bytes, make_handle, merge_incomplete,
+    parse_target_spec, rel_path,
 };
 use crate::batch::run_batch;
-use crate::impact::{build_impact_agent_json, compute_impact, print_impact_text};
+use crate::doctor::{run_bugreport_cmd, run_doctor_cmd};
+use crate::impact::{
+    DiffImpactSource, ImpactBudget, build_diff_impact_agent_json, build_impact_agent_json,
+    compute_diff_impact, print_diff_impact_text, print_impact_text,
+};
+use crate::query::{
+    CallDir, CallsQueryOutcome, DefQueryOutcome, ImpactQueryOutcome, ImplsQueryOutcome,
+    RefsQueryOutcome, exec_calls, exec_def, exec_impact, exec_impls, exec_outline, exec_refs,
+    exec_symbols, missing_shard_detail, normalize_rel_to_ws, validate_max_bytes,
+    validate_refs_kind,
+};
 
 #[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
 enum CliFormat {
@@ -303,10 +314,20 @@ enum Commands {
     },
 
     /// Semantic change-impact radius: direct & transitive incoming callers, workspace referencing
-    /// files, and impacted `#[test]` functions for any symbol target.
+    /// files, and impacted `#[test]` functions for a symbol target, `git diff <rev>`, or `--changed-files`.
     Impact {
         /// Target address (`@<snap8>.<c>.<d>`, `<file>:<line>:<col>`, qualified path, or exact bare name).
-        target: String,
+        /// Omit when using `--diff` or `--changed-files`.
+        #[arg(conflicts_with_all = ["diff", "changed_files"])]
+        target: Option<String>,
+
+        /// Compute multi-symbol change-impact blast radius from `git diff <REV>`.
+        #[arg(long, value_name = "REV", conflicts_with = "changed_files")]
+        diff: Option<String>,
+
+        /// Compute multi-symbol change-impact blast radius for specific `.rs` files (comma-separated or repeated).
+        #[arg(long, value_name = "PATH", value_delimiter = ',', num_args = 1..)]
+        changed_files: Vec<PathBuf>,
 
         /// Maximum incoming call-graph traversal depth (default: 2; 0 = refs only, capped at 6).
         #[arg(long, default_value_t = 2)]
@@ -315,6 +336,14 @@ enum Commands {
         /// Maximum items per section (default: 20 in `--format agent`, 100 otherwise).
         #[arg(long)]
         limit: Option<usize>,
+
+        /// Optional compute time budget in milliseconds (stops early with explicit `truncation_reason`).
+        #[arg(long, value_name = "MS")]
+        max_ms: Option<u64>,
+
+        /// Optional compute candidate verification cap (separated from output `--max-bytes`).
+        #[arg(long, value_name = "N")]
+        max_candidates: Option<usize>,
     },
 
     /// Run multiple semantic queries from stdin (one JSON object or CLI-style line per query),
@@ -355,6 +384,20 @@ enum Commands {
     Cache {
         #[command(subcommand)]
         subcommand: CacheSubcommand,
+    },
+
+    /// Run local environment, toolchain, workspace, index, cache, and editor/LSP diagnostics.
+    Doctor,
+
+    /// Generate a local, zero-telemetry diagnostic bundle for GitHub issues (use `--redact` to scrub local paths and usernames).
+    Bugreport {
+        /// Redact workspace root, home directory, temporary paths, and usernames.
+        #[arg(long)]
+        redact: bool,
+
+        /// Optional local file path to write the bundle to (prints to stdout if omitted).
+        #[arg(short = 'o', long, value_name = "PATH")]
+        output: Option<PathBuf>,
     },
 
     /// Run standard LSP 3.17 server over stdio (for Zed, Neovim, VS Code, Helix, Claude Code, OpenCode).
@@ -489,7 +532,7 @@ struct IndexJsonReport {
     shards_dir: String,
 }
 
-struct CliErr {
+pub(crate) struct CliErr {
     code: u8,
     msg: String,
     agent_json: Option<String>,
@@ -860,7 +903,7 @@ fn open_nav_engine(world_path: &Path) -> io::Result<NavEngine> {
 pub(crate) struct OpenedWorld {
     pub(crate) engine: NavEngine,
     world_path: PathBuf,
-    world_sig: Option<(u64, u64, u32)>,
+    pub(crate) world_sig: Option<(u64, u64, u32)>,
     pub(crate) is_fresh: bool,
     include_std: bool,
     proc_macros: bool,
@@ -940,7 +983,7 @@ fn legacy_plan_hint_for(world_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_query_effective_config(
+pub(crate) fn resolve_query_effective_config(
     world_path: &Path,
     manifest_opt: Option<&Path>,
 ) -> EffectiveIndexConfig {
@@ -1389,10 +1432,7 @@ where
     if opened.engine.missing_shard_count() > 0 {
         if fresh_mode == FreshMode::Check {
             let snap = opened.engine.snapshot_id();
-            let detail = match opened.engine.last_missing_shard() {
-                Some((_, path)) => format!("missing shard at {}", path.display()),
-                None => "one or more required crate shards could not be mapped".to_owned(),
-            };
+            let detail = missing_shard_detail(&opened.engine);
             let msg = format!(
                 "index incomplete at {} (missing_shard: {detail}) (--fresh=check)",
                 opened.world_path.display()
@@ -1475,10 +1515,10 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
     let t0 = Instant::now();
     let fresh_mode = resolve_fresh_mode(cli.fresh);
     let max_bytes = cli.max_bytes;
-    if format == OutputFormat::Agent && max_bytes > 0 && max_bytes < MIN_AGENT_MAX_BYTES {
-        return Err(CliErr::usage(format!(
-            "--max-bytes must be 0 (unlimited) or >= {MIN_AGENT_MAX_BYTES}"
-        )));
+    if format == OutputFormat::Agent
+        && let Err(msg) = validate_max_bytes(max_bytes)
+    {
+        return Err(CliErr::usage(msg));
     }
     let show_stats = cli.stats;
     let cache_dir = resolve_cache_dir_opt(cli.cache_dir);
@@ -1659,6 +1699,26 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             ),
         },
 
+        Commands::Doctor => run_doctor_cmd(
+            cli.world.as_deref(),
+            cli.manifest_path.as_deref(),
+            cache_dir.as_deref(),
+            format,
+            max_bytes,
+            t0,
+        ),
+
+        Commands::Bugreport { redact, output } => run_bugreport_cmd(
+            cli.world.as_deref(),
+            cli.manifest_path.as_deref(),
+            cache_dir.as_deref(),
+            redact,
+            output.as_deref(),
+            format,
+            max_bytes,
+            t0,
+        ),
+
         Commands::Symbols {
             query,
             workspace_only,
@@ -1678,20 +1738,10 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 format,
                 max_bytes,
             )?;
-            let req_limit = if eff_limit == 0 {
-                0
-            } else {
-                eff_limit.saturating_add(1)
-            };
-            // Request `eff_limit + 1` to detect exact truncation cleanly.
-            let mut hits =
+            let (hits, was_limited) =
                 run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
-                    Ok(eng.search_symbols(&query, workspace_only, req_limit))
+                    Ok(exec_symbols(eng, &query, workspace_only, eff_limit))
                 })?;
-            let was_limited = eff_limit > 0 && hits.len() > eff_limit;
-            if was_limited {
-                hits.truncate(eff_limit);
-            }
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match format {
                 OutputFormat::Agent => {
@@ -1759,53 +1809,27 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             kind,
             limit,
         } => {
-            if let Some(ref k) = kind
-                && !matches!(k.as_str(), "call" | "type" | "import" | "read" | "write")
-            {
-                return Err(CliErr::usage(format!(
-                    "invalid --kind `{k}` (expected one of: call, type, import, read, write)"
-                )));
-            }
+            validate_refs_kind(kind.as_deref()).map_err(CliErr::usage)?;
             let (spec, mut opened) = rt.open_target(&target)?;
             let eff_limit = rt.default_limit(limit);
-            // When `--kind` is specified, collect full reference set BEFORE filtering by kind so
-            // matching hits aren't dropped behind earlier non-matching reference kinds!
-            let search_limit = if kind.is_some() { 0 } else { eff_limit };
             let include_snippets = format != OutputFormat::Agent;
-
-            enum RefsOutcome {
-                Report(rsym_resolve::RefsReport),
-                NonUnique(ResolvedTarget),
-            }
 
             let outcome =
                 run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
-                    match &spec {
-                        TargetSpec::Position { file, line, col } => Ok(RefsOutcome::Report(
-                            eng.find_refs_opts(file, *line, *col, search_limit, include_snippets)?,
-                        )),
-                        _ => match resolve_target(eng, &spec)? {
-                            ResolvedTarget::Unique { def, .. } => {
-                                let gid = GlobalDefId {
-                                    crate_id: def.crate_id,
-                                    local_def: def.local_def,
-                                };
-                                Ok(RefsOutcome::Report(eng.find_refs_for_def_opts(
-                                    gid,
-                                    search_limit,
-                                    include_snippets,
-                                )?))
-                            }
-                            other => Ok(RefsOutcome::NonUnique(other)),
-                        },
-                    }
+                    Ok(exec_refs(
+                        eng,
+                        &spec,
+                        kind.as_deref(),
+                        eff_limit,
+                        include_snippets,
+                    )?)
                 })?;
 
             let snap = opened.engine.snapshot_id();
             let ws_root = opened.engine.workspace_root().to_owned();
-            let mut report = match outcome {
-                RefsOutcome::Report(r) => r,
-                RefsOutcome::NonUnique(other) => {
+            let report = match outcome {
+                RefsQueryOutcome::Report(r) => r,
+                RefsQueryOutcome::NonUnique(other) => {
                     return emit_non_unique_target(
                         other,
                         rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete),
@@ -1813,7 +1837,6 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 }
             };
 
-            filter_refs_report_in_place(&mut report, kind.as_deref(), eff_limit);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match format {
                 OutputFormat::Agent => {
@@ -1899,100 +1922,45 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             let eff_limit = rt.default_limit(limit);
             let include_blanket = blanket || format != OutputFormat::Agent;
 
-            enum ImplsOutcome {
-                Resolved(
-                    Option<rsym_resolve::ResolvedDef>,
-                    Vec<rsym_resolve::ImplInfo>,
-                    &'static str,
-                    Option<ResolutionConfidence>,
-                ),
-                NonUnique(ResolvedTarget),
-            }
-
             let outcome =
                 run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
-                    match &spec {
-                        TargetSpec::Handle { .. }
-                        | TargetSpec::Position { .. }
-                        | TargetSpec::Qualified(_) => match resolve_target(eng, &spec)? {
-                            ResolvedTarget::Unique {
-                                def,
-                                resolution,
-                                confidence,
-                            } => {
-                                let list = if is_synthetic_local_def(def.local_def) {
-                                    Vec::new()
-                                } else {
-                                    let gid = GlobalDefId {
-                                        crate_id: def.crate_id,
-                                        local_def: def.local_def,
-                                    };
-                                    eng.find_impls_for_def(gid, filter, include_blanket, 0)
-                                };
-                                Ok(ImplsOutcome::Resolved(
-                                    Some(def),
-                                    list,
-                                    resolution,
-                                    Some(confidence),
-                                ))
-                            }
-                            other => Ok(ImplsOutcome::NonUnique(other)),
-                        },
-                        TargetSpec::Bare(sym) => {
-                            if format == OutputFormat::Agent {
-                                match resolve_target(eng, &spec)? {
-                                    ResolvedTarget::Unique {
-                                        def,
-                                        resolution,
-                                        confidence,
-                                    } => {
-                                        let gid = GlobalDefId {
-                                            crate_id: def.crate_id,
-                                            local_def: def.local_def,
-                                        };
-                                        let list =
-                                            eng.find_impls_for_def(gid, filter, include_blanket, 0);
-                                        Ok(ImplsOutcome::Resolved(
-                                            Some(def),
-                                            list,
-                                            resolution,
-                                            Some(confidence),
-                                        ))
-                                    }
-                                    other => Ok(ImplsOutcome::NonUnique(other)),
-                                }
-                            } else {
-                                let list = eng.find_impls(sym, filter, 0);
-                                Ok(ImplsOutcome::Resolved(None, list, "unique", None))
-                            }
-                        }
-                    }
+                    let ws_r = eng.workspace_root().to_owned();
+                    Ok(exec_impls(
+                        eng,
+                        &spec,
+                        filter,
+                        include_blanket,
+                        all_crates,
+                        eff_limit,
+                        format,
+                        &ws_r,
+                    )?)
                 })?;
 
             let snap = opened.engine.snapshot_id();
             let ws_root = opened.engine.workspace_root().to_owned();
-            let (resolved_target, raw_impls, res_str, target_conf) = match outcome {
-                ImplsOutcome::Resolved(t, list, r, c) => (t, list, r, c),
-                ImplsOutcome::NonUnique(other) => {
-                    return emit_non_unique_target(
-                        other,
-                        rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete),
-                    );
-                }
-            };
-
-            let (mut impls, ext_omitted) = filter_and_sort_impls(
-                raw_impls,
-                &ws_root,
-                resolved_target.as_ref(),
-                filter,
-                format,
-                all_crates,
-            );
-            let was_limited = eff_limit > 0 && impls.len() > eff_limit;
-            if was_limited {
-                impls.truncate(eff_limit);
-            }
+            let (resolved_target, impls, res_str, target_conf, was_limited, ext_omitted) =
+                match outcome {
+                    ImplsQueryOutcome::Resolved {
+                        target: t,
+                        impls: list,
+                        resolution: r,
+                        confidence: c,
+                        was_limited: wl,
+                        ext_omitted: eo,
+                    } => (t, list, r, c, wl, eo),
+                    ImplsQueryOutcome::NonUnique(other) => {
+                        return emit_non_unique_target(
+                            other,
+                            rt.emit_ctx(
+                                &snap,
+                                opened.is_fresh,
+                                &ws_root,
+                                &opened.compat_incomplete,
+                            ),
+                        );
+                    }
+                };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match format {
                 OutputFormat::Agent => {
@@ -2060,95 +2028,27 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
         } => {
             let (spec, mut opened) = rt.open_target(&target)?;
             let eff_limit = rt.default_limit(limit);
-            let fetch_lim = if eff_limit == 0 {
-                0
-            } else {
-                eff_limit.saturating_add(1)
+            let dir = match direction {
+                CallDirection::In => CallDir::In,
+                CallDirection::Out => CallDir::Out,
             };
-
-            enum CallsOutcome {
-                In {
-                    target_def: rsym_resolve::ResolvedDef,
-                    target_conf: ResolutionConfidence,
-                    report: rsym_resolve::IncomingCallsReport,
-                },
-                Out {
-                    target_def: rsym_resolve::ResolvedDef,
-                    target_conf: ResolutionConfidence,
-                    report: rsym_resolve::OutgoingCallsReport,
-                },
-                NonUnique(ResolvedTarget),
-            }
 
             let outcome =
                 run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
-                    let (target_def, target_conf) = match resolve_target(eng, &spec)? {
-                        ResolvedTarget::Unique {
-                            def, confidence, ..
-                        } => (def, confidence),
-                        other => return Ok(CallsOutcome::NonUnique(other)),
-                    };
-                    let gid = GlobalDefId {
-                        crate_id: target_def.crate_id,
-                        local_def: target_def.local_def,
-                    };
-                    match direction {
-                        CallDirection::In => {
-                            let report = if target_def.local_def == NESTED_FN_LOCAL_DEF {
-                                match &spec {
-                                    TargetSpec::Position { file, line, col } => eng
-                                        .incoming_calls_report_for_nested_at_position(
-                                            file,
-                                            *line,
-                                            *col,
-                                            &target_def,
-                                            eff_limit,
-                                        )?,
-                                    _ => rsym_resolve::IncomingCallsReport {
-                                        calls: Vec::new(),
-                                        truncated: false,
-                                        incomplete: Vec::new(),
-                                    },
-                                }
-                            } else {
-                                eng.incoming_calls_report_for_def_with_overlay(
-                                    gid, None, eff_limit,
-                                )?
-                            };
-                            Ok(CallsOutcome::In {
-                                target_def,
-                                target_conf,
-                                report,
-                            })
-                        }
-                        CallDirection::Out => {
-                            let report = if target_def.local_def == NESTED_FN_LOCAL_DEF {
-                                eng.outgoing_calls_report_for_nested_def(&target_def, fetch_lim)?
-                            } else {
-                                eng.outgoing_calls_report_for_def_with_overlay(
-                                    gid, None, None, fetch_lim,
-                                )?
-                            };
-                            Ok(CallsOutcome::Out {
-                                target_def,
-                                target_conf,
-                                report,
-                            })
-                        }
-                    }
+                    Ok(exec_calls(eng, dir, &spec, eff_limit)?)
                 })?;
 
             let snap = opened.engine.snapshot_id();
             let ws_root = opened.engine.workspace_root().to_owned();
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match outcome {
-                CallsOutcome::NonUnique(other) => {
+                CallsQueryOutcome::NonUnique(other) => {
                     return emit_non_unique_target(
                         other,
                         rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete),
                     );
                 }
-                CallsOutcome::In {
+                CallsQueryOutcome::In {
                     target_def,
                     target_conf,
                     report,
@@ -2194,95 +2094,147 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                         }
                     }
                 },
-                CallsOutcome::Out {
+                CallsQueryOutcome::Out {
                     target_def,
                     target_conf,
-                    mut report,
-                } => {
-                    let was_limited =
-                        report.truncated || (eff_limit > 0 && report.calls.len() > eff_limit);
-                    if eff_limit > 0 && report.calls.len() > eff_limit {
-                        report.calls.truncate(eff_limit);
+                    report,
+                    was_limited,
+                } => match format {
+                    OutputFormat::Agent => {
+                        let ctx = AgentCtx {
+                            snap: &snap,
+                            fresh: opened.is_fresh,
+                            ws_root: &ws_root,
+                            max_bytes,
+                            stats: opt_stats(t0, show_stats, Some(&opened.engine)),
+                            req_id: None,
+                            extra_incomplete: &opened.compat_incomplete,
+                        };
+                        println!(
+                            "{}",
+                            build_calls_out_agent_json(
+                                &ctx,
+                                target_conf,
+                                &target_def,
+                                &report.calls,
+                                was_limited,
+                                &report.incomplete,
+                                report.unresolved_count,
+                            )
+                        );
                     }
-                    match format {
-                        OutputFormat::Agent => {
-                            let ctx = AgentCtx {
-                                snap: &snap,
-                                fresh: opened.is_fresh,
-                                ws_root: &ws_root,
-                                max_bytes,
-                                stats: opt_stats(t0, show_stats, Some(&opened.engine)),
-                                req_id: None,
-                                extra_incomplete: &opened.compat_incomplete,
-                            };
+                    OutputFormat::Json => print_json(elapsed_ms, &report.calls),
+                    OutputFormat::Text => {
+                        println!("Outgoing callees of {}:", def_full_path(&target_def));
+                        for c in &report.calls {
                             println!(
-                                "{}",
-                                build_calls_out_agent_json(
-                                    &ctx,
-                                    target_conf,
-                                    &target_def,
-                                    &report.calls,
-                                    was_limited,
-                                    &report.incomplete,
-                                    report.unresolved_count,
-                                )
+                                "  {}  {}:{}:{}  ({})",
+                                display_handle_or_local(
+                                    &snap,
+                                    c.callee.crate_id,
+                                    c.callee.local_def
+                                ),
+                                rel_path(&ws_root, &c.callee.location.file),
+                                c.callee.location.line,
+                                c.callee.location.col,
+                                def_full_path(&c.callee),
                             );
                         }
-                        OutputFormat::Json => print_json(elapsed_ms, &report.calls),
-                        OutputFormat::Text => {
-                            println!("Outgoing callees of {}:", def_full_path(&target_def));
-                            for c in &report.calls {
-                                println!(
-                                    "  {}  {}:{}:{}  ({})",
-                                    display_handle_or_local(
-                                        &snap,
-                                        c.callee.crate_id,
-                                        c.callee.local_def
-                                    ),
-                                    rel_path(&ws_root, &c.callee.location.file),
-                                    c.callee.location.line,
-                                    c.callee.location.col,
-                                    def_full_path(&c.callee),
-                                );
-                            }
-                        }
                     }
-                }
+                },
             }
             Ok(EXIT_OK)
         }
 
         Commands::Impact {
             target,
+            diff,
+            changed_files,
             depth,
             limit,
+            max_ms,
+            max_candidates,
         } => {
-            let (spec, mut opened) = rt.open_target(&target)?;
             let eff_limit = rt.default_limit(limit);
+            let budget = ImpactBudget {
+                max_ms,
+                max_candidates,
+            };
 
-            enum ImpactOutcome {
-                Report(crate::impact::ImpactReport),
-                NonUnique(ResolvedTarget),
+            if diff.is_some() || !changed_files.is_empty() {
+                let hint_file = changed_files.first().map(PathBuf::as_path);
+                let mut opened = open_engine_with_freshness_full(
+                    cli.world.as_deref(),
+                    cli.manifest_path.as_deref(),
+                    cache_dir.as_deref(),
+                    hint_file,
+                    fresh_mode,
+                    format,
+                    max_bytes,
+                )?;
+                let ws_root_for_paths = opened.engine.workspace_root().to_owned();
+                let source = if let Some(rev) = diff {
+                    DiffImpactSource::GitDiff { rev }
+                } else {
+                    let resolved: Vec<PathBuf> = changed_files
+                        .into_iter()
+                        .map(|p| normalize_rel_to_ws(p, &ws_root_for_paths))
+                        .collect();
+                    DiffImpactSource::ChangedFiles(resolved)
+                };
+                let report = run_query_with_shard_repair(
+                    &mut opened,
+                    fresh_mode,
+                    format,
+                    max_bytes,
+                    |eng| {
+                        compute_diff_impact(eng, &source, depth, eff_limit, budget).map_err(|e| {
+                            if e.kind() == io::ErrorKind::InvalidInput {
+                                CliErr::usage(e.to_string())
+                            } else {
+                                CliErr::io(e)
+                            }
+                        })
+                    },
+                )?;
+                let snap = opened.engine.snapshot_id();
+                let ws_root = opened.engine.workspace_root().to_owned();
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                match format {
+                    OutputFormat::Agent => {
+                        let ctx = AgentCtx {
+                            snap: &snap,
+                            fresh: opened.is_fresh,
+                            ws_root: &ws_root,
+                            max_bytes,
+                            stats: opt_stats(t0, show_stats, Some(&opened.engine)),
+                            req_id: None,
+                            extra_incomplete: &opened.compat_incomplete,
+                        };
+                        println!("{}", build_diff_impact_agent_json(&ctx, &report));
+                    }
+                    OutputFormat::Json => print_json(elapsed_ms, &report),
+                    OutputFormat::Text => print_diff_impact_text(&report, elapsed_ms),
+                }
+                return Ok(EXIT_OK);
             }
 
+            let Some(target) = target else {
+                return Err(CliErr::usage(
+                    "`impact` requires <target>, `--diff <rev>`, or `--changed-files <paths...>`",
+                ));
+            };
+            let (spec, mut opened) = rt.open_target(&target)?;
             let outcome =
                 run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
-                    let (target_def, target_conf) = match resolve_target(eng, &spec)? {
-                        ResolvedTarget::Unique {
-                            def, confidence, ..
-                        } => (def, confidence),
-                        other => return Ok(ImpactOutcome::NonUnique(other)),
-                    };
-                    let report =
-                        compute_impact(eng, &spec, &target_def, target_conf, depth, eff_limit)?;
-                    Ok(ImpactOutcome::Report(report))
+                    Ok(exec_impact(eng, &spec, depth, eff_limit, budget)?)
                 })?;
 
             let snap = opened.engine.snapshot_id();
             let ws_root = opened.engine.workspace_root().to_owned();
             let report = match outcome {
-                ImpactOutcome::Report(r) => r,
-                ImpactOutcome::NonUnique(other) => {
+                ImpactQueryOutcome::Report(r) => r,
+                ImpactQueryOutcome::NonUnique(other) => {
                     return emit_non_unique_target(
                         other,
                         rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete),
@@ -2310,11 +2262,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
         }
 
         Commands::Batch => {
-            if max_bytes > 0 && max_bytes < MIN_AGENT_MAX_BYTES {
-                return Err(CliErr::usage(format!(
-                    "--max-bytes must be 0 (unlimited) or >= {MIN_AGENT_MAX_BYTES}"
-                )));
-            }
+            validate_max_bytes(max_bytes).map_err(CliErr::usage)?;
             let mut opened = open_engine_with_freshness_full(
                 cli.world.as_deref(),
                 cli.manifest_path.as_deref(),
@@ -2340,23 +2288,16 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 format,
                 max_bytes,
             )?;
-            let nodes =
+            let (label, nodes) =
                 run_query_with_shard_repair(&mut opened, fresh_mode, format, max_bytes, |eng| {
-                    if is_file {
-                        Ok(eng.outline_file(&target_path, pub_only)?)
-                    } else {
-                        Ok(eng.outline_crate(&target, pub_only)?)
-                    }
+                    let ws_r = eng.workspace_root().to_owned();
+                    let resolved = normalize_rel_to_ws(target_path.clone(), &ws_r);
+                    Ok(exec_outline(eng, &target, &resolved, pub_only, &ws_r)?)
                 })?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match format {
                 OutputFormat::Agent => {
                     let snap = opened.engine.snapshot_id();
-                    let label = if is_file {
-                        rel_path(opened.engine.workspace_root(), &target)
-                    } else {
-                        target
-                    };
                     let ctx = AgentCtx {
                         snap: &snap,
                         fresh: opened.is_fresh,
@@ -2628,78 +2569,16 @@ fn run_def_or_hover(
         return Ok(EXIT_OK);
     }
 
-    // For `<file>:<line>:<col>`, use `engine.hover` directly when `include_docs` or agent format so
-    // Tier 2 instantiated local types & container info are preserved!
-    if let TargetSpec::Position {
-        ref file,
-        line,
-        col,
-    } = spec
-    {
-        let info_opt = run_query_with_shard_repair(
-            &mut opened,
-            rt.fresh_mode,
-            rt.format,
-            rt.max_bytes,
-            |eng| Ok(eng.hover(file, line, col)?),
-        )?;
-        let snap = opened.engine.snapshot_id();
-        let ws_root = opened.engine.workspace_root().to_owned();
-        let emit = rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete);
-        let elapsed_ms = rt.t0.elapsed().as_secs_f64() * 1000.0;
-        let Some(info) = info_opt else {
-            return Ok(emit_unresolved(
-                emit,
-                &format!("no definition found at {}:{}:{}", file.display(), line, col),
-            ));
-        };
-        return Ok(emit_def_info(
-            emit,
-            "unique",
-            &info,
-            include_docs,
-            rt.t0,
-            elapsed_ms,
-            rt.show_stats,
-            Some(&opened.engine),
-        ));
-    }
-
-    enum DefOutcome {
-        Unique(&'static str, rsym_resolve::HoverInfo),
-        NonUnique(ResolvedTarget),
-    }
-
     let outcome =
         run_query_with_shard_repair(&mut opened, rt.fresh_mode, rt.format, rt.max_bytes, |eng| {
-            match resolve_target(eng, &spec)? {
-                ResolvedTarget::Unique {
-                    def, resolution, ..
-                } => {
-                    let gid = GlobalDefId {
-                        crate_id: def.crate_id,
-                        local_def: def.local_def,
-                    };
-                    let info =
-                        eng.hover_for_def(gid, include_docs)
-                            .unwrap_or(rsym_resolve::HoverInfo {
-                                def,
-                                doc: None,
-                                container: None,
-                                instantiated_type: None,
-                                span: None,
-                            });
-                    Ok(DefOutcome::Unique(resolution, info))
-                }
-                other => Ok(DefOutcome::NonUnique(other)),
-            }
+            Ok(exec_def(eng, &spec, include_docs)?)
         })?;
 
     let snap = opened.engine.snapshot_id();
     let ws_root = opened.engine.workspace_root().to_owned();
     let emit = rt.emit_ctx(&snap, opened.is_fresh, &ws_root, &opened.compat_incomplete);
     match outcome {
-        DefOutcome::Unique(resolution, info) => {
+        DefQueryOutcome::Found { resolution, info } => {
             let elapsed_ms = rt.t0.elapsed().as_secs_f64() * 1000.0;
             Ok(emit_def_info(
                 emit,
@@ -2712,7 +2591,8 @@ fn run_def_or_hover(
                 Some(&opened.engine),
             ))
         }
-        DefOutcome::NonUnique(other) => emit_non_unique_target(other, emit),
+        DefQueryOutcome::PositionNotFound { msg } => Ok(emit_unresolved(emit, &msg)),
+        DefQueryOutcome::NonUnique(other) => emit_non_unique_target(other, emit),
     }
 }
 
@@ -3023,7 +2903,7 @@ fn emit_index_report(
     }
 }
 
-fn print_json<T: Serialize>(elapsed_ms: f64, data: &T) {
+pub(crate) fn print_json<T: Serialize>(elapsed_ms: f64, data: &T) {
     let snap = mem::snapshot();
     let env = JsonEnvelope {
         elapsed_ms,
@@ -3225,7 +3105,7 @@ struct IndexStatusCliReport {
     cache: CacheInfo,
 }
 
-fn resolve_cache_context(
+pub(crate) fn resolve_cache_context(
     explicit_world: Option<&Path>,
     explicit_manifest: Option<&Path>,
     explicit_cache: Option<&Path>,
@@ -3255,7 +3135,7 @@ fn resolve_cache_context(
     Ok((ws_root, world_path, manifest_opt, shards_dir))
 }
 
-fn format_mib(bytes: u64) -> String {
+pub(crate) fn format_mib(bytes: u64) -> String {
     format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
@@ -3386,6 +3266,9 @@ fn run_index_status(
                 format_mib(payload.cache.pm_cache_bytes),
                 payload.cache.pm_cache_dir.display()
             );
+            if let Some(ref warn) = payload.cache.cache_budget_warning {
+                println!("Cache warning  : {warn}");
+            }
         }
     }
     Ok(EXIT_OK)
@@ -3484,6 +3367,16 @@ fn run_cache_info_cmd(
                 format_mib(info.pm_cache_bytes),
                 info.pm_cache_dir.display()
             );
+            println!(
+                "Cache budget   : ws_total={} (reclaimable={}, warn={} MiB) | over_budget={}",
+                format_mib(info.ws_total_bytes),
+                format_mib(info.ws_reclaimable_bytes),
+                info.ws_cache_warn_mb,
+                info.cache_over_budget
+            );
+            if let Some(ref warn) = info.cache_budget_warning {
+                println!("Cache warning  : {warn}");
+            }
         }
     }
     Ok(EXIT_OK)
@@ -3725,6 +3618,7 @@ fn find_world_path(explicit: Option<&Path>, hint_file: Option<&Path>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsym_resolve::GlobalDefId;
 
     #[test]
     fn parse_target_spec_supports_all_4_addressing_modes() {

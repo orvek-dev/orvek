@@ -25,6 +25,75 @@ use crate::{IndexOptions, stat_dir_sig, stat_file_sig};
 
 pub const PLAN_VERSION: u32 = 1;
 
+/// Read-only diagnostic summary extracted from `<world_dir>/plan.bin` / `plan.json` for
+/// `rsym doctor`, `rsym bugreport`, and LSP/CLI effective-feature introspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanDiagnostics {
+    pub workspace_root: PathBuf,
+    pub target_directory: PathBuf,
+    pub include_std: bool,
+    pub allow_proc_macros: bool,
+    pub cargo_cfg: CargoConfig,
+    pub toolchain_fp: String,
+    pub ws_crate_features: Vec<(String, Vec<String>)>,
+    pub missing_out_dir_roots: Vec<PathBuf>,
+    pub missing_include_files: Vec<PathBuf>,
+    pub out_dir_watch_dirs_count: usize,
+}
+
+/// Inspect read-only diagnostics (resolved per-crate features, missing `OUT_DIR` / `include!()`
+/// generated sources, active toolchain/config) from the companion plan next to `world_path`.
+pub fn inspect_plan_diagnostics(world_path: &Path) -> Option<PlanDiagnostics> {
+    let plan = IndexPlan::load(world_path)?;
+    let mut missing_out_dir_roots: Vec<PathBuf> = Vec::new();
+    let mut missing_include_files: Vec<PathBuf> = Vec::new();
+    let mut out_dir_watch_dirs: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut ws_crate_features: Vec<(String, Vec<String>)> = Vec::new();
+
+    for c in &plan.crates {
+        if !c.is_workspace {
+            continue;
+        }
+        ws_crate_features.push((c.name.clone(), c.features.clone()));
+        for p in &c.missing_out_dir_roots {
+            if !missing_out_dir_roots.contains(p) {
+                missing_out_dir_roots.push(p.clone());
+            }
+        }
+        for p in &c.missing_include_files {
+            if !missing_include_files.contains(p) {
+                missing_include_files.push(p.clone());
+            }
+        }
+        for (d, _) in &c.out_dir_watch_dirs {
+            out_dir_watch_dirs.insert(d.clone());
+        }
+    }
+    rsym_store::sort_unstable_by_cmp(&mut missing_out_dir_roots, |a, b| a.cmp(b));
+    rsym_store::sort_unstable_by_cmp(&mut missing_include_files, |a, b| a.cmp(b));
+
+    Some(PlanDiagnostics {
+        workspace_root: plan.workspace_root,
+        target_directory: plan.target_directory,
+        include_std: plan.include_std,
+        allow_proc_macros: plan.allow_proc_macros,
+        cargo_cfg: plan.cargo_cfg,
+        toolchain_fp: plan.toolchain_fp,
+        ws_crate_features,
+        missing_out_dir_roots,
+        missing_include_files,
+        out_dir_watch_dirs_count: out_dir_watch_dirs.len(),
+    })
+}
+
+/// Proportional dirty-crate ceiling for `.rs`-only incremental refresh before falling back to a
+/// full rebuild: 25% of workspace crates clamped to `[24, 64]` so multi-crate edits in medium
+/// and large monorepos (e.g. 8–16–32 dirty crates out of 500–2,000 targets) avoid unnecessary
+/// full `cargo metadata` re-discovery while massive branch switches still take the full path.
+#[inline]
+pub(crate) fn incremental_dirty_crate_limit(ws_crate_count: usize) -> usize {
+    (ws_crate_count / 4).clamp(24, 64)
+}
 /// Structured reason why the `.rs`-only incremental fast path declined the saved plan and
 /// fell back to full workspace discovery/rebuild.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -848,9 +917,12 @@ impl IndexPlan {
             }
         }
 
-        // If > 8 workspace crates changed simultaneously (e.g., `git checkout`), full parallel
-        // rebuild is cleaner and avoids sequential overhead.
-        if dirty_cids.len() > 8 {
+        // Proportional dirty-crate threshold (`(ws_crates / 4).clamp(24, 64)`): handles multi-crate
+        // edits in large monorepos without triggering full `cargo metadata` discovery while still
+        // falling back cleanly on massive branch checkouts.
+        let ws_crate_count = self.crates.iter().filter(|c| c.is_workspace).count();
+        let max_dirty = incremental_dirty_crate_limit(ws_crate_count);
+        if dirty_cids.len() > max_dirty {
             return Err(IncrementalFallbackReason::TooManyDirtyCrates);
         }
 

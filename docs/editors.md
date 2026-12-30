@@ -11,7 +11,7 @@ rustup component add rust-src
 
 From a local checkout, you can also run `cargo install --path crates/rsym --locked`. This installs both `~/.cargo/bin/rsym` and the zero-argument drop-in LSP binary `~/.cargo/bin/rsym-lsp`.
 
-> **Prebuilt installers:** [`scripts/install.sh`](../scripts/install.sh) (Linux/macOS into `~/.local/bin`) and [`scripts/install.ps1`](../scripts/install.ps1) (Windows into `%LOCALAPPDATA%\rsym\bin`, overridable with `RSYM_INSTALL_DIR`) download release archives from GitHub Releases and require a published release (`v0.1.0+`).
+> **Prebuilt installers & `cargo-binstall`:** [`scripts/install.sh`](../scripts/install.sh) (Linux `x86_64` glibc + static `musl` auto-detection/fallback, Linux `aarch64`, and macOS `arm64` into `~/.local/bin`), [`scripts/install.ps1`](../scripts/install.ps1) (Windows `x86_64` into `%LOCALAPPDATA%\rsym\bin`, overridable with `RSYM_INSTALL_DIR`), and `cargo binstall rsym` (`[package.metadata.binstall]` dual-binary discovery) download release archives from GitHub Releases once `v0.1.0+` is published.
 
 ### Workspace Trust Defaults
 
@@ -37,7 +37,8 @@ All LSP positions use standard **0-based line, 0-based UTF-16 code unit column**
 - `textDocument/hover` — exact signature, module path, zero-copy `pread` doc comments, and Tier 2 instantiated generic/closure local types
 - `textDocument/completion` + `completionItem/resolve` — dot member, associated item, path, record field, postfix templates (`.if`, `.while`, `.match`, `.let`, `.letm`, `.ref`, `.refm`, `.not`, `.dbg`, `.some`, `.ok`, `.err`, `.box`), record enum variant snippets, and scope completion with visibility/trait-bound filtering, lazy doc/signature resolution, and lazy auto-import (`additionalTextEdits`)
 - `textDocument/codeAction` + `codeAction/resolve` — verified same-file `MachineApplicable` quick fixes from `cargo check` / `cargo clippy` (when diagnostics are enabled) plus structural actions (auto-import unresolved symbols, fill missing struct fields, implement missing/default trait members, and fill missing match arms) with versioned `documentChanges`
-- `textDocument/codeLens` + `codeLens/resolve` — skeleton-based runnable lenses (`fn main`, `#[test]`, `#[tokio::test]`, `#[rstest]`, `#[bench]`, `#[cfg(test)] mod`)
+- `workspace.workspaceFolders` (`supported: true`, `changeNotifications: true`) — multi-root workspace isolation (per-root index, effective Cargo config, overlay, diagnostics, watcher, and CodeLens `workspaceRoot`) plus dynamic add/remove via `workspace/didChangeWorkspaceFolders`
+- `textDocument/codeLens` + `codeLens/resolve` — skeleton-based runnable lenses (`fn main`, `#[test]`, `#[tokio::test]`, `#[rstest]`, `#[bench]`, `#[cfg(test)] mod`), negotiating `rsym.runSingle` (preserving `rust-analyzer.runSingle` fallback for legacy drop-in clients) and passing active `--features` / `--target` and owning `workspaceRoot`
 - `textDocument/signatureHelp` — function, method, associated function, and closure parameter hints
 - `textDocument/inlayHint` + `inlayHint/resolve` — viewport-scoped read-only type, multi-line chaining, and optional parameter-name hints with clickable type/parameter locations (opt out via `initializationOptions.inlayHints = false` or `RSYM_INLAY_HINTS=off`)
 - `textDocument/documentSymbol` — live outline (works on unsaved buffers, active-cfg or all-cfg mode)
@@ -45,8 +46,9 @@ All LSP positions use standard **0-based line, 0-based UTF-16 code unit column**
 - `textDocument/prepareRename` + `textDocument/rename` — binding-preserving local variable rename within a function plus fail-closed cross-file workspace symbol rename (refuses external/sysroot/macro-generated items, incomplete reference sets, and owning-scope collisions; rewrites field shorthands safely)
 - `textDocument/foldingRange` + `textDocument/selectionRange` — ephemeral syntax folding (blocks, imports, comments, `where` clauses, multi-line strings, contiguous attributes, `// region`, method chains, `lineFoldingOnly`) and smart multi-cursor selection expansion
 - `textDocument/prepareCallHierarchy` + `incomingCalls` + `outgoingCalls` (including verified callable tuple constructors)
-- `textDocument/publishDiagnostics` — debounced real-time pure-parser syntax diagnostics for open buffers (works in untrusted mode) seamlessly merged with opt-in lock-isolated `cargo check` / `cargo clippy` into `target/rsym-check` with exact UTF-16 spans
+- `textDocument/publishDiagnostics` — debounced real-time pure-parser syntax diagnostics for open buffers (works in untrusted mode) seamlessly merged with opt-in lock-isolated `cargo check` / `cargo clippy` into `target/rsym-check` with exact UTF-16 spans and version+fingerprint-bound quick fixes
 - `experimental/*` extensions — `hoverRange`, `matchingBrace`, `parentModule`, `childModules`, `openCargoToml`, `externalDocs`, and `runnables`
+- `rsym doctor [--json]` and `rsym bugreport --redact` — diagnose toolchain / `rust-src`, workspace config, index health, missing `OUT_DIR` generated sources, cache budget (`ws_cache_warn_mb`), and editor/LSP binary resolution
 
 ---
 
@@ -85,27 +87,47 @@ lspconfig.rsym.setup({})
 
 ## 3. Zed
 
-In Zed (`~/.config/zed/settings.json`), point Zed's Rust language server slot to `rsym lsp`:
+### Option A — First-class `rsym` Zed extension (`editors/zed/`)
+
+The in-tree Zed extension (`editors/zed/`, extension `id = "rsym"`) registers `rsym` as a dedicated Rust language server without hijacking `rust-analyzer`. Configure `~/.config/zed/settings.json`:
 
 ```json
 {
   "languages": {
     "Rust": {
-      "language_servers": ["rust-analyzer"]
+      "language_servers": ["rsym", "!rust-analyzer"]
     }
   },
   "lsp": {
-    "rust-analyzer": {
+    "rsym": {
       "binary": {
         "path": "/absolute/path/to/rsym",
         "arguments": ["lsp"]
+      },
+      "initialization_options": {
+        "trustWorkspace": false,
+        "diagnostics": "off",
+        "syntaxDiagnostics": true,
+        "procMacros": false,
+        "inlayHints": { "enabled": true, "parameterNames": false },
+        "outline": { "mode": "active" },
+        "idleGc": true,
+        "cargo": {
+          "features": [],
+          "allFeatures": false,
+          "noDefaultFeatures": false
+        }
       }
     }
   }
 }
 ```
 
-> Tip: Replace `"/absolute/path/to/rsym"` with the output of `command -v rsym` (for example `~/.cargo/bin/rsym` from `cargo install`, or `~/.local/bin/rsym` once release installers are used).
+### Option B — Legacy drop-in via Zed's `rust-analyzer` slot
+
+Without the `rsym` extension installed, point Zed's `rust-analyzer` slot at `rsym lsp` (`"lsp": { "rust-analyzer": { "binary": { "path": "/absolute/path/to/rsym", "arguments": ["lsp"] } } }`).
+
+> Tip: Replace `"/absolute/path/to/rsym"` with the output of `command -v rsym` (for example `~/.cargo/bin/rsym` from `cargo install`, or `~/.local/bin/rsym` from `scripts/install.sh`).
 
 ---
 
@@ -127,7 +149,14 @@ language-servers = ["rsym"]
 
 ## 5. VS Code
 
-### Option A — Drop-in via `rust-analyzer` binary override
+### Option A — First-class `rsym` VS Code extension (`editors/vscode/`)
+
+The in-tree VS Code extension (`editors/vscode/`, `rsym-dev.rsym`) provides a status bar indicator, Cargo feature selector, opt-in workspace trust / diagnostics prompt, and portable runnable execution without hijacking `rust-analyzer`:
+
+- **Commands**: `rsym.runSingle`, `rsym.reloadWorkspace`, `rsym.retryIndex`, `rsym.enableFeature`, `rsym.selectFeatures`, `rsym.enableWorkspaceTrust`, `rsym.restartServer`
+- **Settings (`rsym.*`)**: `rsym.server.path`, `rsym.server.extraArgs`, `rsym.server.extraEnv`, `rsym.trustWorkspace` (`false`), `rsym.diagnostics` (`"off"|"check"|"clippy"`, default `"off"`), `rsym.syntaxDiagnostics` (`true`), `rsym.procMacros` (`false`), `rsym.inlayHints.enabled`, `rsym.inlayHints.parameterNames`, `rsym.outline.mode` (`"active"|"all"`), `rsym.cargo.{target,features,allFeatures,noDefaultFeatures}`, `rsym.idleGc` (`true`).
+
+### Option B — Drop-in via `rust-analyzer` binary override
 
 With `rust-lang.rust-analyzer` installed, point `rust-analyzer.server.path` at the zero-argument `rsym-lsp` binary in `settings.json`:
 
@@ -137,7 +166,7 @@ With `rust-lang.rust-analyzer` installed, point `rust-analyzer.server.path` at t
 }
 ```
 
-### Option B — Generic LSP client extension
+### Option C — Generic LSP client extension
 
 Point the `rust` language ID to command `rsym` with arguments `["lsp"]`.
 
@@ -230,7 +259,9 @@ Editors can pass `initializationOptions` in the LSP `initialize` request (subjec
 {
   "trustWorkspace": true,
   "diagnostics": "clippy",
+  "syntaxDiagnostics": true,
   "procMacros": true,
+  "idleGc": true,
   "check": { "command": "clippy" },
   "inlayHints": { "enabled": true, "parameterNames": true },
   "outline": { "mode": "active" },
@@ -245,7 +276,9 @@ Editors can pass `initializationOptions` in the LSP `initialize` request (subjec
 
 - `trustWorkspace`: `true` enables both `diagnostics` and `procMacros` (unless hard-disabled by CLI flags).
 - `diagnostics`: `false` / `"off"` disables diagnostics; `true` / `"check"` / `"clippy"` enables and selects the command.
+- `syntaxDiagnostics`: `true` (default) / `false` controls real-time pure-parser syntax diagnostics for open buffers.
 - `procMacros`: `true` / `{ "enable": true }` enables loading already-compiled proc-macro dylibs from `target/`.
+- `idleGc`: `true` (default) / `false` controls safe idle workspace-local orphan shard/lock cleanup inside the active version directory.
 - `check.command` (or `checkOnSave.command`): `"check"` (default) or `"clippy"`.
 - `inlayHints`: `false` or `{ "enabled": false }` disables `textDocument/inlayHint` (also stops advertising `inlayHintProvider`); `{ "parameterNames": true }` enables optional parameter-name hints.
 - `outline.mode` (or `outlineMode`): `"active"` (default, hides inactive `#[cfg]` items) or `"all"`.

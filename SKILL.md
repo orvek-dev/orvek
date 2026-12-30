@@ -15,13 +15,17 @@ Prefer `rsym --format agent` over `rg` whenever you need **semantic** Rust struc
 4. `rsym --format agent impls <target> [--for-trait|--for-type] [--blanket] [--all-crates]` — compact trait/inherent implementations (workspace-scoped by default in `--format agent`, reporting `ext_omitted` when external impls exist; blanket impls omitted unless `--blanket`).
 5. `rsym --format agent calls in|out <target>` — strict 1-hop callers (`in`) or callees (`out`).
 6. `rsym --format agent outline <file.rs|crate> [--pub-only]` — zero-body structural outline.
-7. `rsym --format agent impact <target> [--depth <N, default 2>] [--limit <N>]` — semantic change-impact radius: direct & transitive incoming callers (`1..=N` hops), workspace referencing files (`refs_files`), and impacted `#[test]`/`#[bench]` functions (`impacted_tests`).
-8. `rsym batch [--max-bytes <N>]` — open `.rsym/f1-s1/world.ridx` once and stream multi-query requests from stdin (one JSON object like `{"id":"q1","cmd":"impact","target":"foo","depth":2}` or CLI-style line like `def foo --docs` per line), emitting one valid single-line agent JSON response per line.
+7. `rsym --format agent impact <target> [--depth <N, default 2>] [--limit <N>] [--max-ms <MS>] [--max-candidates <N>]` — semantic change-impact radius: direct & transitive incoming callers (`1..=N` hops), workspace referencing files (`refs_files`), and impacted `#[test]`/`#[bench]` functions (`impacted_tests`).
+   - Diff / changed-files mode: `rsym --format agent impact --diff <rev>` or `rsym --format agent impact --changed-files <paths...>` extracts modified Rust symbols and reports `modified_symbols`, `affected_public_apis`, `direct_callers`, `transitive_callers`, `impacted_tests`, `cross_crate_blast_radius`, and honest `incomplete` reasons.
+   - Compute budget (`--max-ms`, `--max-candidates`) is separated from output trimming (`--max-bytes`), stopping early with an explicit `truncation_reason` (`compute_budget_time_exceeded`, `compute_budget_candidates_exceeded`, `limit_reached`, `output_max_bytes`).
+8. `rsym batch [--max-bytes <N>]` — open `.rsym/f1-s1/world.ridx` once and stream multi-query requests from stdin (one JSON object like `{"id":"q1","cmd":"impact","target":"foo","depth":2}` or CLI-style line like `def foo --docs` per line), emitting one valid single-line agent JSON response per line. If mid-stream shard repair opens a new snapshot generation, that response explicitly emits `"snapshot_changed": true` and `"prev_snapshot"` so you never mix handles across generations.
 
-### Index & Cache Maintenance
+### Diagnostics, Index & Cache Maintenance
 
 - `rsym --version --verbose` (or `-V -v`) — print build target, git commit, and all index format/semantic/plan/stamp/proc-macro versions (`FORMAT_VERSION=1`, `SEMANTIC_VERSION=1`, `compat dir: f1-s1`).
-- `rsym index status [--json]` — inspect active index version, compatibility status/reason, last build timestamp, and workspace/global cache sizes.
+- `rsym doctor [--json]` — run local diagnostics for Rust toolchain & `rust-src`, workspace manifest, active Cargo features / `.rsym.toml` / `config-state.json`, index compatibility, missing `OUT_DIR` generated sources, cache budget (`ws_cache_warn_mb`), and editor/LSP setup.
+- `rsym bugreport --redact [--json] [--output <path>]` — generate a local, zero-telemetry, path/username-redacted diagnostic bundle for GitHub issues.
+- `rsym index status [--json]` — inspect active index version, compatibility status/reason, last build timestamp, and workspace/global cache sizes + over-budget warnings.
 - `rsym cache info [--json]` / `rsym cache gc [--dry-run] [--global] [--max-mb <N>] [--older-than <DAYS>]` — inspect and safely reclaim unreferenced workspace shards, unheld locks, and inactive version directories (see `docs/upgrading.md`).
 
 ## Addressing, Coordinates & Honesty Rules

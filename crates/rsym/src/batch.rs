@@ -6,33 +6,31 @@
 //! `--max-bytes` per line.
 
 use std::io::{self, BufRead, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
-use rsym_resolve::{
-    GlobalDefId, ImplFilter, NESTED_FN_LOCAL_DEF, NavEngine, ResolutionConfidence,
-    is_synthetic_local_def,
-};
+use rsym_resolve::{ImplFilter, NavEngine, ResolutionConfidence};
 use rsym_store::mem;
 use serde_json::{Value, json};
 
 use crate::OpenedWorld;
 use crate::agent::{
-    AgentCtx, EXIT_IO_ERROR, EXIT_USAGE, FreshMode, MIN_AGENT_MAX_BYTES, OutputFormat,
-    ResolvedTarget, TargetSpec, attach_req_id, build_ambiguous_json, build_calls_in_agent_json,
-    build_calls_out_agent_json, build_def_agent_json, build_error_agent_json,
-    build_impls_agent_json, build_outline_agent_json, build_refs_agent_json, build_stale_json,
-    build_stale_json_with_reason, build_symbols_agent_json, build_unresolved_detail_json,
-    build_unresolved_json, filter_and_sort_impls, filter_refs_report_in_place,
-    mark_agent_json_missing_shard, merge_incomplete, parse_target_spec, rel_path, resolve_target,
+    AgentCtx, EXIT_IO_ERROR, EXIT_USAGE, FreshMode, MIN_AGENT_MAX_BYTES, OutputFormat, TargetSpec,
+    attach_req_id, attach_snapshot_changed, build_calls_in_agent_json, build_calls_out_agent_json,
+    build_def_agent_json, build_error_agent_json, build_impls_agent_json, build_outline_agent_json,
+    build_refs_agent_json, build_stale_json_with_reason, build_symbols_agent_json,
+    build_unresolved_json, mark_agent_json_missing_shard, parse_target_spec,
 };
-use crate::impact::{build_impact_agent_json, compute_impact};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BatchCallDir {
-    In,
-    Out,
-}
+use crate::impact::{
+    DiffImpactSource, ImpactBudget, build_diff_impact_agent_json, build_impact_agent_json,
+    compute_diff_impact,
+};
+use crate::query::{
+    CallDir, CallsQueryOutcome, DefQueryOutcome, ImpactQueryOutcome, ImplsQueryOutcome,
+    RefsQueryOutcome, exec_calls, exec_def, exec_impact, exec_impls, exec_outline, exec_refs,
+    exec_symbols, format_non_unique_agent_json, missing_shard_detail, normalize_rel_to_ws,
+    validate_max_bytes, validate_refs_kind,
+};
 
 #[derive(Debug)]
 enum BatchOp {
@@ -58,7 +56,7 @@ enum BatchOp {
         limit: usize,
     },
     Calls {
-        dir: BatchCallDir,
+        dir: CallDir,
         target: String,
         limit: usize,
     },
@@ -67,9 +65,12 @@ enum BatchOp {
         pub_only: bool,
     },
     Impact {
-        target: String,
+        target: Option<String>,
+        diff: Option<String>,
+        changed_files: Vec<PathBuf>,
         depth: usize,
         limit: usize,
+        budget: ImpactBudget,
     },
 }
 
@@ -151,13 +152,9 @@ fn execute_batch_req(
     show_stats: bool,
     t0: Instant,
 ) -> String {
-    if req.max_bytes > 0 && req.max_bytes < MIN_AGENT_MAX_BYTES {
+    if let Err(msg) = validate_max_bytes(req.max_bytes) {
         return attach_req_id(
-            build_error_agent_json(
-                &format!("--max-bytes must be 0 (unlimited) or >= {MIN_AGENT_MAX_BYTES}"),
-                EXIT_USAGE,
-                0,
-            ),
+            build_error_agent_json(&msg, EXIT_USAGE, 0),
             req.id.as_ref(),
             0,
         );
@@ -175,21 +172,26 @@ fn execute_batch_req(
         t0,
     );
     let mut saw_missing_shard = opened.engine.missing_shard_count() > 0;
+    let mut prev_snapshot_on_change: Option<String> = None;
     if saw_missing_shard {
         if fresh_mode == FreshMode::Check {
             opened.mark_missing_shard();
-            let detail = match opened.engine.last_missing_shard() {
-                Some((_, path)) => format!("missing shard at {}", path.display()),
-                None => "one or more required crate shards could not be mapped".to_owned(),
-            };
+            let detail = missing_shard_detail(&opened.engine);
             return attach_req_id(
                 build_stale_json_with_reason(snap, snap, &detail, "missing_shard", req.max_bytes),
                 req.id.as_ref(),
                 req.max_bytes,
             );
         }
+        let prev_snap = snap.clone();
+        let prev_sig = opened.world_sig;
         if fresh_mode == FreshMode::Auto && opened.try_repair_once() {
-            *snap = opened.engine.snapshot_id();
+            let new_snap = opened.engine.snapshot_id();
+            let new_sig = opened.world_sig;
+            if new_snap != prev_snap || new_sig != prev_sig {
+                prev_snapshot_on_change = Some(prev_snap);
+            }
+            *snap = new_snap;
             *ws_root = opened.engine.workspace_root().to_owned();
             opened.engine.reset_missing_shard_count();
             res = execute_batch_op(
@@ -210,7 +212,7 @@ fn execute_batch_req(
             opened.mark_missing_shard();
         }
     }
-    match res {
+    let out = match res {
         Ok(s) if saw_missing_shard => mark_agent_json_missing_shard(s, req.max_bytes),
         Ok(s) => s,
         Err((code, msg)) => attach_req_id(
@@ -218,17 +220,12 @@ fn execute_batch_req(
             req.id.as_ref(),
             req.max_bytes,
         ),
+    };
+    if let Some(ref prev_snap) = prev_snapshot_on_change {
+        attach_snapshot_changed(out, prev_snap, req.max_bytes)
+    } else {
+        out
     }
-}
-
-fn normalize_rel_to_ws(path: PathBuf, ws_root: &str) -> PathBuf {
-    if path.is_relative() && !path.exists() && !ws_root.is_empty() {
-        let cand = Path::new(ws_root).join(&path);
-        if cand.exists() {
-            return cand;
-        }
-    }
-    path
 }
 
 fn normalize_spec_path(spec: TargetSpec, ws_root: &str) -> TargetSpec {
@@ -271,20 +268,7 @@ fn execute_batch_op(
             workspace_only,
             limit,
         } => {
-            let eff_limit = *limit;
-            let mut hits = engine.search_symbols(
-                query,
-                *workspace_only,
-                if eff_limit == 0 {
-                    0
-                } else {
-                    eff_limit.saturating_add(1)
-                },
-            );
-            let was_limited = eff_limit > 0 && hits.len() > eff_limit;
-            if was_limited {
-                hits.truncate(eff_limit);
-            }
+            let (hits, was_limited) = exec_symbols(engine, query, *workspace_only, *limit);
             let ctx = make_ctx();
             Ok(build_symbols_agent_json(&ctx, &hits, was_limited))
         }
@@ -294,48 +278,17 @@ fn execute_batch_op(
                 parse_target_spec(target).map_err(|e| (EXIT_USAGE, e))?,
                 ws_root,
             );
-            if let TargetSpec::Position {
-                ref file,
-                line,
-                col,
-            } = spec
-            {
-                let info_opt = engine
-                    .hover(file, line, col)
-                    .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?;
-                let Some(info) = info_opt else {
-                    let msg = format!("no definition found at {}:{}:{}", file.display(), line, col);
-                    return Ok(attach_req_id(
-                        build_unresolved_json(snap, is_fresh, &msg, base_incomplete, mb),
-                        id,
-                        mb,
-                    ));
-                };
-                let ctx = make_ctx();
-                return Ok(build_def_agent_json(&ctx, "unique", &info, *docs));
-            }
-            match resolve_target(engine, &spec).map_err(|e| (EXIT_IO_ERROR, e.to_string()))? {
-                ResolvedTarget::Unique {
-                    def, resolution, ..
-                } => {
-                    let gid = GlobalDefId {
-                        crate_id: def.crate_id,
-                        local_def: def.local_def,
-                    };
-                    let info =
-                        engine
-                            .hover_for_def(gid, *docs)
-                            .unwrap_or(rsym_resolve::HoverInfo {
-                                def,
-                                doc: None,
-                                container: None,
-                                instantiated_type: None,
-                                span: None,
-                            });
+            match exec_def(engine, &spec, *docs).map_err(|e| (EXIT_IO_ERROR, e.to_string()))? {
+                DefQueryOutcome::Found { resolution, info } => {
                     let ctx = make_ctx();
                     Ok(build_def_agent_json(&ctx, resolution, &info, *docs))
                 }
-                other => Ok(batch_non_unique_target_json(
+                DefQueryOutcome::PositionNotFound { msg } => Ok(attach_req_id(
+                    build_unresolved_json(snap, is_fresh, &msg, base_incomplete, mb),
+                    id,
+                    mb,
+                )),
+                DefQueryOutcome::NonUnique(other) => Ok(format_non_unique_agent_json(
                     other,
                     snap,
                     is_fresh,
@@ -352,52 +305,27 @@ fn execute_batch_op(
             kind,
             limit,
         } => {
-            if let Some(k) = kind
-                && !matches!(k.as_str(), "call" | "type" | "import" | "read" | "write")
-            {
-                return Err((
-                    EXIT_USAGE,
-                    format!(
-                        "invalid --kind `{k}` (expected one of: call, type, import, read, write)"
-                    ),
-                ));
-            }
+            validate_refs_kind(kind.as_deref()).map_err(|e| (EXIT_USAGE, e))?;
             let spec = normalize_spec_path(
                 parse_target_spec(target).map_err(|e| (EXIT_USAGE, e))?,
                 ws_root,
             );
-            let eff_limit = *limit;
-            let search_limit = if kind.is_some() { 0 } else { eff_limit };
-            let mut report = match &spec {
-                TargetSpec::Position { file, line, col } => engine
-                    .find_refs_opts(file, *line, *col, search_limit, false)
-                    .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?,
-                _ => match resolve_target(engine, &spec)
-                    .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
-                {
-                    ResolvedTarget::Unique { def, .. } => {
-                        let gid = GlobalDefId {
-                            crate_id: def.crate_id,
-                            local_def: def.local_def,
-                        };
-                        engine
-                            .find_refs_for_def_opts(gid, search_limit, false)
-                            .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
-                    }
-                    other => {
-                        return Ok(batch_non_unique_target_json(
-                            other,
-                            snap,
-                            is_fresh,
-                            ws_root,
-                            base_incomplete,
-                            id,
-                            mb,
-                        ));
-                    }
-                },
+            let report = match exec_refs(engine, &spec, kind.as_deref(), *limit, false)
+                .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
+            {
+                RefsQueryOutcome::Report(r) => r,
+                RefsQueryOutcome::NonUnique(other) => {
+                    return Ok(format_non_unique_agent_json(
+                        other,
+                        snap,
+                        is_fresh,
+                        ws_root,
+                        base_incomplete,
+                        id,
+                        mb,
+                    ));
+                }
             };
-            filter_refs_report_in_place(&mut report, kind.as_deref(), eff_limit);
             let res_str = if report.target.is_some() {
                 "unique"
             } else if report.confidence == Some(ResolutionConfidence::Ambiguous) {
@@ -420,47 +348,39 @@ fn execute_batch_op(
                 parse_target_spec(target).map_err(|e| (EXIT_USAGE, e))?,
                 ws_root,
             );
-            let eff_limit = *limit;
-            match resolve_target(engine, &spec).map_err(|e| (EXIT_IO_ERROR, e.to_string()))? {
-                ResolvedTarget::Unique {
-                    def,
+            match exec_impls(
+                engine,
+                &spec,
+                *filter,
+                *blanket,
+                *all_crates,
+                *limit,
+                OutputFormat::Agent,
+                ws_root,
+            )
+            .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
+            {
+                ImplsQueryOutcome::Resolved {
+                    target: def,
+                    impls,
                     resolution,
                     confidence,
+                    was_limited,
+                    ext_omitted,
                 } => {
-                    let raw_list = if is_synthetic_local_def(def.local_def) {
-                        Vec::new()
-                    } else {
-                        let gid = GlobalDefId {
-                            crate_id: def.crate_id,
-                            local_def: def.local_def,
-                        };
-                        engine.find_impls_for_def(gid, *filter, *blanket, 0)
-                    };
-                    let (mut impls, ext_omitted) = filter_and_sort_impls(
-                        raw_list,
-                        ws_root,
-                        Some(&def),
-                        *filter,
-                        OutputFormat::Agent,
-                        *all_crates,
-                    );
-                    let was_limited = eff_limit > 0 && impls.len() > eff_limit;
-                    if was_limited {
-                        impls.truncate(eff_limit);
-                    }
                     let ctx = make_ctx();
                     Ok(build_impls_agent_json(
                         &ctx,
                         resolution,
-                        Some(confidence),
-                        Some(&def),
+                        confidence,
+                        def.as_ref(),
                         *filter,
                         &impls,
                         was_limited,
                         ext_omitted,
                     ))
                 }
-                other => Ok(batch_non_unique_target_json(
+                ImplsQueryOutcome::NonUnique(other) => Ok(format_non_unique_agent_json(
                     other,
                     snap,
                     is_fresh,
@@ -477,194 +397,120 @@ fn execute_batch_op(
                 parse_target_spec(target).map_err(|e| (EXIT_USAGE, e))?,
                 ws_root,
             );
-            let eff_limit = *limit;
-            let fetch_lim = if eff_limit == 0 {
-                0
-            } else {
-                eff_limit.saturating_add(1)
-            };
-            let (target_def, target_conf) =
-                match resolve_target(engine, &spec).map_err(|e| (EXIT_IO_ERROR, e.to_string()))? {
-                    ResolvedTarget::Unique {
-                        def, confidence, ..
-                    } => (def, confidence),
-                    other => {
-                        return Ok(batch_non_unique_target_json(
-                            other,
-                            snap,
-                            is_fresh,
-                            ws_root,
-                            base_incomplete,
-                            id,
-                            mb,
-                        ));
-                    }
-                };
-            let gid = GlobalDefId {
-                crate_id: target_def.crate_id,
-                local_def: target_def.local_def,
-            };
             let ctx = make_ctx();
-            match dir {
-                BatchCallDir::In => {
-                    let report = if target_def.local_def == NESTED_FN_LOCAL_DEF {
-                        match &spec {
-                            TargetSpec::Position { file, line, col } => engine
-                                .incoming_calls_report_for_nested_at_position(
-                                    file,
-                                    *line,
-                                    *col,
-                                    &target_def,
-                                    eff_limit,
-                                )
-                                .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?,
-                            _ => rsym_resolve::IncomingCallsReport {
-                                calls: Vec::new(),
-                                truncated: false,
-                                incomplete: Vec::new(),
-                            },
-                        }
-                    } else {
-                        engine
-                            .incoming_calls_report_for_def_with_overlay(gid, None, eff_limit)
-                            .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
-                    };
-                    Ok(build_calls_in_agent_json(
-                        &ctx,
-                        target_conf,
-                        &target_def,
-                        &report.calls,
-                        report.truncated,
-                        &report.incomplete,
-                    ))
-                }
-                BatchCallDir::Out => {
-                    let mut report = if target_def.local_def == NESTED_FN_LOCAL_DEF {
-                        engine
-                            .outgoing_calls_report_for_nested_def(&target_def, fetch_lim)
-                            .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
-                    } else {
-                        engine
-                            .outgoing_calls_report_for_def_with_overlay(gid, None, None, fetch_lim)
-                            .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
-                    };
-                    let was_limited =
-                        report.truncated || (eff_limit > 0 && report.calls.len() > eff_limit);
-                    if eff_limit > 0 && report.calls.len() > eff_limit {
-                        report.calls.truncate(eff_limit);
-                    }
-                    Ok(build_calls_out_agent_json(
-                        &ctx,
-                        target_conf,
-                        &target_def,
-                        &report.calls,
-                        was_limited,
-                        &report.incomplete,
-                        report.unresolved_count,
-                    ))
-                }
+            match exec_calls(engine, *dir, &spec, *limit)
+                .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
+            {
+                CallsQueryOutcome::In {
+                    target_def,
+                    target_conf,
+                    report,
+                } => Ok(build_calls_in_agent_json(
+                    &ctx,
+                    target_conf,
+                    &target_def,
+                    &report.calls,
+                    report.truncated,
+                    &report.incomplete,
+                )),
+                CallsQueryOutcome::Out {
+                    target_def,
+                    target_conf,
+                    report,
+                    was_limited,
+                } => Ok(build_calls_out_agent_json(
+                    &ctx,
+                    target_conf,
+                    &target_def,
+                    &report.calls,
+                    was_limited,
+                    &report.incomplete,
+                    report.unresolved_count,
+                )),
+                CallsQueryOutcome::NonUnique(other) => Ok(format_non_unique_agent_json(
+                    other,
+                    snap,
+                    is_fresh,
+                    ws_root,
+                    base_incomplete,
+                    id,
+                    mb,
+                )),
             }
         }
 
         BatchOp::Outline { target, pub_only } => {
             let target_path = normalize_rel_to_ws(PathBuf::from(target), ws_root);
-            let is_file = target.ends_with(".rs") || target_path.is_file();
-            let nodes = if is_file {
-                engine
-                    .outline_file(&target_path, *pub_only)
-                    .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
-            } else {
-                engine
-                    .outline_crate(target, *pub_only)
-                    .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
-            };
-            let label = if is_file {
-                rel_path(ws_root, &target_path.to_string_lossy())
-            } else {
-                target.clone()
-            };
+            let (label, nodes) = exec_outline(engine, target, &target_path, *pub_only, ws_root)
+                .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?;
             let ctx = make_ctx();
             Ok(build_outline_agent_json(&ctx, &label, &nodes))
         }
 
         BatchOp::Impact {
             target,
+            diff,
+            changed_files,
             depth,
             limit,
+            budget,
         } => {
+            if let Some(rev) = diff {
+                let rep = compute_diff_impact(
+                    engine,
+                    &DiffImpactSource::GitDiff { rev: rev.clone() },
+                    *depth,
+                    *limit,
+                    *budget,
+                )
+                .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?;
+                let ctx = make_ctx();
+                return Ok(build_diff_impact_agent_json(&ctx, &rep));
+            }
+            if !changed_files.is_empty() {
+                let resolved: Vec<PathBuf> = changed_files
+                    .iter()
+                    .map(|p| normalize_rel_to_ws(p.clone(), ws_root))
+                    .collect();
+                let rep = compute_diff_impact(
+                    engine,
+                    &DiffImpactSource::ChangedFiles(resolved),
+                    *depth,
+                    *limit,
+                    *budget,
+                )
+                .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?;
+                let ctx = make_ctx();
+                return Ok(build_diff_impact_agent_json(&ctx, &rep));
+            }
+            let tgt = target.as_deref().ok_or_else(|| {
+                (
+                    EXIT_USAGE,
+                    "`impact` requires `target`, `diff`, or `changed_files`".to_owned(),
+                )
+            })?;
             let spec = normalize_spec_path(
-                parse_target_spec(target).map_err(|e| (EXIT_USAGE, e))?,
+                parse_target_spec(tgt).map_err(|e| (EXIT_USAGE, e))?,
                 ws_root,
             );
-            let (target_def, target_conf) =
-                match resolve_target(engine, &spec).map_err(|e| (EXIT_IO_ERROR, e.to_string()))? {
-                    ResolvedTarget::Unique {
-                        def, confidence, ..
-                    } => (def, confidence),
-                    other => {
-                        return Ok(batch_non_unique_target_json(
-                            other,
-                            snap,
-                            is_fresh,
-                            ws_root,
-                            base_incomplete,
-                            id,
-                            mb,
-                        ));
-                    }
-                };
-            let report = compute_impact(engine, &spec, &target_def, target_conf, *depth, *limit)
-                .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?;
-            let ctx = make_ctx();
-            Ok(build_impact_agent_json(&ctx, &report))
-        }
-    }
-}
-
-#[cold]
-fn batch_non_unique_target_json(
-    non_unique: ResolvedTarget,
-    snap: &str,
-    is_fresh: bool,
-    ws_root: &str,
-    base_incomplete: &[String],
-    id: Option<&Value>,
-    mb: usize,
-) -> String {
-    match non_unique {
-        ResolvedTarget::StaleHandle { expected, actual } => attach_req_id(
-            build_stale_json(&expected, &actual, "snapshot handle mismatch", mb),
-            id,
-            mb,
-        ),
-        ResolvedTarget::Ambiguous { candidates, .. } => attach_req_id(
-            build_ambiguous_json(snap, is_fresh, ws_root, &candidates, base_incomplete, mb),
-            id,
-            mb,
-        ),
-        ResolvedTarget::Unresolved {
-            reason,
-            confidence,
-            candidates,
-            incomplete,
-        } => {
-            let merged = merge_incomplete(&incomplete, base_incomplete);
-            attach_req_id(
-                build_unresolved_detail_json(
+            match exec_impact(engine, &spec, *depth, *limit, *budget)
+                .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
+            {
+                ImpactQueryOutcome::Report(report) => {
+                    let ctx = make_ctx();
+                    Ok(build_impact_agent_json(&ctx, &report))
+                }
+                ImpactQueryOutcome::NonUnique(other) => Ok(format_non_unique_agent_json(
+                    other,
                     snap,
                     is_fresh,
                     ws_root,
-                    &reason,
-                    confidence,
-                    &candidates,
-                    &merged,
+                    base_incomplete,
+                    id,
                     mb,
-                ),
-                id,
-                mb,
-            )
+                )),
+            }
         }
-        ResolvedTarget::Unique { .. } => unreachable!(),
     }
 }
 
@@ -823,13 +669,13 @@ fn parse_json_object_req(
         "calls" | "calls in" | "calls_in" | "calls-in" | "calls out" | "calls_out"
         | "calls-out" | "callers" | "callees" => {
             let dir = match cmd {
-                "calls in" | "calls_in" | "calls-in" => BatchCallDir::In,
-                "calls out" | "calls_out" | "calls-out" | "callees" => BatchCallDir::Out,
+                "calls in" | "calls_in" | "calls-in" => CallDir::In,
+                "calls out" | "calls_out" | "calls-out" | "callees" => CallDir::Out,
                 "callers" => match get_str("dir").or_else(|| get_str("direction")) {
-                    None => BatchCallDir::In,
+                    None => CallDir::In,
                     Some(d) => match d.trim().to_ascii_lowercase().as_str() {
-                        "in" => BatchCallDir::In,
-                        "out" => BatchCallDir::Out,
+                        "in" => CallDir::In,
+                        "out" => CallDir::Out,
                         other => {
                             return Err(err(format!(
                                 "invalid calls direction `{other}` (expected `in` or `out`)"
@@ -844,8 +690,8 @@ fn parse_json_object_req(
                             err("`calls` requires `dir` (`\"in\"` or `\"out\"`)".to_owned())
                         })?;
                     match d.trim().to_ascii_lowercase().as_str() {
-                        "in" => BatchCallDir::In,
-                        "out" => BatchCallDir::Out,
+                        "in" => CallDir::In,
+                        "out" => CallDir::Out,
                         other => {
                             return Err(err(format!(
                                 "invalid calls direction `{other}` (expected `in` or `out`)"
@@ -867,14 +713,51 @@ fn parse_json_object_req(
             BatchOp::Outline { target, pub_only }
         }
         "impact" => {
-            let target =
-                get_str("target").ok_or_else(|| err("`impact` requires `target`".to_owned()))?;
+            let target = get_str("target");
+            let diff = get_str("diff");
+            let changed_files: Vec<PathBuf> = match obj.get("changed_files") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            err("`changed_files` elements must be strings".to_owned())
+                        })?;
+                        out.push(PathBuf::from(s));
+                    }
+                    out
+                }
+                Some(Value::String(s)) => s
+                    .split(',')
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| PathBuf::from(p.trim()))
+                    .collect(),
+                Some(_) => {
+                    return Err(err(
+                        "`changed_files` must be an array of paths or comma-separated string"
+                            .to_owned(),
+                    ));
+                }
+            };
+            if target.is_none() && diff.is_none() && changed_files.is_empty() {
+                return Err(err(
+                    "`impact` requires `target`, `diff`, or `changed_files`".to_owned(),
+                ));
+            }
             let depth = get_usize("depth")?.unwrap_or(2);
             let limit = get_usize("limit")?.unwrap_or(20);
+            let max_ms = get_usize("max_ms")?.map(|n| n as u64);
+            let max_candidates = get_usize("max_candidates")?;
             BatchOp::Impact {
                 target,
+                diff,
+                changed_files,
                 depth,
                 limit,
+                budget: ImpactBudget {
+                    max_ms,
+                    max_candidates,
+                },
             }
         }
         other => {
@@ -1008,6 +891,10 @@ fn parse_cli_tokens(
     let mut kind: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut depth: Option<usize> = None;
+    let mut diff: Option<String> = None;
+    let mut changed_files: Vec<PathBuf> = Vec::new();
+    let mut max_ms: Option<u64> = None;
+    let mut max_candidates: Option<usize> = None;
 
     let mut i = 0usize;
     while i < rest.len() {
@@ -1025,6 +912,42 @@ fn parse_cli_tokens(
                     .get(i + 1)
                     .ok_or_else(|| err("missing value for --kind".to_owned(), max_bytes))?;
                 kind = Some(v.clone());
+                i += 1;
+            }
+            "--diff" => {
+                let v = rest
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --diff".to_owned(), max_bytes))?;
+                diff = Some(v.clone());
+                i += 1;
+            }
+            "--changed-files" => {
+                let v = rest.get(i + 1).ok_or_else(|| {
+                    err("missing value for --changed-files".to_owned(), max_bytes)
+                })?;
+                for p in v.split(',').filter(|s| !s.trim().is_empty()) {
+                    changed_files.push(PathBuf::from(p.trim()));
+                }
+                i += 1;
+            }
+            "--max-ms" => {
+                let v = rest
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --max-ms".to_owned(), max_bytes))?;
+                max_ms = Some(
+                    v.parse()
+                        .map_err(|_| err(format!("invalid --max-ms `{v}`"), max_bytes))?,
+                );
+                i += 1;
+            }
+            "--max-candidates" => {
+                let v = rest.get(i + 1).ok_or_else(|| {
+                    err("missing value for --max-candidates".to_owned(), max_bytes)
+                })?;
+                max_candidates = Some(
+                    v.parse()
+                        .map_err(|_| err(format!("invalid --max-candidates `{v}`"), max_bytes))?,
+                );
                 i += 1;
             }
             "--limit" => {
@@ -1058,6 +981,31 @@ fn parse_cli_tokens(
             }
             other if other.starts_with("--kind=") => {
                 kind = Some(other["--kind=".len()..].to_owned());
+            }
+            other if other.starts_with("--diff=") => {
+                diff = Some(other["--diff=".len()..].to_owned());
+            }
+            other if other.starts_with("--changed-files=") => {
+                for p in other["--changed-files=".len()..]
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    changed_files.push(PathBuf::from(p.trim()));
+                }
+            }
+            other if other.starts_with("--max-ms=") => {
+                let v = &other["--max-ms=".len()..];
+                max_ms = Some(
+                    v.parse()
+                        .map_err(|_| err(format!("invalid --max-ms `{v}`"), max_bytes))?,
+                );
+            }
+            other if other.starts_with("--max-candidates=") => {
+                let v = &other["--max-candidates=".len()..];
+                max_candidates = Some(
+                    v.parse()
+                        .map_err(|_| err(format!("invalid --max-candidates `{v}`"), max_bytes))?,
+                );
             }
             other if other.starts_with("--limit=") => {
                 let v = &other["--limit=".len()..];
@@ -1174,8 +1122,8 @@ fn parse_cli_tokens(
                 ));
             }
             let dir = match pos[0].to_ascii_lowercase().as_str() {
-                "in" => BatchCallDir::In,
-                "out" => BatchCallDir::Out,
+                "in" => CallDir::In,
+                "out" => CallDir::Out,
                 other => {
                     return Err(err(
                         format!("invalid calls direction `{other}` (expected `in` or `out`)"),
@@ -1202,16 +1150,27 @@ fn parse_cli_tokens(
             }
         }
         "impact" => {
-            if pos.len() != 1 {
+            let target = if pos.len() == 1 {
+                Some(pos.remove(0))
+            } else if pos.is_empty() && (diff.is_some() || !changed_files.is_empty()) {
+                None
+            } else {
                 return Err(err(
-                    "`impact` expects exactly 1 positional argument: <target>".to_owned(),
+                    "`impact` expects <target> or --diff <rev> or --changed-files <paths>"
+                        .to_owned(),
                     max_bytes,
                 ));
-            }
+            };
             BatchOp::Impact {
-                target: pos.remove(0),
+                target,
+                diff,
+                changed_files,
                 depth: depth.unwrap_or(2),
                 limit: limit.unwrap_or(20),
+                budget: ImpactBudget {
+                    max_ms,
+                    max_candidates,
+                },
             }
         }
         other => {
@@ -1257,7 +1216,7 @@ mod tests {
         assert!(matches!(
             r2.op,
             BatchOp::Calls {
-                dir: BatchCallDir::In,
+                dir: CallDir::In,
                 limit: 5,
                 ..
             }
@@ -1337,7 +1296,7 @@ mod tests {
         assert!(matches!(
             r_op_callers.op,
             BatchOp::Calls {
-                dir: BatchCallDir::In,
+                dir: CallDir::In,
                 limit: 7,
                 ..
             }
@@ -1351,7 +1310,7 @@ mod tests {
         assert!(matches!(
             r_op_callees.op,
             BatchOp::Calls {
-                dir: BatchCallDir::Out,
+                dir: CallDir::Out,
                 ..
             }
         ));

@@ -16,12 +16,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::compat::{IndexCompatibilityReport, check_index_compatibility};
 use crate::config_state::{ConfigIntentSource, load_workspace_config_state};
-use crate::discovery::CargoConfig;
+use crate::discovery::{CargoConfig, load_workspace_cache_config};
 use crate::{compat_dir_name, is_compat_dir_name, rsym_root_dir_for, world_dir_for};
 
 /// Default minimum age (seconds) before unreferenced shards, locks, or inactive version dirs
 /// become eligible for garbage collection (protects concurrent in-flight indexing).
 pub const DEFAULT_GC_MIN_AGE_SECS: u64 = 600;
+/// Default workspace `.rsym/` cache warning threshold in MiB (overridable via `.rsym.toml`
+/// `[cache] ws_cache_warn_mb = ...`).
+pub const DEFAULT_WS_CACHE_WARN_MB: u64 = 512;
+/// Default global CAS + proc-macro cache warning threshold in MiB (overridable via `.rsym.toml`
+/// `[cache] global_cache_warn_mb = ...`).
+pub const DEFAULT_GLOBAL_CACHE_WARN_MB: u64 = 2048;
 
 /// Metadata for an inactive version-isolated cache directory under `<ws>/.rsym/f*-s*`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +63,12 @@ pub struct CacheInfo {
     pub pm_cache_dir: PathBuf,
     pub pm_cache_files: usize,
     pub pm_cache_bytes: u64,
+    pub ws_total_bytes: u64,
+    pub ws_reclaimable_bytes: u64,
+    pub ws_cache_warn_mb: u64,
+    pub global_cache_warn_mb: u64,
+    pub cache_over_budget: bool,
+    pub cache_budget_warning: Option<String>,
     pub last_built_unix_secs: Option<u64>,
     pub compatibility: IndexCompatibilityReport,
 }
@@ -75,6 +87,8 @@ pub struct IndexStatusInfo {
     pub ws_files: Option<u32>,
     pub world_bytes: Option<u64>,
     pub config_source: Option<ConfigIntentSource>,
+    pub cache_over_budget: bool,
+    pub ws_reclaimable_bytes: u64,
 }
 
 /// Options governing [`run_cache_gc`].
@@ -403,6 +417,53 @@ pub fn inspect_cache_info(
         (0, 0, None)
     };
 
+    // 5. Cache budget telemetry & reclaimable estimate.
+    let inactive_dirs_bytes: u64 = inactive_version_dirs
+        .iter()
+        .fold(0u64, |acc, d| acc.saturating_add(d.bytes));
+    let ws_total_bytes = world_bytes
+        .saturating_add(ws_shards_bytes)
+        .saturating_add(inactive_dirs_bytes)
+        .saturating_add(legacy_root_bytes);
+    let ws_reclaimable_bytes = ws_shards_reclaimable_bytes
+        .saturating_add(inactive_dirs_bytes)
+        .saturating_add(legacy_root_bytes);
+    let cache_cfg = load_workspace_cache_config(ws_root);
+    let ws_cache_warn_mb = cache_cfg
+        .ws_cache_warn_mb
+        .unwrap_or(DEFAULT_WS_CACHE_WARN_MB);
+    let global_cache_warn_mb = cache_cfg
+        .global_cache_warn_mb
+        .unwrap_or(DEFAULT_GLOBAL_CACHE_WARN_MB);
+    let ws_over =
+        ws_cache_warn_mb > 0 && ws_total_bytes >= ws_cache_warn_mb.saturating_mul(1024 * 1024);
+    let global_total_bytes = global_shards_bytes.saturating_add(pm_cache_bytes);
+    let global_over = global_cache_warn_mb > 0
+        && global_total_bytes >= global_cache_warn_mb.saturating_mul(1024 * 1024);
+    let cache_over_budget = ws_over || global_over;
+    let cache_budget_warning = if cache_over_budget {
+        let mut parts = Vec::new();
+        if ws_over {
+            parts.push(format!(
+                "workspace cache {:.1} MiB exceeds ws_cache_warn_mb={} MiB ({:.1} MiB reclaimable via `rsym cache gc`)",
+                ws_total_bytes as f64 / (1024.0 * 1024.0),
+                ws_cache_warn_mb,
+                ws_reclaimable_bytes as f64 / (1024.0 * 1024.0),
+            ));
+        }
+        if global_over {
+            parts.push(format!(
+                "global cache {:.1} MiB exceeds global_cache_warn_mb={} MiB (reclaim via `rsym cache gc --global --max-mb {}`)",
+                global_total_bytes as f64 / (1024.0 * 1024.0),
+                global_cache_warn_mb,
+                global_cache_warn_mb / 2,
+            ));
+        }
+        Some(parts.join("; "))
+    } else {
+        None
+    };
+
     CacheInfo {
         ws_root: ws_root.to_path_buf(),
         rsym_root,
@@ -426,6 +487,12 @@ pub fn inspect_cache_info(
         pm_cache_dir: pm_dir,
         pm_cache_files,
         pm_cache_bytes,
+        ws_total_bytes,
+        ws_reclaimable_bytes,
+        ws_cache_warn_mb,
+        global_cache_warn_mb,
+        cache_over_budget,
+        cache_budget_warning,
         last_built_unix_secs,
         compatibility,
     }
@@ -464,6 +531,40 @@ pub fn inspect_index_status(
         }
         Err(_) => (None, None, None, None),
     };
+    let active_world_dir = world_dir_for(world_path);
+    let active_shards = load_active_world_shards(world_path);
+    let mut ws_shards_bytes = 0u64;
+    let mut ws_reclaimable_bytes = 0u64;
+    if let Ok(rd) = fs::read_dir(active_world_dir.join("shards")) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".ridx") && !name.ends_with(".tmp") {
+                continue;
+            }
+            let len = entry.metadata().map_or(0, |m| m.len());
+            ws_shards_bytes = ws_shards_bytes.saturating_add(len);
+            if name.ends_with(".tmp")
+                || matches!(&active_shards, ActiveWorldShards::Known(set) if !set.contains(name))
+                || matches!(&active_shards, ActiveWorldShards::Absent)
+            {
+                ws_reclaimable_bytes = ws_reclaimable_bytes.saturating_add(len);
+            }
+        }
+    }
+    let cache_cfg = load_workspace_cache_config(ws_root);
+    let ws_cache_warn_mb = cache_cfg
+        .ws_cache_warn_mb
+        .unwrap_or(DEFAULT_WS_CACHE_WARN_MB);
+    let ws_total = world_bytes.unwrap_or(0).saturating_add(ws_shards_bytes);
+    let cache_over_budget =
+        ws_cache_warn_mb > 0 && ws_total >= ws_cache_warn_mb.saturating_mul(1024 * 1024);
+
     IndexStatusInfo {
         ws_root: ws_root.to_path_buf(),
         world_path: world_path.to_path_buf(),
@@ -476,6 +577,8 @@ pub fn inspect_index_status(
         ws_files,
         world_bytes,
         config_source,
+        cache_over_budget,
+        ws_reclaimable_bytes,
     }
 }
 
@@ -835,5 +938,67 @@ pub fn run_cache_gc(
         .saturating_add(report.global_shards_bytes_freed)
         .saturating_add(report.pm_cache_bytes_freed);
 
+    Ok(report)
+}
+
+/// Safe, strictly workspace-local orphan shard/lock cleanup confined exclusively to the active
+/// version directory (`<active_world_dir>/shards/`).
+///
+/// Designed for idle background maintenance (e.g. `rsym-lsp` idle timer):
+/// - NEVER touches active shards referenced by `world.ridx`
+/// - NEVER touches held `.lock` files or anything newer than `min_age_secs`
+/// - NEVER touches other version directories (`f*-s*`), legacy root files, or global CAS / `pm-cache`
+pub fn run_workspace_orphan_gc(world_path: &Path, min_age_secs: u64) -> io::Result<GcReport> {
+    let now = SystemTime::now();
+    let active_world_dir = world_dir_for(world_path);
+    let active_shards = load_active_world_shards(world_path);
+    let mut report = GcReport {
+        dry_run: false,
+        protected_active_shards: match &active_shards {
+            ActiveWorldShards::Known(set) => set.len(),
+            ActiveWorldShards::Absent | ActiveWorldShards::Unreadable => 0,
+        },
+        ..Default::default()
+    };
+
+    let ws_shards_dir = active_world_dir.join("shards");
+    if let Ok(rd) = fs::read_dir(&ws_shards_dir) {
+        for entry in rd.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            let is_ridx = name.ends_with(".ridx");
+            let is_tmp = name.ends_with(".tmp");
+            if !is_ridx && !is_tmp {
+                continue;
+            }
+            if is_ridx {
+                match &active_shards {
+                    ActiveWorldShards::Known(set) if set.contains(name) => continue,
+                    ActiveWorldShards::Unreadable => continue,
+                    ActiveWorldShards::Known(_) | ActiveWorldShards::Absent => {}
+                }
+            }
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if age_secs_from(file_mtime(&md), now) < min_age_secs {
+                continue;
+            }
+            let len = md.len();
+            if fs::remove_file(&path).is_ok() {
+                report.ws_shards_removed += 1;
+                report.ws_shards_bytes_freed = report.ws_shards_bytes_freed.saturating_add(len);
+            }
+        }
+    }
+    report.ws_locks_removed =
+        prune_lock_dir(&ws_shards_dir.join(".locks"), now, min_age_secs, false);
+    report.total_bytes_freed = report.ws_shards_bytes_freed;
     Ok(report)
 }

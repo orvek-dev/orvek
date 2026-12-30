@@ -27,8 +27,9 @@ use rsym_store::{
 };
 
 pub use crate::cache_gc::{
-    CacheInfo, DEFAULT_GC_MIN_AGE_SECS, GcOptions, GcReport, InactiveVersionDirInfo,
-    IndexStatusInfo, inspect_cache_info, inspect_index_status, run_cache_gc,
+    CacheInfo, DEFAULT_GC_MIN_AGE_SECS, DEFAULT_GLOBAL_CACHE_WARN_MB, DEFAULT_WS_CACHE_WARN_MB,
+    GcOptions, GcReport, InactiveVersionDirInfo, IndexStatusInfo, inspect_cache_info,
+    inspect_index_status, run_cache_gc, run_workspace_orphan_gc,
 };
 pub use crate::compat::{
     IncompatibleReason, IncompleteReason, IndexCompatibility, IndexCompatibilityReport,
@@ -41,11 +42,15 @@ pub use crate::config_state::{
 };
 pub use crate::discovery::{
     CargoConfig, DirectDepSpec, DiscoveredCrate, IndexCompleteness, IndexErrorCategory,
-    WsCrateManifestSnapshot, classify_index_error, load_workspace_rsym_toml,
+    WorkspaceCacheConfig, WsCrateManifestSnapshot, classify_index_error,
+    discover_sysroot_library_dir_for, load_workspace_cache_config, load_workspace_rsym_toml,
     resolve_cargo_config_with_file, sanitize_error_summary, stale_full_manifest_still_valid,
 };
 use crate::plan::IndexPlan;
-pub use crate::plan::{DirSig, FileSig, IncrementalFallbackReason, PLAN_VERSION};
+pub use crate::plan::{
+    DirSig, FileSig, IncrementalFallbackReason, PLAN_VERSION, PlanDiagnostics,
+    inspect_plan_diagnostics,
+};
 pub use crate::plan_bin::PLAN_BIN_VERSION;
 pub use rsym_mbe::{PM_CACHE_VERSION, default_pm_cache_dir};
 

@@ -7,22 +7,69 @@ INSTALL_DIR="${RSYM_INSTALL_DIR:-$HOME/.local/bin}"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
-case "${OS}:${ARCH}" in
-  Darwin:arm64|Darwin:aarch64)
-    TARGET="aarch64-apple-darwin"
-    ;;
-  Linux:x86_64|Linux:amd64)
-    TARGET="x86_64-unknown-linux-gnu"
-    ;;
-  *)
-    echo "Unsupported platform for install.sh: ${OS}/${ARCH}" >&2
-    echo "Prebuilt targets: macOS arm64, Linux x86_64 (install.sh), and Windows x86_64 (scripts/install.ps1)." >&2
-    echo "You can also build from source: cargo install --git https://github.com/${REPO} rsym --locked" >&2
-    exit 1
-    ;;
-esac
+# Detect whether a Linux x86_64 host should prefer the static musl build
+# (Alpine/musl distros, older glibc < 2.35, or explicit RSYM_LIBC=musl).
+prefer_linux_x86_64_musl() {
+  case "${RSYM_LIBC:-}" in
+    musl) return 0 ;;
+    gnu|glibc) return 1 ;;
+  esac
 
-ARCHIVE="rsym-${TARGET}.tar.gz"
+  if [ -f /etc/alpine-release ]; then
+    return 0
+  fi
+
+  if command -v ldd >/dev/null 2>&1; then
+    LDD_OUT="$(ldd --version 2>&1 || true)"
+    case "${LDD_OUT}" in
+      *[Mm][Uu][Ss][Ll]*)
+        return 0
+        ;;
+    esac
+    # ubuntu-22.04 glibc target requires glibc >= 2.35; select static musl on older distros.
+    GLIBC_VER="$(printf '%s\n' "${LDD_OUT}" | head -n 1 | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+    if [ -n "${GLIBC_VER}" ]; then
+      GLIBC_MAJ="${GLIBC_VER%%.*}"
+      GLIBC_MIN="${GLIBC_VER#*.}"
+      if [ "${GLIBC_MAJ}" -lt 2 ] || { [ "${GLIBC_MAJ}" -eq 2 ] && [ "${GLIBC_MIN}" -lt 35 ]; }; then
+        return 0
+      fi
+    fi
+  elif [ -e /lib/ld-musl-x86_64.so.1 ]; then
+    return 0
+  fi
+
+  return 1
+}
+
+FALLBACK_TARGET=""
+if [ -n "${RSYM_TARGET:-}" ]; then
+  TARGET="${RSYM_TARGET}"
+else
+  case "${OS}:${ARCH}" in
+    Darwin:arm64|Darwin:aarch64)
+      TARGET="aarch64-apple-darwin"
+      ;;
+    Linux:x86_64|Linux:amd64)
+      if prefer_linux_x86_64_musl; then
+        TARGET="x86_64-unknown-linux-musl"
+      else
+        TARGET="x86_64-unknown-linux-gnu"
+        FALLBACK_TARGET="x86_64-unknown-linux-musl"
+      fi
+      ;;
+    Linux:aarch64|Linux:arm64)
+      TARGET="aarch64-unknown-linux-gnu"
+      ;;
+    *)
+      echo "Unsupported platform for install.sh: ${OS}/${ARCH}" >&2
+      echo "Prebuilt targets: macOS arm64, Linux x86_64 (glibc + static musl), Linux aarch64 (install.sh), and Windows x86_64 (scripts/install.ps1)." >&2
+      echo "You can also build from source: cargo install --git https://github.com/${REPO} rsym --locked" >&2
+      exit 1
+      ;;
+  esac
+fi
+
 if [ -n "${RSYM_VERSION:-}" ]; then
   BASE_URL="https://github.com/${REPO}/releases/download/${RSYM_VERSION}"
 else
@@ -37,48 +84,80 @@ trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-if [ -n "${RSYM_VERSION:-}" ]; then
-  echo "Downloading rsym ${RSYM_VERSION} (${TARGET}) from GitHub Releases..."
-else
-  echo "Downloading rsym (${TARGET}) from GitHub Releases..."
-fi
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR_WORK}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR_WORK}/SHA256SUMS.txt"
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    echo "Neither shasum nor sha256sum found; cannot verify archive integrity." >&2
+    exit 1
+  fi
+}
 
-EXPECTED="$(awk -v f="${ARCHIVE}" '$2 == f { print $1; exit }' "${TMPDIR_WORK}/SHA256SUMS.txt")"
-if [ -z "${EXPECTED}" ]; then
-  echo "Missing SHA256 checksum entry for ${ARCHIVE} in SHA256SUMS.txt!" >&2
-  exit 1
+download_and_extract() {
+  CUR_TARGET="$1"
+  ARCHIVE="rsym-${CUR_TARGET}.tar.gz"
+  STAGE_SUB="${TMPDIR_WORK}/extract-${CUR_TARGET}"
+  rm -rf "${STAGE_SUB}"
+  mkdir -p "${STAGE_SUB}"
+
+  if [ -n "${RSYM_VERSION:-}" ]; then
+    echo "Downloading rsym ${RSYM_VERSION} (${CUR_TARGET}) from GitHub Releases..."
+  else
+    echo "Downloading rsym (${CUR_TARGET}) from GitHub Releases..."
+  fi
+  curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR_WORK}/${ARCHIVE}"
+  curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR_WORK}/SHA256SUMS.txt"
+
+  EXPECTED="$(awk -v f="${ARCHIVE}" '$2 == f { print $1; exit }' "${TMPDIR_WORK}/SHA256SUMS.txt")"
+  if [ -z "${EXPECTED}" ]; then
+    echo "Missing SHA256 checksum entry for ${ARCHIVE} in SHA256SUMS.txt!" >&2
+    return 1
+  fi
+
+  ACTUAL="$(sha256_file "${TMPDIR_WORK}/${ARCHIVE}")"
+  if [ "${EXPECTED}" != "${ACTUAL}" ]; then
+    echo "Checksum mismatch for ${ARCHIVE}!" >&2
+    echo "  expected: ${EXPECTED}" >&2
+    echo "  actual  : ${ACTUAL}" >&2
+    return 1
+  fi
+
+  tar -xzf "${TMPDIR_WORK}/${ARCHIVE}" -C "${STAGE_SUB}"
+  EXTRACTED_DIR="$(find "${STAGE_SUB}" -mindepth 1 -maxdepth 1 -type d -name 'rsym-*' | head -n 1)"
+  if [ -z "${EXTRACTED_DIR}" ]; then
+    echo "Failed to locate extracted rsym directory for ${CUR_TARGET}." >&2
+    return 1
+  fi
+  return 0
+}
+
+ACTIVE_TARGET="${TARGET}"
+if ! download_and_extract "${ACTIVE_TARGET}"; then
+  if [ -n "${FALLBACK_TARGET}" ]; then
+    echo "Falling back to static target ${FALLBACK_TARGET}..." >&2
+    ACTIVE_TARGET="${FALLBACK_TARGET}"
+    download_and_extract "${ACTIVE_TARGET}"
+  else
+    exit 1
+  fi
 fi
 
-if command -v shasum >/dev/null 2>&1; then
-  ACTUAL="$(shasum -a 256 "${TMPDIR_WORK}/${ARCHIVE}" | awk '{print $1}')"
-elif command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL="$(sha256sum "${TMPDIR_WORK}/${ARCHIVE}" | awk '{print $1}')"
-else
-  echo "Neither shasum nor sha256sum found; cannot verify archive integrity." >&2
-  exit 1
+# Verify binary executes cleanly on Linux x86_64 glibc; fall back to static musl if glibc mismatch occurs.
+if [ -n "${FALLBACK_TARGET}" ] && [ "${ACTIVE_TARGET}" != "${FALLBACK_TARGET}" ]; then
+  if ! "${EXTRACTED_DIR}/rsym" --version >/dev/null 2>&1; then
+    echo "Downloaded ${ACTIVE_TARGET} binary failed runtime check; falling back to static ${FALLBACK_TARGET}..." >&2
+    ACTIVE_TARGET="${FALLBACK_TARGET}"
+    download_and_extract "${ACTIVE_TARGET}"
+  fi
 fi
 
-if [ "${EXPECTED}" != "${ACTUAL}" ]; then
-  echo "Checksum mismatch for ${ARCHIVE}!" >&2
-  echo "  expected: ${EXPECTED}" >&2
-  echo "  actual  : ${ACTUAL}" >&2
-  exit 1
-fi
-
-tar -xzf "${TMPDIR_WORK}/${ARCHIVE}" -C "${TMPDIR_WORK}"
 mkdir -p "${INSTALL_DIR}"
-EXTRACTED_DIR="$(find "${TMPDIR_WORK}" -mindepth 1 -maxdepth 1 -type d -name 'rsym-*' | head -n 1)"
-if [ -z "${EXTRACTED_DIR}" ]; then
-  echo "Failed to locate extracted rsym directory." >&2
-  exit 1
-fi
-
 install -m 755 "${EXTRACTED_DIR}/rsym" "${INSTALL_DIR}/rsym"
 ln -sf rsym "${INSTALL_DIR}/rsym-lsp"
 
-echo "Installed rsym and rsym-lsp (symlink -> rsym) to ${INSTALL_DIR}"
+echo "Installed rsym and rsym-lsp (symlink -> rsym) [${ACTIVE_TARGET}] to ${INSTALL_DIR}"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)

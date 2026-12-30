@@ -3,9 +3,9 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use fst::{IntoStreamer, Streamer};
 use rsym_parser::{Edition, LexedStr, SyntaxKind};
@@ -263,9 +263,125 @@ impl EphemeralLineCache {
     }
 }
 
-/// Compact per-world cfg evaluation table loaded from `.rsym/plan.json` (`host_cfg_raw` +
-/// workspace crate features, typically < 2 KiB) so dirty buffers evaluate `#[cfg(...)]`
-/// identically to the indexed world without re-running `rustc` or `cargo metadata`.
+/// Compact snapshot-level normalized-path → `ws_files` index built lazily on first `locate_file`
+/// call so large monorepos (10k–100k+ files) resolve file paths in `O(1)` without linear scans or
+/// repeated `fs::canonicalize` syscalls, while preserving multi-target entries (e.g. shared test
+/// support modules included by multiple crates).
+#[derive(Default)]
+struct WsFilePathIndex {
+    /// Lexically normalized path string -> all `ws_files` indices matching that path.
+    by_norm_path: FxHashMap<u64, Vec<u32>>,
+    /// Fallback basename hash -> all `ws_files` indices sharing that file name (only consulted
+    /// when direct/normalized/canonical path lookups miss, e.g. per-file symlinks).
+    by_file_name: FxHashMap<u64, Vec<u32>>,
+    /// Canonicalized workspace root computed once per snapshot (if it differs from `ws_root`).
+    canon_ws_root: Option<PathBuf>,
+}
+
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+impl WsFilePathIndex {
+    fn build(world: &MmapWorld) -> Self {
+        let ws_files = world.ws_files();
+        let ws_root = world.workspace_root();
+        let ws_root_path = (!ws_root.is_empty()).then(|| Path::new(ws_root));
+        let canon_ws_root = ws_root_path
+            .and_then(|r| fs::canonicalize(r).map(strip_windows_verbatim).ok())
+            .filter(|c| ws_root_path.is_none_or(|r| c != r));
+
+        let mut by_norm_path: FxHashMap<u64, Vec<u32>> =
+            FxHashMap::with_capacity_and_hasher(ws_files.len(), Default::default());
+        let mut by_file_name: FxHashMap<u64, Vec<u32>> =
+            FxHashMap::with_capacity_and_hasher(ws_files.len() / 2 + 1, Default::default());
+
+        let insert_key = |map: &mut FxHashMap<u64, Vec<u32>>, key: u64, idx: u32| {
+            let slot = map.entry(key).or_default();
+            if !slot.contains(&idx) {
+                slot.push(idx);
+            }
+        };
+
+        for (i, wf) in ws_files.iter().enumerate() {
+            let idx = i as u32;
+            let stored = world.str_at(wf.path_off);
+            if stored.is_empty() {
+                continue;
+            }
+            insert_key(&mut by_norm_path, hash64_str(stored), idx);
+
+            let stored_path = Path::new(stored);
+            let norm_stored = normalize_path_lexical(stored_path);
+            let norm_stored_s = norm_stored.to_string_lossy();
+            if norm_stored_s.as_ref() != stored {
+                insert_key(&mut by_norm_path, hash64_str(norm_stored_s.as_ref()), idx);
+            }
+
+            if stored_path.is_relative()
+                && let Some(root) = ws_root_path
+            {
+                let joined = normalize_path_lexical(&root.join(stored_path));
+                insert_key(
+                    &mut by_norm_path,
+                    hash64_str(joined.to_string_lossy().as_ref()),
+                    idx,
+                );
+                if let Some(ref croot) = canon_ws_root {
+                    let cjoined = normalize_path_lexical(&croot.join(stored_path));
+                    insert_key(
+                        &mut by_norm_path,
+                        hash64_str(cjoined.to_string_lossy().as_ref()),
+                        idx,
+                    );
+                }
+            } else if let (Some(root), Some(croot)) = (ws_root_path, canon_ws_root.as_ref()) {
+                if let Ok(rel) = norm_stored.strip_prefix(root) {
+                    let alt = normalize_path_lexical(&croot.join(rel));
+                    insert_key(
+                        &mut by_norm_path,
+                        hash64_str(alt.to_string_lossy().as_ref()),
+                        idx,
+                    );
+                } else if let Ok(rel) = norm_stored.strip_prefix(croot) {
+                    let alt = normalize_path_lexical(&root.join(rel));
+                    insert_key(
+                        &mut by_norm_path,
+                        hash64_str(alt.to_string_lossy().as_ref()),
+                        idx,
+                    );
+                }
+            }
+
+            if let Some(fname) = stored_path.file_name() {
+                insert_key(
+                    &mut by_file_name,
+                    hash64_str(fname.to_string_lossy().as_ref()),
+                    idx,
+                );
+            }
+        }
+
+        Self {
+            by_norm_path,
+            by_file_name,
+            canon_ws_root,
+        }
+    }
+}
+
 /// Top-level semantic navigation & query engine backed by zero-copy `MmapWorld` + lazy `ShardCache`.
 pub struct NavEngine {
     pub(crate) world: Arc<MmapWorld>,
@@ -273,6 +389,7 @@ pub struct NavEngine {
     pub(crate) resolver: Resolver,
     pub(crate) world_path: PathBuf,
     pub(crate) world_sig: Option<(u64, u64, u32)>,
+    ws_file_index: OnceLock<WsFilePathIndex>,
 }
 
 impl NavEngine {
@@ -288,6 +405,7 @@ impl NavEngine {
             resolver,
             world_path: world_path.to_path_buf(),
             world_sig,
+            ws_file_index: OnceLock::new(),
         })
     }
 
@@ -1814,25 +1932,110 @@ impl NavEngine {
     }
 
     /// Match a user-provided file path (relative, absolute, or symlinked) to `(crate_id, file_id, disk_path)`.
+    ///
+    /// Uses a lazily built `O(1)` snapshot-level normalized-path index over `world.ws_files()` so
+    /// large monorepos avoid linear scans and avoid repeated `fs::canonicalize` syscalls on exact hits,
+    /// while preserving multi-target crate ranking and symlink fallback semantics.
     pub(crate) fn locate_file(&self, file: &Path) -> io::Result<(u16, u16, PathBuf)> {
         let ws_root = self.world.workspace_root();
-        let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
-        candidates.push(file.to_path_buf());
+        let file_index = self
+            .ws_file_index
+            .get_or_init(|| WsFilePathIndex::build(&self.world));
+        let ws_files = self.world.ws_files();
+
+        // Build lexical candidates FIRST (zero filesystem syscalls!).
+        let mut fast_cands: Vec<PathBuf> = Vec::with_capacity(4);
+        fast_cands.push(file.to_path_buf());
+        let norm_in = normalize_path_lexical(file);
+        if norm_in != file {
+            fast_cands.push(norm_in);
+        }
         if file.is_relative() && !ws_root.is_empty() {
-            candidates.push(Path::new(ws_root).join(file));
+            let joined = normalize_path_lexical(&Path::new(ws_root).join(file));
+            if !fast_cands.contains(&joined) {
+                fast_cands.push(joined);
+            }
+            if let Some(ref croot) = file_index.canon_ws_root {
+                let cjoined = normalize_path_lexical(&croot.join(file));
+                if !fast_cands.contains(&cjoined) {
+                    fast_cands.push(cjoined);
+                }
+            }
         }
-        if let Ok(canon) = fs::canonicalize(file).map(strip_windows_verbatim)
-            && !candidates.contains(&canon)
-        {
-            candidates.push(canon);
-        }
-        if file.is_relative()
-            && !ws_root.is_empty()
-            && let Ok(canon) =
-                fs::canonicalize(Path::new(ws_root).join(file)).map(strip_windows_verbatim)
-            && !candidates.contains(&canon)
-        {
-            candidates.push(canon);
+
+        let mut ws_candidates: Vec<(u16, u32, PathBuf)> = Vec::new();
+        let mut seen_ws_idx: Vec<u32> = Vec::new();
+        let collect_exact_from_cands =
+            |cands: &[PathBuf],
+             ws_candidates: &mut Vec<(u16, u32, PathBuf)>,
+             seen_ws_idx: &mut Vec<u32>| {
+                for cand in cands {
+                    let cand_s = cand.to_string_lossy();
+                    let h = hash64_str(cand_s.as_ref());
+                    let Some(indices) = file_index.by_norm_path.get(&h) else {
+                        continue;
+                    };
+                    for &wf_idx in indices {
+                        if seen_ws_idx.contains(&wf_idx) {
+                            continue;
+                        }
+                        let Some(wf) = ws_files.get(wf_idx as usize) else {
+                            continue;
+                        };
+                        let stored = self.world.str_at(wf.path_off);
+                        let stored_path = Path::new(stored);
+                        let exact_match = stored == cand_s.as_ref()
+                            || normalize_path_lexical(stored_path) == *cand
+                            || (stored_path.is_relative()
+                                && !ws_root.is_empty()
+                                && (normalize_path_lexical(&Path::new(ws_root).join(stored_path))
+                                    == *cand
+                                    || file_index.canon_ws_root.as_ref().is_some_and(|croot| {
+                                        normalize_path_lexical(&croot.join(stored_path)) == *cand
+                                    })))
+                            || (!ws_root.is_empty()
+                                && file_index.canon_ws_root.as_ref().is_some_and(|croot| {
+                                    let ns = normalize_path_lexical(stored_path);
+                                    ns.strip_prefix(ws_root).ok().is_some_and(|rel| {
+                                        normalize_path_lexical(&croot.join(rel)) == *cand
+                                    }) || ns.strip_prefix(croot).ok().is_some_and(|rel| {
+                                        normalize_path_lexical(&Path::new(ws_root).join(rel))
+                                            == *cand
+                                    })
+                                }));
+                        if exact_match {
+                            seen_ws_idx.push(wf_idx);
+                            let disk = if stored_path.is_relative() && !ws_root.is_empty() {
+                                Path::new(ws_root).join(stored_path)
+                            } else {
+                                PathBuf::from(stored)
+                            };
+                            ws_candidates.push((wf.crate_id, wf.path_off, disk));
+                        }
+                    }
+                }
+            };
+
+        // Fast path 1a: O(1) lexical normalized path hit (zero `fs::canonicalize` syscalls!).
+        collect_exact_from_cands(&fast_cands, &mut ws_candidates, &mut seen_ws_idx);
+
+        // Only canonicalize `file` when lexical lookup missed (e.g. symlinked parent dir or external/sysroot file).
+        let mut candidates = fast_cands;
+        if ws_candidates.is_empty() {
+            if let Ok(canon) = fs::canonicalize(file).map(strip_windows_verbatim)
+                && !candidates.contains(&canon)
+            {
+                candidates.push(canon);
+            }
+            if file.is_relative()
+                && !ws_root.is_empty()
+                && let Ok(canon) =
+                    fs::canonicalize(Path::new(ws_root).join(file)).map(strip_windows_verbatim)
+                && !candidates.contains(&canon)
+            {
+                candidates.push(canon);
+            }
+            collect_exact_from_cands(&candidates, &mut ws_candidates, &mut seen_ws_idx);
         }
 
         let target_file_name = file.file_name();
@@ -1871,20 +2074,27 @@ impl NavEngine {
             None
         };
 
-        // Fast path 1: Check `world.ws_files()` (zero shard mmaps and zero `CrateModTree` builds
-        // in the 99% single-crate case!). Only when a file is shared across multiple targets
-        // (e.g. Cargo auto-discovered `tests/support.rs` as its own root target `fid == 0` AND
-        // `tests/buffer/main.rs` also includes it via `#[path = "../support.rs"] mod support;`)
-        // do we rank matches by active crate-root (`fid == 0`), then cfg-active crate.
-        let mut ws_candidates: Vec<(u16, &str, PathBuf)> = Vec::new();
-        for wf in self.world.ws_files() {
-            let stored = self.world.str_at(wf.path_off);
-            if let Some(disk_path) = matches_stored(stored) {
-                ws_candidates.push((wf.crate_id, stored, disk_path));
+        // Fast path 1b: Symlink fallback restricted ONLY to workspace files sharing the same basename.
+        if ws_candidates.is_empty()
+            && let Some(fname) = target_file_name
+            && let Some(same_name_indices) = file_index
+                .by_file_name
+                .get(&hash64_str(fname.to_string_lossy().as_ref()))
+        {
+            for &wf_idx in same_name_indices {
+                let Some(wf) = ws_files.get(wf_idx as usize) else {
+                    continue;
+                };
+                let stored = self.world.str_at(wf.path_off);
+                if let Some(disk_path) = matches_stored(stored) {
+                    ws_candidates.push((wf.crate_id, wf.path_off, disk_path));
+                }
             }
         }
+
         if ws_candidates.len() == 1 {
-            let (cid, stored, disk_path) = ws_candidates.pop().unwrap();
+            let (cid, path_off, disk_path) = ws_candidates.pop().unwrap();
+            let stored = self.world.str_at(path_off);
             if let Some(shard) = self.cache.get_shard(cid) {
                 let view = shard.view();
                 for (fid, sf) in view.files().iter().enumerate() {
@@ -1896,7 +2106,8 @@ impl NavEngine {
             }
         } else if ws_candidates.len() > 1 {
             let mut best_ws_match: Option<(u8, u16, u16, PathBuf)> = None;
-            for (cid, stored, disk_path) in ws_candidates {
+            for (cid, path_off, disk_path) in ws_candidates {
+                let stored = self.world.str_at(path_off);
                 if let Some(shard) = self.cache.get_shard(cid) {
                     let view = shard.view();
                     for (fid, sf) in view.files().iter().enumerate() {

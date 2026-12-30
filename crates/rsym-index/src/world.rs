@@ -67,44 +67,44 @@ fn sort_impl_indices_by_self(indices: &mut [u32], impls: &[ImplRecord]) {
     });
 }
 
-fn checked_ws_file_index(current_len: usize, add_count: usize) -> io::Result<u16> {
+fn checked_ws_file_index(current_len: usize, add_count: usize) -> io::Result<u32> {
     let total = current_len.checked_add(add_count).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "workspace file count overflow")
     })?;
-    if total > u16::MAX as usize {
+    if total > u32::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "workspace exceeds maximum supported file count ({total} > {})",
-                u16::MAX
+                u32::MAX
             ),
         ));
     }
-    u16::try_from(current_len).map_err(|_| {
+    u32::try_from(current_len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "workspace file ID {current_len} exceeds u16::MAX ({})",
-                u16::MAX
+                "workspace file ID {current_len} exceeds u32::MAX ({})",
+                u32::MAX
             ),
         )
     })
 }
 
-fn checked_ws_global_file_id(file_base: u16, local_f: u16, ws_files_len: usize) -> io::Result<u32> {
+fn checked_ws_global_file_id(file_base: u32, local_f: u16, ws_files_len: usize) -> io::Result<u32> {
     let g = file_base
-        .checked_add(local_f)
-        .filter(|&id| id < u16::MAX && (id as usize) < ws_files_len)
+        .checked_add(u32::from(local_f))
+        .filter(|&id| id < u32::MAX && (id as usize) < ws_files_len)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "workspace global file ID out of bounds ({file_base} + {local_f}, limit {}, ws_files={ws_files_len})",
-                    u16::MAX - 1
+                    u32::MAX - 1
                 ),
             )
         })?;
-    Ok(u32::from(g))
+    Ok(g)
 }
 
 pub(crate) fn build_world_index_with_cfg(
@@ -292,7 +292,7 @@ pub(crate) fn build_world_index_with_cfg(
     // 2. Merge Workspace Files, FnSpans, and Function-Level Ident Inverted Index.
     let mut ws_files: Vec<WsFileEntry> = Vec::with_capacity(512);
     let mut ws_fn_spans: Vec<WsFnSpan> = Vec::with_capacity(8_192);
-    let mut raw_idents: Vec<(u64, u32, u8)> = Vec::with_capacity(64_000);
+    let mut raw_idents: Vec<(u64, u64, u8)> = Vec::with_capacity(64_000);
 
     for meta in &mut shards {
         let Some(ws) = meta.ws_index.take() else {
@@ -322,14 +322,14 @@ pub(crate) fn build_world_index_with_cfg(
 
         for (ih, local_f, fn_idx, ctx_mask) in ws.ident_postings {
             let gfile = checked_ws_global_file_id(file_base, local_f, ws_files.len())?;
-            let key = (gfile << 16) | (fn_idx as u32);
+            let key = (u64::from(gfile) << 16) | u64::from(fn_idx);
             raw_idents.push((ih, key, ctx_mask));
         }
     }
     drop(shards);
 
     // Encode function-level identifier postings: `[delta: varint][ctx_mask: u8]`
-    // Matches `MmapWorld::decode_ident_postings` in `rsym-store`!
+    // Matches `MmapWorld::decode_ident_postings_u32` / `decode_ident_postings` in `rsym-store`!
     raw_idents.sort_unstable_by_key(|&(h, k, _)| (h, k));
     let mut ident_hashes: Vec<u64> = Vec::with_capacity(16_384);
     let mut ident_offs: Vec<u32> = Vec::with_capacity(16_385);
@@ -341,7 +341,7 @@ pub(crate) fn build_world_index_with_cfg(
         let cur_h = raw_idents[idx].0;
         ident_hashes.push(cur_h);
         ident_offs.push(ident_postings.len() as u32);
-        let mut prev_key = 0u32;
+        let mut prev_key = 0u64;
         while idx < raw_idents.len() && raw_idents[idx].0 == cur_h {
             let key = raw_idents[idx].1;
             let mut mask = raw_idents[idx].2;
@@ -352,7 +352,7 @@ pub(crate) fn build_world_index_with_cfg(
             }
             let delta = key - prev_key;
             prev_key = key;
-            encode_varint(delta as u64, &mut ident_postings);
+            encode_varint(delta, &mut ident_postings);
             ident_postings.push(mask);
             total_ident_postings += 1;
         }
@@ -1061,8 +1061,8 @@ pub fn build_world_index_incremental(
 
         let mut ws_files: Vec<WsFileEntry> = Vec::with_capacity(old_ws_files.len());
         let mut ws_fn_spans: Vec<WsFnSpan> = Vec::with_capacity(old_ws_fn_spans.len());
-        let mut old_to_new_file: Vec<Option<u16>> = vec![None; old_ws_files.len()];
-        let mut dirty_idents: Vec<(u64, u32, u8)> = Vec::with_capacity(4096);
+        let mut old_to_new_file: Vec<Option<u32>> = vec![None; old_ws_files.len()];
+        let mut dirty_idents: Vec<(u64, u64, u8)> = Vec::with_capacity(4096);
 
         for cid in 0..num_ws_crates as u16 {
             if let Some(meta) = dirty_by_cid.get_mut(&cid) {
@@ -1094,9 +1094,9 @@ pub fn build_world_index_incremental(
                                     fn_count: df.fn_count,
                                     byte_len: df.byte_len,
                                 });
-                                let gfile = u32::from(new_fi);
+                                let gfile = new_fi;
                                 for (ih, fn_idx, ctx_mask) in df.ident_postings {
-                                    let key = (gfile << 16) | (fn_idx as u32);
+                                    let key = (u64::from(gfile) << 16) | u64::from(fn_idx);
                                     dirty_idents.push((ih, key, ctx_mask));
                                 }
                             } else {
@@ -1140,7 +1140,7 @@ pub fn build_world_index_incremental(
                     ws_fn_spans.extend(ws.fn_spans);
                     for (ih, local_f, fn_idx, ctx_mask) in ws.ident_postings {
                         let gfile = checked_ws_global_file_id(file_base, local_f, ws_files.len())?;
-                        let key = (gfile << 16) | (fn_idx as u32);
+                        let key = (u64::from(gfile) << 16) | u64::from(fn_idx);
                         dirty_idents.push((ih, key, ctx_mask));
                     }
                 }
@@ -1169,7 +1169,7 @@ pub fn build_world_index_incremental(
         let all_surviving_identity = old_to_new_file
             .iter()
             .enumerate()
-            .all(|(i, m)| m.is_none() || *m == Some(i as u16));
+            .all(|(i, m)| m.is_none() || *m == Some(i as u32));
 
         dirty_idents.sort_unstable_by_key(|&(h, k, _)| (h, k));
         let old_hashes = old_world.ident_hashes();
@@ -1460,7 +1460,7 @@ type IdentMergeChunk = (Vec<u64>, Vec<u32>, Vec<u8>, usize);
 struct IdentMergeCtx<'a> {
     old_world: &'a MmapWorld,
     old_hashes: &'a [u64],
-    old_to_new_file: &'a [Option<u16>],
+    old_to_new_file: &'a [Option<u32>],
     all_surviving_identity: bool,
     min_dirty_gfile: usize,
     max_dirty_gfile: usize,
@@ -1471,7 +1471,7 @@ fn merge_ident_postings_chunk(
     ctx: IdentMergeCtx<'_>,
     old_start: usize,
     old_end: usize,
-    dirty_idents: &[(u64, u32, u8)],
+    dirty_idents: &[(u64, u64, u8)],
 ) -> IdentMergeChunk {
     let old_world = ctx.old_world;
     let old_hashes = ctx.old_hashes;
@@ -1496,9 +1496,9 @@ fn merge_ident_postings_chunk(
 
     let mut oi = old_start;
     let mut di = 0usize;
-    let mut merged_post: Vec<(u32, u8)> = Vec::with_capacity(64);
+    let mut merged_post: Vec<(u64, u8)> = Vec::with_capacity(64);
 
-    let decode_surviving = |slice: &[u8], out: &mut Vec<(u32, u8)>| {
+    let decode_surviving = |slice: &[u8], out: &mut Vec<(u64, u8)>| {
         let mut pos = 0usize;
         let mut prev = 0u64;
         while pos < slice.len() {
@@ -1518,7 +1518,7 @@ fn merge_ident_postings_chunk(
             prev = uid;
             let old_gfile = (uid >> 16) as usize;
             if let Some(Some(new_gfile)) = old_to_new_file.get(old_gfile) {
-                let new_key = ((*new_gfile as u32) << 16) | ((uid & 0xFFFF) as u32);
+                let new_key = (u64::from(*new_gfile) << 16) | (uid & 0xFFFF);
                 out.push((new_key, ctx));
             }
         }
@@ -1562,7 +1562,7 @@ fn merge_ident_postings_chunk(
     };
 
     let emit_postings = |hash: u64,
-                         posts: &mut Vec<(u32, u8)>,
+                         posts: &mut Vec<(u64, u8)>,
                          hashes: &mut Vec<u64>,
                          offs: &mut Vec<u32>,
                          buf: &mut Vec<u8>,
@@ -1573,7 +1573,7 @@ fn merge_ident_postings_chunk(
         posts.sort_unstable_by_key(|&(k, _)| k);
         hashes.push(hash);
         offs.push(buf.len() as u32);
-        let mut prev_key = 0u32;
+        let mut prev_key = 0u64;
         let mut k_i = 0usize;
         while k_i < posts.len() {
             let key = posts[k_i].0;
@@ -1585,7 +1585,7 @@ fn merge_ident_postings_chunk(
             }
             let delta = key - prev_key;
             prev_key = key;
-            encode_varint(delta as u64, buf);
+            encode_varint(delta, buf);
             buf.push(mask);
             *total += 1;
         }
@@ -1688,8 +1688,8 @@ fn merge_ident_postings_chunk(
 fn merge_ident_postings_parallel(
     old_world: &MmapWorld,
     old_hashes: &[u64],
-    dirty_idents: &[(u64, u32, u8)],
-    old_to_new_file: &[Option<u16>],
+    dirty_idents: &[(u64, u64, u8)],
+    old_to_new_file: &[Option<u32>],
     all_surviving_identity: bool,
 ) -> io::Result<IdentMergeChunk> {
     let min_dirty_gfile = old_to_new_file
@@ -3008,29 +3008,31 @@ mod tests {
     }
 
     #[test]
-    fn workspace_file_id_capacity_bounds_reject_u16_overflow() {
+    fn workspace_file_id_capacity_lifts_u16_ceiling_and_guards_u32_overflow() {
         assert_eq!(checked_ws_file_index(0, 100).unwrap(), 0);
+        assert_eq!(checked_ws_file_index(40_000, 30_000).unwrap(), 40_000);
+        assert_eq!(checked_ws_file_index(100_000, 50_000).unwrap(), 100_000);
         assert_eq!(
-            checked_ws_file_index(u16::MAX as usize - 1, 1).unwrap(),
-            u16::MAX - 1
+            checked_ws_file_index(u32::MAX as usize - 1, 1).unwrap(),
+            u32::MAX - 1
         );
-        let err = checked_ws_file_index(u16::MAX as usize, 1).unwrap_err();
+        let err = checked_ws_file_index(u32::MAX as usize, 1).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        let err2 = checked_ws_file_index(40_000, 30_000).unwrap_err();
+        let err2 = checked_ws_file_index(usize::MAX - 10, 20).unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
+
+        // Global file IDs > 65,535 succeed cleanly when within `ws_files_len`.
         assert_eq!(
-            checked_ws_global_file_id(40_000, 25_534, u16::MAX as usize).unwrap(),
-            65_534
-        );
-        // `u16::MAX` (65_535) is reserved as sentinel file ID and must be rejected.
-        assert_eq!(
-            checked_ws_global_file_id(40_000, 25_535, u16::MAX as usize)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
+            checked_ws_global_file_id(40_000, 25_535, 70_000).unwrap(),
+            65_535
         );
         assert_eq!(
-            checked_ws_global_file_id(40_000, 25_536, u16::MAX as usize)
+            checked_ws_global_file_id(70_000, 500, 80_000).unwrap(),
+            70_500
+        );
+        // Out-of-bounds (`>= ws_files_len`) or `u32::MAX` sentinel must be rejected.
+        assert_eq!(
+            checked_ws_global_file_id(u32::MAX - 1, 1, usize::MAX)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -3039,6 +3041,135 @@ mod tests {
             checked_ws_global_file_id(10, 5, 15).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn world_ident_postings_roundtrip_and_merge_above_65535_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsym-world-over-65k-{}-{}",
+            std::process::id(),
+            WORLD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let world_path = dir.join("world.ridx");
+
+        let total_files: usize = 65_600;
+        let mut ws_str_pool = StringPoolBuilder::new();
+        let ws_root_off = ws_str_pool.intern("/monorepo");
+        let shards_dir_off = ws_str_pool.intern("/monorepo/.rsym/f1-s1/shards");
+        let mut ws_files = Vec::with_capacity(total_files);
+        let shared_path_off = ws_str_pool.intern("/monorepo/crates/c/src/f.rs");
+        for i in 0..total_files {
+            ws_files.push(WsFileEntry {
+                path_off: shared_path_off,
+                fn_base: 0,
+                crate_id: (i / 1000) as u16,
+                fn_count: 0,
+                byte_len: 16,
+            });
+        }
+
+        let ident_hash = rsym_store::hash64_str("MonorepoAnchor");
+        let expected_initial: Vec<(u32, u16, u8)> = vec![
+            (5, 2, rsym_store::CTX_PATH_SEG),
+            (65_535, 1, rsym_store::CTX_METHOD_CALL),
+            (65_536, 0, rsym_store::CTX_PATH_SEG),
+            (65_599, u16::MAX, rsym_store::CTX_TYPE),
+        ];
+        let mut ident_postings = Vec::new();
+        let mut prev_key = 0u64;
+        for &(gfile, fn_idx, mask) in &expected_initial {
+            let key = (u64::from(gfile) << 16) | u64::from(fn_idx);
+            encode_varint(key - prev_key, &mut ident_postings);
+            ident_postings.push(mask);
+            prev_key = key;
+        }
+        let ident_hashes = vec![ident_hash];
+        let ident_offs = vec![0u32, ident_postings.len() as u32];
+        let empty_fst = fst::MapBuilder::memory().into_inner().unwrap();
+        let ws_str_pool_bytes = ws_str_pool.into_bytes();
+
+        write_world_sections(
+            &world_path,
+            WorldSections {
+                num_ws_crates: 0,
+                ws_root_off,
+                shards_dir_off,
+                crate_entries: &[],
+                crate_deps: &[],
+                rev_deps: &[],
+                cfg_bits: &[],
+                ws_files: &ws_files,
+                ws_fn_spans: &[],
+                ws_str_pool_bytes: &ws_str_pool_bytes,
+                global_impls: &[],
+                impls_by_self: &[],
+                sym_fst_bytes: &empty_fst,
+                sym_multi: &[],
+                ident_hashes: &ident_hashes,
+                ident_offs: &ident_offs,
+                ident_postings: &ident_postings,
+            },
+        )
+        .expect("write >65k-file world");
+
+        let world = MmapWorld::open(&world_path).expect("open >65k-file world");
+        assert_eq!(world.ws_files().len(), total_files);
+        let mut decoded = Vec::new();
+        world.decode_ident_postings_u32(ident_hash, &mut decoded);
+        assert_eq!(decoded, expected_initial);
+
+        // Verify incremental posting merge preserves & remaps >65k global file IDs cleanly!
+        let mut old_to_new: Vec<Option<u32>> = (0..total_files as u32).map(Some).collect();
+        old_to_new[65_536] = None; // mark file 65_536 dirty (replaced by new posting)
+        let dirty_key = (65_536u64 << 16) | 7u64;
+        let dirty_idents = vec![(ident_hash, dirty_key, rsym_store::CTX_FIELD)];
+        let (mh, mo, mp, _) = merge_ident_postings_parallel(
+            &world,
+            world.ident_hashes(),
+            &dirty_idents,
+            &old_to_new,
+            true,
+        )
+        .expect("incremental merge >65k");
+
+        let merged_path = dir.join("world_merged.ridx");
+        write_world_sections(
+            &merged_path,
+            WorldSections {
+                num_ws_crates: 0,
+                ws_root_off,
+                shards_dir_off,
+                crate_entries: &[],
+                crate_deps: &[],
+                rev_deps: &[],
+                cfg_bits: &[],
+                ws_files: &ws_files,
+                ws_fn_spans: &[],
+                ws_str_pool_bytes: &ws_str_pool_bytes,
+                global_impls: &[],
+                impls_by_self: &[],
+                sym_fst_bytes: &empty_fst,
+                sym_multi: &[],
+                ident_hashes: &mh,
+                ident_offs: &mo,
+                ident_postings: &mp,
+            },
+        )
+        .expect("write merged >65k world");
+
+        let merged = MmapWorld::open(&merged_path).expect("open merged >65k world");
+        merged.decode_ident_postings_u32(ident_hash, &mut decoded);
+        assert_eq!(
+            decoded,
+            vec![
+                (5, 2, rsym_store::CTX_PATH_SEG),
+                (65_535, 1, rsym_store::CTX_METHOD_CALL),
+                (65_536, 7, rsym_store::CTX_FIELD),
+                (65_599, u16::MAX, rsym_store::CTX_TYPE),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

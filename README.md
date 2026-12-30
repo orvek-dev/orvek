@@ -7,7 +7,7 @@
 
 It builds a memory-mapped index for fast cross-crate navigation, runs on-demand type inference via a temporary per-query [`ra-ap-rustc_next_trait_solver`](docs/architecture.md) arena (no Salsa, no resident syntax trees), and exposes a structured JSON interface for coding agents.
 
-> **Limitations:** rsym prioritizes fast cross-crate navigation and low resident memory. Complex macros, type inference, and references can produce incomplete results. `rust-analyzer` remains the recommended choice for a full Rust IDE experience.
+> **Limitations:** rsym prioritizes fast cross-crate navigation and low resident memory. Complex proc-macros, deeply nested trait/type inference, and single-active-config feature selection (`--target` / `--features` / `--all-features` / `.rsym.toml`) can leave inactive `#[cfg]` files or unexpanded macro sites incomplete. Multi-root LSP sessions isolate each `workspaceFolder` independently (cross-root navigation between separate Cargo workspaces is not linked), and semantic highlighting and formatting are out of scope. `rust-analyzer` remains the recommended choice for a full Rust IDE experience.
 
 <p align="center">
   <a href="#quick-start">Quick start</a> · <a href="#when-to-use-rsym-vs-rust-analyzer">When to use</a> · <a href="#editor-setup">Editors</a> ·
@@ -23,7 +23,7 @@ cargo install --git https://github.com/rsym-dev/rsym rsym --locked
 rustup component add rust-src
 ```
 
-> Prebuilt binaries and installer scripts ([`scripts/install.sh`](scripts/install.sh) for Linux `x86_64` / macOS `arm64`, [`scripts/install.ps1`](scripts/install.ps1) for Windows `x86_64`) will become active once `v0.1.0` is published on [GitHub Releases](https://github.com/rsym-dev/rsym/releases).
+> Prebuilt binaries (`cargo binstall rsym`, [`scripts/install.sh`](scripts/install.sh) for Linux `x86_64` glibc + static `musl`, Linux `aarch64`, and macOS `arm64`, plus [`scripts/install.ps1`](scripts/install.ps1) for Windows `x86_64`) will become active once `v0.1.0` is published on [GitHub Releases](https://github.com/rsym-dev/rsym/releases).
 
 From a Rust workspace (for example, an rsym checkout), build the index and run queries:
 
@@ -50,23 +50,21 @@ You can keep `rust-analyzer` in your editor and use rsym’s CLI alongside it.
 
 Configure your editor to start `rsym lsp` over stdio (or use `rsym-lsp` if it expects a single executable). All examples below use rsym’s untrusted-safe default (no `cargo check` / `build.rs` execution and no compiled proc-macro loading). You can run `rsym index` ahead of time or let `rsym lsp` build the index in the background. See the [editor guide](docs/editors.md) for LSP options and how to opt into diagnostics and proc-macros on trusted workspaces.
 
-rsym supports navigation, hover, completion (including postfix templates), signature help, inlay hints, outlines, folding, selection range, local and fail-closed cross-file rename, real-time syntax diagnostics, compiler and structural quick fixes (auto-import, fill struct fields, implement missing trait members, fill match arms), runnable CodeLens, Cargo `examples/` & `benches/`, `.rsym.toml` / `--features auto`, non-Cargo `rust-project.json` workspaces, and unsaved buffers. Semantic highlighting and formatting are out of scope.
+rsym supports navigation, hover, completion (including postfix templates), signature help, inlay hints, outlines, folding, selection range, local and fail-closed cross-file rename, real-time syntax diagnostics, version-bound compiler and structural quick fixes (auto-import, fill struct fields, implement missing trait members, fill match arms), runnable CodeLens (`rsym.runSingle` with `rust-analyzer.runSingle` fallback), multi-root `workspaceFolders` isolation, Cargo `examples/` & `benches/`, `.rsym.toml` / `--features auto`, non-Cargo `rust-project.json` workspaces, and unsaved buffers. First-class editor extensions live in [`editors/zed/`](editors/zed/) and [`editors/vscode/`](editors/vscode/). Semantic highlighting and formatting are out of scope.
 
-<details><summary><strong>Zed</strong> · <code>~/.config/zed/settings.json</code></summary>
+<details><summary><strong>Zed</strong> · <code>editors/zed/</code> extension or <code>~/.config/zed/settings.json</code></summary>
 
-This runs rsym in Zed’s `rust-analyzer` slot. Replace `"/absolute/path/to/rsym"` with the output of `command -v rsym` (Zed requires an absolute binary path).
+With the `rsym` Zed extension (`editors/zed/`, extension `id = "rsym"`), enable `rsym` cleanly without hijacking `rust-analyzer`:
 
 ```json
 {
   "languages": {
     "Rust": {
-      "language_servers": [
-        "rust-analyzer"
-      ]
+      "language_servers": ["rsym", "!rust-analyzer"]
     }
   },
   "lsp": {
-    "rust-analyzer": {
+    "rsym": {
       "binary": {
         "path": "/absolute/path/to/rsym",
         "arguments": ["lsp"]
@@ -75,6 +73,8 @@ This runs rsym in Zed’s `rust-analyzer` slot. Replace `"/absolute/path/to/rsym
   }
 }
 ```
+
+Or drop into Zed's `rust-analyzer` slot without the extension (see [`docs/editors.md`](docs/editors.md)). Replace `"/absolute/path/to/rsym"` with the output of `command -v rsym`.
 
 </details>
 
@@ -105,7 +105,9 @@ language-servers = ["rsym"]
 
 </details>
 
-<details><summary><strong>VS Code</strong> · <code>settings.json</code> with the rust-analyzer extension</summary>
+<details><summary><strong>VS Code</strong> · <code>editors/vscode/</code> extension (<code>rsym-dev.rsym</code>) or drop-in <code>settings.json</code></summary>
+
+Install the dedicated `rsym` VS Code extension (`editors/vscode/`, settings under `rsym.*`, runnable command `rsym.runSingle`, feature selector, and opt-in trust prompt), or use the legacy `rust-analyzer` binary override:
 
 ```json
 { "rust-analyzer.server.path": "rsym-lsp" }
@@ -181,7 +183,7 @@ rsym --format agent --max-bytes 16384 calls in NavEngine::open --limit 100
 
 </details>
 
-The [agent guide](SKILL.md) documents all 8 command families (`symbols`, `def` / `hover` alias, `refs`, `impls`, `calls`, `outline`, `impact` for multi-hop caller/test impact analysis, and `batch` for single-world-open stdin JSONL queries), addressing modes, and exit codes.
+The [agent guide](SKILL.md) documents all 8 query families (`symbols`, `def` / `hover` alias, `refs`, `impls`, `calls`, `outline`, `impact` including `--diff <rev>`, `--changed-files <paths...>`, and `--max-ms` / `--max-candidates` compute budgets, and generation-honest `batch` for single-world-open stdin JSONL queries), addressing modes, and exit codes.
 
 ## Benchmarks & Semantic Evaluation
 
@@ -279,7 +281,7 @@ rsym indexes signatures up front and parses function bodies on demand. Symbol lo
 - **Each workspace** keeps its own version-isolated index and shards in `.rsym/f1-s1/` (`.rsym/f<FORMAT_VERSION>-s<SEMANTIC_VERSION>/`, allowing clean upgrades, rollbacks, and concurrent CLI/LSP versions — see [Upgrading & Cache Lifecycle](docs/upgrading.md)). Worktrees share a per-user content-addressed cache of dependencies and standard library crates in `$XDG_CACHE_HOME/rsym/shards/` (falling back to `~/.cache/rsym/shards/`, or `%LOCALAPPDATA%\rsym\shards` on Windows).
 - **Reference searches** use an inverted index to narrow the search to candidate functions. rsym verifies candidate bodies on demand and can load full files for additional context.
 - **Unsaved edits** overlay the index. On a body-only save, rsym rebuilds the affected crate, reuses symbol and implementation tables, and atomically replaces `.rsym/f1-s1/world.ridx`.
-- **Inspect & maintain caches** with `rsym --version --verbose`, `rsym index status`, `rsym cache info`, and `rsym cache gc [--dry-run] [--global]`.
+- **Diagnose & maintain caches** with `rsym doctor [--json]`, `rsym bugreport --redact`, `rsym --version --verbose`, `rsym index status`, `rsym cache info`, and `rsym cache gc [--dry-run] [--global]` (with configurable `[cache] ws_cache_warn_mb` over-budget warnings in `.rsym.toml`).
 
 ## Workspace trust
 

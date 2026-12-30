@@ -1305,6 +1305,185 @@ def run_checkpoint_parity(
     )
 
 
+def run_rs_body_edit_replay(
+    ws_real: str,
+    inc_client: ReplayLspClient,
+    ensure_open: Any,
+    send_change: Any,
+    num_edits: int,
+    rsym_bin: str,
+    lsp_bin: str,
+    cold_root_dir: str,
+    cold_cas_dir: str,
+    query_latencies: list[float],
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """
+    Execute `num_edits` real in-place `.rs`-only function-body edits across workspace `.rs` files
+    through the live `rsym-lsp` session (`didOpen`/`didChange` -> in-place write -> `didSave` ->
+    `$/progress` end), measuring real `.rs`-only `didSave` P50/P95/max latency, incremental fast-path
+    rate, and end-of-phase incremental-vs-cold semantic parity.
+    """
+    if num_edits <= 0:
+        return {
+            "count": 0,
+            "latencies": [],
+            "fast_path_count": 0,
+            "full_fallback_count": 0,
+            "degraded_or_failed": 0,
+            "lsp_errors": 0,
+            "checkpoint": None,
+        }
+
+    # Discover candidate non-#[macro_export] workspace .rs files with a clean function body anchor.
+    fn_anchor_re = re.compile(
+        r"^(?P<indent>[ \t]*)(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?fn[ \t]+([a-z_][a-z0-9_]*)\([^)]*\)[^{;\n]*\{\s*$"
+    )
+    targets: list[dict[str, Any]] = []
+    for dirpath, dirnames, filenames in os.walk(ws_real):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in (".git", ".rsym", "target", "node_modules")
+        )
+        for fn in sorted(filenames):
+            if not fn.endswith(".rs"):
+                continue
+            abs_p = os.path.join(dirpath, fn)
+            rel_p = os.path.relpath(abs_p, ws_real).replace(os.sep, "/")
+            try:
+                src = open(abs_p, "r", encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            # Skip files defining #[macro_export] (which intentionally trigger full rebuilds).
+            if "macro_export" in src and "macro_rules!" in src:
+                continue
+            lines = src.splitlines(keepends=True)
+            anchor_idx = None
+            indent = "    "
+            for idx, ln in enumerate(lines):
+                m = fn_anchor_re.match(ln)
+                if m:
+                    # Avoid tiny 1-line or empty files; pick a real function header ending with `{`.
+                    anchor_idx = idx
+                    indent = m.group("indent") + "    "
+                    break
+            if anchor_idx is not None:
+                targets.append(
+                    {
+                        "rel": rel_p,
+                        "abs": abs_p,
+                        "orig_lines": lines,
+                        "anchor_idx": anchor_idx,
+                        "indent": indent,
+                    }
+                )
+            if len(targets) >= 16:
+                break
+        if len(targets) >= 16:
+            break
+
+    if not targets:
+        return {
+            "count": 0,
+            "latencies": [],
+            "fast_path_count": 0,
+            "full_fallback_count": 0,
+            "degraded_or_failed": 0,
+            "lsp_errors": 0,
+            "checkpoint": None,
+        }
+
+    latencies: list[float] = []
+    fast_path_count = 0
+    full_fallback_count = 0
+    degraded_or_failed = 0
+    lsp_errors = 0
+    touched_rels: list[str] = []
+    changed_lines_map: dict[str, set[int]] = defaultdict(set)
+
+    print(
+        f"  Running {num_edits} real .rs-only body-edit didSave cycles across "
+        f"{len(targets)} workspace files..."
+    )
+
+    for i in range(1, num_edits + 1):
+        tgt = targets[(i - 1) % len(targets)]
+        rel = tgt["rel"]
+        abs_p = tgt["abs"]
+        orig_lines = tgt["orig_lines"]
+        anchor_idx = tgt["anchor_idx"]
+        indent = tgt["indent"]
+
+        marker = f"{indent}let _rsym_body_edit_tick: usize = {i}; let _ = _rsym_body_edit_tick;\n"
+        new_lines = orig_lines[: anchor_idx + 1] + [marker] + orig_lines[anchor_idx + 1 :]
+        new_src = "".join(new_lines)
+
+        ensure_open(rel, "".join(orig_lines))
+        send_change(rel, new_src)
+
+        st_before = os.stat(abs_p)
+        with open(abs_p, "wb") as f:
+            f.write(new_src.encode("utf-8"))
+        st_after = os.stat(abs_p)
+        if (st_after.st_size, st_after.st_mtime_ns) == (st_before.st_size, st_before.st_mtime_ns):
+            os.utime(abs_p, ns=(st_after.st_atime_ns, st_before.st_mtime_ns + 1_000_000))
+
+        inc_client.drain_notifications(wait_s=0.0)
+        t0 = time.perf_counter()
+        inc_client.notify(
+            "textDocument/didSave",
+            {"textDocument": {"uri": file_uri(abs_p)}},
+        )
+        ok_end, refresh_msg = inc_client.wait_progress_end(timeout=60.0)
+        ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        mode = classify_refresh_message(refresh_msg)
+        latencies.append(ms)
+        if mode == "incremental":
+            fast_path_count += 1
+        elif mode == "full":
+            full_fallback_count += 1
+        if not ok_end or mode in ("degraded", "error"):
+            degraded_or_failed += 1
+        if rel not in touched_rels:
+            touched_rels.append(rel)
+        changed_lines_map[rel].add(anchor_idx + 2)
+
+        if verbose and (i % 50 == 0 or i == num_edits):
+            print(f"    [body-edit {i:3d}/{num_edits}] {rel} -> {ms:.2f}ms ({mode})")
+
+    # Verify incremental == cold semantic parity on the body-edited files!
+    probes = build_checkpoint_probes(
+        ws_real, "HEAD", touched_rels[:4], changed_lines_map, max_files=4
+    )
+    cp, cp_err = run_checkpoint_parity(
+        step=9000,
+        commit_short="bodyedit",
+        subject=f"{num_edits}x .rs-only body edits",
+        ws_real=ws_real,
+        inc_client=inc_client,
+        probes=probes,
+        rsym_bin=rsym_bin,
+        lsp_bin=lsp_bin,
+        cold_root_dir=cold_root_dir,
+        cold_cas_dir=cold_cas_dir,
+        query_latencies=query_latencies,
+    )
+    lsp_errors += cp_err
+    print(
+        f"  Body-edit replay ({num_edits} edits): P50={percentile(latencies, 50)}ms | "
+        f"P95={percentile(latencies, 95)}ms | max={max(latencies):.2f}ms | "
+        f"fast_path={fast_path_count}/{num_edits} | parity={cp['pct']:.1f}% ({cp['matched']}/{cp['checked']})"
+    )
+    return {
+        "count": len(latencies),
+        "latencies": latencies,
+        "fast_path_count": fast_path_count,
+        "full_fallback_count": full_fallback_count,
+        "degraded_or_failed": degraded_or_failed,
+        "lsp_errors": lsp_errors,
+        "checkpoint": cp,
+    }
+
+
 def run_replay(args: argparse.Namespace) -> dict[str, Any]:
     t_all = time.perf_counter()
     bin_dir = os.path.abspath(args.bin_dir)
@@ -1817,6 +1996,42 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
 
             prev_sha = sha
 
+        # --- Phase E: Real `.rs`-only body-edit replay (ensures body-only didSave P95 is measured!) ---
+        body_edit_res = run_rs_body_edit_replay(
+            ws_real=ws_real,
+            inc_client=inc_client,
+            ensure_open=ensure_open,
+            send_change=send_change,
+            num_edits=args.body_edits,
+            rsym_bin=rsym_bin,
+            lsp_bin=lsp_bin,
+            cold_root_dir=cold_root_dir,
+            cold_cas_dir=cold_cas_dir,
+            query_latencies=query_latencies,
+            verbose=args.verbose,
+        )
+        body_edit_latencies: list[float] = body_edit_res["latencies"]
+        if body_edit_latencies:
+            rs_body_latencies.extend(body_edit_latencies)
+            rs_only_latencies.extend(body_edit_latencies)
+            incremental_fast_path_latencies.extend(body_edit_latencies)
+            incremental_fast_path_count += body_edit_res["fast_path_count"]
+            full_fallback_count += body_edit_res["full_fallback_count"]
+            degraded_or_failed += body_edit_res["degraded_or_failed"]
+            lsp_errors += body_edit_res["lsp_errors"]
+            if body_edit_res["checkpoint"] is not None:
+                cp = body_edit_res["checkpoint"]
+                checkpoints.append(cp)
+                total_cons_checked += cp["checked"]
+                total_cons_matched += cp["matched"]
+                total_cons_ne_checked += cp["non_empty_checked"]
+                total_cons_ne_matched += cp["non_empty_matched"]
+                all_mismatches.extend(cp["mismatches"])
+                for m, d in cp["by_method"].items():
+                    agg_by_method[m]["checked"] += d["checked"]
+                    agg_by_method[m]["matched"] += d["matched"]
+                    agg_by_method[m]["non_empty"] += d["non_empty"]
+
         # Count any caught panics reported to stderr as crashes
         crashes += inc_client.panic_count()
 
@@ -1902,6 +2117,13 @@ def run_replay(args: argparse.Namespace) -> dict[str, Any]:
             "rs_only_commits": cat_counts["rs_body_only"] + cat_counts["rs_sig_edit"],
             "rs_body_only_commits": cat_counts["rs_body_only"],
             "rs_sig_edit_commits": cat_counts["rs_sig_edit"],
+            "body_edit_replay_count": body_edit_res["count"],
+            "body_edit_fast_path_count": body_edit_res["fast_path_count"],
+            "body_edit_didsave_p50_ms": percentile(body_edit_latencies, 50),
+            "body_edit_didsave_p95_ms": percentile(body_edit_latencies, 95),
+            "body_edit_didsave_max_ms": (
+                round(max(body_edit_latencies), 2) if body_edit_latencies else None
+            ),
             "structural_commits": (
                 cat_counts["file_structural"] + cat_counts["manifest_structural"]
             ),
@@ -1970,6 +2192,12 @@ def main() -> None:
         type=int,
         default=30,
         help="Number of sequential first-parent commits to replay up to --head (default: 30).",
+    )
+    parser.add_argument(
+        "--body-edits",
+        type=int,
+        default=200,
+        help="Number of real .rs-only function-body didSave edits to replay after git commits (default: 200; 0 to disable).",
     )
     parser.add_argument(
         "--head",

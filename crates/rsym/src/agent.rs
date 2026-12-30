@@ -576,6 +576,19 @@ pub fn attach_req_id(json_str: String, req_id: Option<&Value>, max_bytes: usize)
     enforce_max_bytes(val, max_bytes)
 }
 
+/// Mark a batch response whose execution triggered a mid-stream index repair / snapshot
+/// generation transition so multi-step agents never silently mix handles across generations.
+pub fn attach_snapshot_changed(json_str: String, prev_snapshot: &str, max_bytes: usize) -> String {
+    let Ok(mut val) = serde_json::from_str::<Value>(&json_str) else {
+        return json_str;
+    };
+    if let Value::Object(ref mut m) = val {
+        m.insert("snapshot_changed".to_owned(), json!(true));
+        m.insert("prev_snapshot".to_owned(), json!(prev_snapshot));
+    }
+    enforce_max_bytes(val, max_bytes)
+}
+
 pub fn insert_req_id(m: &mut Map<String, Value>, req_id: &Option<Value>) {
     if let Some(id) = req_id {
         m.insert("id".to_owned(), id.clone());
@@ -1475,6 +1488,10 @@ pub fn enforce_max_bytes(mut val: Value, max_bytes: usize) -> String {
             "transitive_callers",
             "direct_callers",
             "refs_files",
+            "cross_crate_blast_radius",
+            "affected_public_apis",
+            "modified_symbols",
+            "changed_files",
             "impacted_tests",
             "ext_omitted",
             "unresolved_count",

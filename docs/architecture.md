@@ -20,7 +20,7 @@ rsym is designed around three hard constraints:
 | `rsym-ty` | Ephemeral `bumpalo` arena (`ArenaInterner`) bridging directly to `ra-ap-rustc_next_trait_solver` | `ra-ap-rustc_next_trait_solver`, `ra-ap-rustc_type_ir`, `bumpalo`, `ena` |
 | `rsym-resolve` | Modularized semantic engine: `resolver/` (module tree, imports/re-exports/globs/preludes), `overlay.rs` (`DirtyOverlay` with deletion shadowing), `tier2/` (`session/`, `infer/`, `calls/`, method probing), `engine/` (navigation, hover, call hierarchy, inlay hints), `refs/` (two-stage finder & `verify/`), `completion/`, `editor/` (code actions, folding, selection, runnables), `rename.rs` (fail-closed cross-file rename), and `stats.rs`, built on shared `text_scan.rs` + `std_tables.rs` utilities | `rsym-store`, `rsym-parser`, `rsym-mbe`, `rsym-ty`, `fst` |
 | `rsym-lsp` | Modularized `server/` LSP 3.17 daemon (`1` bounded query worker + `$/cancelRequest`), 2-thread purging stdio transport, lazy `OpenDocument` overlay, isolated out-of-process indexer, real-time syntax diagnostics + opt-in lock-isolated `cargo check` / `cargo clippy` (`diagnostics.rs`), and idle page reclaim (`madvise(MADV_DONTNEED)` on Unix, `K32EmptyWorkingSet` on Windows) + `mimalloc` purge | `rsym-index`, `rsym-resolve`, `rsym-store`, `lsp-server`, `crossbeam-channel` |
-| `rsym` | Single multi-call `rsym` binary (human + `--format agent` compact JSON CLI, `impact`, `batch`, `index status`, `cache info`/`gc`, `--version --verbose`, plus `argv[0]` `rsym-lsp` dispatch and thin `rsym-lsp` launcher) | `rsym-index`, `rsym-resolve`, `rsym-lsp`, `clap`, `mimalloc` |
+| `rsym` | Single multi-call `rsym` binary (human + `--format agent` compact JSON CLI, unified `query.rs` dispatch, `impact` with `--diff`/`--changed-files` & compute budgets, generation-honest `batch`, `doctor`, `bugreport --redact`, `index status`, `cache info`/`gc`, `--version --verbose`, plus `argv[0]` `rsym-lsp` dispatch and thin `rsym-lsp` launcher) | `rsym-index`, `rsym-resolve`, `rsym-lsp`, `clap`, `mimalloc` |
 
 ---
 
@@ -53,7 +53,7 @@ Storage versions are decoupled across layers (`FORMAT_VERSION=1`, `SEMANTIC_VERS
   - `WsFileEntry` (16 B) + `WsFnSpan` (8 B) + workspace string pool.
   - Global sorted `ImplRecord` array (by `trait_key`) + `impls_by_self: &[u32]` index (by `self_ty_fp`) for `O(log N)` trait & type impl lookups.
   - `SymbolFST` (`fst::Map` prefix transducer) + `sym_multi: &[u64]` collision overflow table.
-  - **Function- & item-level identifier inverted index**: sorted `ident_hashes: &[u64]`, `ident_offs: &[u32]`, and delta-varint `ident_postings` encoding `(ws_file_id, local_fn_idx, 7-bit syntax ctx_mask)` (including item-level `MACRO_CALL` tokens and `use` intermediate path segments, eliminating full-workspace Find-Refs fallback scans).
+  - **Function- & item-level identifier inverted index**: sorted `ident_hashes: &[u64]`, `ident_offs: &[u32]`, and delta-varint `ident_postings` encoding 64-bit keys `((ws_file_id as u64) << 16) | (local_fn_idx as u64)` paired with an 8-bit syntax `ctx_mask` (lifting the former 65,535 workspace file ID ceiling up to `u32::MAX` while remaining byte-identical with zero disk overhead for repos `< 65,536` files, and including item-level `MACRO_CALL` tokens and `use` intermediate path segments to eliminate full-workspace Find-Refs fallback scans).
 
 ---
 
@@ -63,7 +63,7 @@ Storage versions are decoupled across layers (`FORMAT_VERSION=1`, `SEMANTIC_VERS
 - **Single-writer serialization**: Index refreshes acquire `<ws>/.rsym/f1-s1/index.lock` (`std::fs::File::lock()`: `flock` on Unix, `LockFileEx` on Windows) and double-check `.rsym/f1-s1/world.ridx.stamp` (`RSYM_STAMP_V1`) to prevent thundering herds under concurrent multi-agent refreshes. On Windows, `world.ridx` is published as an immutable sibling snapshot (`world.<pid>.<seq>.<ns>.snap.ridx`) referenced by a tiny pointer file at `world.ridx` so live `mmap` readers never block republishing.
 - **Fast `< 40 ms` `.rs`-only incremental publish**: Full builds write a compact binary `.rsym/f1-s1/plan.bin` sidecar (`PLAN_BIN_VERSION=1`, bound to a companion `.rsym/f1-s1/plan.json` fallback with `PLAN_VERSION=1`, recording manifests, watched directory mtimes, `OUT_DIR`/generated file signatures, `include_std`, `allow_proc_macros`, and workspace file signatures). On `.rs`-only edits:
   - Body-only edits reuse `SymbolFST`, `sym_multi`, `impls`, and `impls_by_self` as raw byte slices and re-extract only the dirty crate(s).
-  - Signature/symbol edits run a streaming 2-way merge against the previous `world.ridx` without spawning `cargo metadata` or `rustc --print cfg` and without touching external/sysroot shards.
+  - Signature/symbol edits run a streaming 2-way merge against the previous `world.ridx` without spawning `cargo metadata` or `rustc --print cfg` and without touching external/sysroot shards, using a proportional dirty-crate ceiling (`(ws_crates / 4).clamp(24, 64)`) so multi-crate edits in large monorepos (e.g. 8–16–64 dirty crates) remain on the fast incremental path.
   - Manifest, lockfile, new/deleted file, `#[macro_export]`, or proc-macro dylib changes fall back transparently to a full parallel rebuild.
 - **Isolated LSP indexer**: In stdio mode, `rsym-lsp` runs indexing in a short-lived child process (`--internal-index`) so 100% of `cargo_metadata`, Rayon, and extraction heap pages return to the OS upon child exit.
 
@@ -71,7 +71,7 @@ Storage versions are decoupled across layers (`FORMAT_VERSION=1`, `SEMANTIC_VERS
 
 ## 4. Query Execution Lifecycle
 
-1. **Warm open (`< 2 ms`)**: `MmapWorld::open` validates header/sections/FST and maps `world.ridx` lazily. Individual crate shards are mapped on demand via `ShardCache`.
+1. **Warm open (`< 2 ms`)**: `MmapWorld::open` validates header/sections/FST and maps `world.ridx` lazily. Individual crate shards are mapped on demand via `ShardCache`, and `NavEngine` builds a compact `O(1)` snapshot-level normalized-path → `ws_files` index lazily on first file lookup (preserving multi-target crate ranking without linear scans or repeated `canonicalize` syscalls).
 2. **Unsaved editor edits (`DirtyOverlay`)**: `didOpen` stores document text with zero parsing. `didChange` marks the buffer dirty; the file is parsed lazily only when queried, shadowing deleted items/imports cleanly while keeping surviving out-of-line submodules intact. Huge files (> 32 KiB) slice the enclosing top-level item before building a local `SyntaxTree`.
 3. **Two-tier resolution**:
    - **Tier 1 (zero solver)**: Direct module tree / import / prelude / `SymbolFST` / `ImplRecord` lookup and local type propagation.

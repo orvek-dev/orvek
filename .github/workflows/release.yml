@@ -25,16 +25,31 @@ jobs:
             archive: rsym-x86_64-unknown-linux-gnu.tar.gz
             ext: ""
             format: tar.gz
+            musl: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: rsym-aarch64-unknown-linux-gnu.tar.gz
+            ext: ""
+            format: tar.gz
+            musl: false
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            archive: rsym-x86_64-unknown-linux-musl.tar.gz
+            ext: ""
+            format: tar.gz
+            musl: true
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: rsym-aarch64-apple-darwin.tar.gz
             ext: ""
             format: tar.gz
+            musl: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: rsym-x86_64-pc-windows-msvc.zip
             ext: ".exe"
             format: zip
+            musl: false
 
     steps:
       - name: Checkout repository
@@ -73,10 +88,21 @@ jobs:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
+      - name: Install musl toolchain
+        if: matrix.musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build release binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }} -p rsym
 
       - name: Package binaries (Unix)
@@ -145,6 +171,16 @@ jobs:
           RSYM_VER="$("${BIN_DIR}/rsym" --version)"
           LSP_VER="$("${BIN_DIR}/rsym-lsp" --version)"
           echo "Extracted binaries: ${RSYM_VER} | ${LSP_VER}"
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            if command -v ldd >/dev/null 2>&1; then
+              if ldd "${BIN_DIR}/rsym" 2>&1 | grep -qiE 'libc\.so|libstdc\+\+'; then
+                echo "ERROR: Expected static musl binary without glibc/libstdc++ linkage!" >&2
+                ldd "${BIN_DIR}/rsym" >&2 || true
+                exit 1
+              fi
+              echo "Verified static musl binary (zero glibc dynamic dependencies)"
+            fi
+          fi
           "${BIN_DIR}/rsym" --help >/dev/null
           "${BIN_DIR}/rsym-lsp" --help >/dev/null
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
