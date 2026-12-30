@@ -62,8 +62,8 @@ from scip_parity import (  # noqa: E402
     RepoGroundTruth,
     ResolvedOcc,
     SCIP_KIND_NAMES,
-    _build_trait_impl_lookup,
-    _trait_impl_defs_for_symbol,
+    _build_trait_impl_members_lookup,
+    _trait_impl_sites_for_symbol,
     build_ground_truth,
     ensure_rsym_world,
     ensure_scip_index,
@@ -262,7 +262,7 @@ def curate_repo_tasks(
     seed: int,
 ) -> list[AgentTask]:
     rng = make_repo_rng(seed, gt.repo_name, "agent_nav_bench")
-    impl_lookup, unique_trait_names = _build_trait_impl_lookup(gt)
+    impl_by_full_trait, impl_by_trait_member_sym, _ = _build_trait_impl_members_lookup(gt)
     tasks: list[AgentTask] = []
 
     # --- 1. def_lookup (2 per repo: 1 fn/method + 1 type/trait, cross-file) ---
@@ -352,10 +352,11 @@ def curate_repo_tasks(
                 continue
             gt_sites.add((r.realpath, r.line_0))
         # Include verified SCIP trait impl defs for trait members (same as scip_parity.py)
-        ti = _trait_impl_defs_for_symbol(sym, gt, impl_lookup, unique_trait_names)
-        for rp, l0 in ti:
-            if not is_non_indexed_target_relpath(os.path.relpath(rp, gt.repo_path)):
-                gt_sites.add((rp, l0))
+        _, ti_idx, _, _ = _trait_impl_sites_for_symbol(
+            sym, gt, impl_by_full_trait, impl_by_trait_member_sym
+        )
+        for rp, l0 in ti_idx:
+            gt_sites.add((rp, l0))
         gt_sites.discard((d.realpath, d.line_0))
         if not (4 <= len(gt_sites) <= 35):
             continue

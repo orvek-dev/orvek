@@ -313,7 +313,11 @@ def compute_scip_impact(
     gt: RepoGroundTruth,
     fn_idx: EnclosingFnIndex,
     sym: str,
-    impl_lookup_tuple: tuple[dict[tuple[str, str], set[str]], dict[str, set[str]], set[str]],
+    impl_lookup_tuple: tuple[
+        dict[tuple[str, str], tuple[set[tuple[str, int]], set[tuple[str, int]], set[str]]],
+        dict[str, set[str]],
+        dict[str, int],
+    ],
     depth: int = 2,
 ) -> dict[str, Any]:
     """Compute SCIP 1-hop & 2-hop reverse callers, indexed refs, and impacted #[test]s."""
@@ -323,9 +327,9 @@ def compute_scip_impact(
 
     def _indexed_refs_for(s: str) -> list[ResolvedOcc]:
         out = [r for r in gt.refs_by_symbol.get(s, []) if not is_non_indexed_target_relpath(r.rel_path)]
-        impl_by_name, impl_by_tsym, uniq_traits = impl_lookup_tuple
+        impl_by_full_trait, impl_by_tsym, _ = impl_lookup_tuple
         _, impl_defs_idx, _, impl_calls_idx = _trait_impl_sites_for_symbol(
-            s, gt, impl_by_name, impl_by_tsym, uniq_traits
+            s, gt, impl_by_full_trait, impl_by_tsym
         )
         if impl_calls_idx:
             seen = {(r.realpath, r.line_0) for r in out}
@@ -334,6 +338,27 @@ def compute_scip_impact(
                     if not is_non_indexed_target_relpath(r.rel_path) and (r.realpath, r.line_0) not in seen:
                         seen.add((r.realpath, r.line_0))
                         out.append(r)
+            # Also include call sites matched via full trait identity when SCIP omitted is_implementation
+            for rp, l0 in impl_calls_idx:
+                if (rp, l0) not in seen:
+                    seen.add((rp, l0))
+                    rel = gt.preferred_relpath_by_realpath.get(rp, os.path.relpath(rp, gt.repo_path))
+                    out.append(
+                        ResolvedOcc(
+                            realpath=rp,
+                            rel_path=rel,
+                            line_0=l0,
+                            end_line_0=l0,
+                            byte_col_0=0,
+                            byte_end_col_0=0,
+                            utf16_col_0=0,
+                            token_text="",
+                            symbol=s,
+                            symbol_roles=0,
+                            encl_start_line=-1,
+                            encl_end_line=-1,
+                        )
+                    )
         return out
 
     refs = _indexed_refs_for(sym)
@@ -555,9 +580,9 @@ def curate_tasks_for_repo(
                 imp = compute_scip_impact(gt, fn_idx, msym, impl_lookup_tuple, depth=1)
                 msites = set(imp["ref_sites"])
                 # Also include impl method defs as refactor sites
-                impl_by_name, impl_by_tsym, uniq_traits = impl_lookup_tuple
+                impl_by_full_trait, impl_by_tsym, _ = impl_lookup_tuple
                 _, idefs_idx, _, _ = _trait_impl_sites_for_symbol(
-                    msym, gt, impl_by_name, impl_by_tsym, uniq_traits
+                    msym, gt, impl_by_full_trait, impl_by_tsym
                 )
                 for rp, l0 in idefs_idx:
                     rel = gt.preferred_relpath_by_realpath.get(rp, os.path.relpath(rp, gt.repo_path))
