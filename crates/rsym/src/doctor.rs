@@ -738,7 +738,53 @@ pub struct Redactor {
 }
 
 impl Redactor {
+    pub fn for_doctor_report(report: &DoctorReport) -> Self {
+        let mut extras: Vec<&Path> = Vec::new();
+        extras.push(&report.index.world_path);
+        if let Some(p) = report.index.world_path.parent() {
+            extras.push(p);
+        }
+        if let Some(ref mp) = report.workspace.manifest_path {
+            extras.push(mp);
+        }
+        extras.push(&report.cache.rsym_root);
+        extras.push(&report.cache.active_world_dir);
+        extras.push(&report.cache.active_world_path);
+        extras.push(&report.cache.global_shards_dir);
+        extras.push(&report.cache.pm_cache_dir);
+        if let Some(ref p) = report.toolchain.sysroot {
+            extras.push(p);
+        }
+        if let Some(ref p) = report.toolchain.rust_src_dir {
+            extras.push(p);
+        }
+        if let Some(ref p) = report.toolchain.proc_macro_srv {
+            extras.push(p);
+        }
+        if let Some(ref p) = report.editor_lsp.current_exe {
+            extras.push(p);
+        }
+        if let Some(ref p) = report.editor_lsp.rsym_in_path {
+            extras.push(p);
+        }
+        if let Some(ref p) = report.editor_lsp.rsym_lsp_in_path {
+            extras.push(p);
+        }
+        for p in &report.missing_out_dir_roots {
+            extras.push(p);
+        }
+        for p in &report.missing_include_files {
+            extras.push(p);
+        }
+        Self::for_workspace_with_extras(&report.workspace.ws_root, &extras)
+    }
+
+    #[cfg(test)]
     pub fn for_workspace(ws_root: &Path) -> Self {
+        Self::for_workspace_with_extras(ws_root, &[])
+    }
+
+    pub fn for_workspace_with_extras(ws_root: &Path, extra_paths: &[&Path]) -> Self {
         let mut pairs: Vec<(String, String)> = Vec::new();
         let mut push_path = |p: &Path, label: &str| {
             let raw = p.to_string_lossy().into_owned();
@@ -800,6 +846,22 @@ impl Redactor {
                 && !ws_canon.starts_with(val.as_str())
             {
                 push_path(Path::new(&val), "<REDACTED_PATH>");
+            }
+        }
+
+        // Register configured extra report paths (e.g. custom `--world "/srv/Research and Development/..."`,
+        // `C:\Program Files (x86)\...`, global cache dirs) verbatim when outside and not an ancestor
+        // of `ws_root` so even paths with arbitrary spaces, parentheses, or prose words scrub 100%.
+        for ep in extra_paths {
+            let ep_s = ep.to_string_lossy();
+            if ep_s.len() >= 2
+                && looks_like_filesystem_path(&ep_s)
+                && !ep_s.starts_with(ws_raw.as_str())
+                && !ep_s.starts_with(ws_canon.as_str())
+                && !ws_raw.starts_with(ep_s.as_ref())
+                && !ws_canon.starts_with(ep_s.as_ref())
+            {
+                push_path(ep, "<REDACTED_PATH>");
             }
         }
 
@@ -971,7 +1033,7 @@ fn looks_like_filesystem_path(val: &str) -> bool {
 }
 
 fn is_path_token_char(c: char) -> bool {
-    !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '`')
+    !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';' | ']' | '}' | '>' | '`')
 }
 
 fn is_path_start_boundary(prev: Option<char>) -> bool {
@@ -987,7 +1049,7 @@ fn is_path_start_boundary(prev: Option<char>) -> bool {
     }
 }
 
-fn is_prose_connector(word: &str) -> bool {
+fn is_path_hard_prose_stop(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
         "is" | "was"
@@ -995,15 +1057,16 @@ fn is_prose_connector(word: &str) -> bool {
             | "were"
             | "be"
             | "been"
-            | "and"
-            | "or"
-            | "but"
+            | "see"
+            | "check"
+            | "run"
+            | "use"
+            | "using"
             | "for"
             | "to"
             | "in"
             | "at"
             | "on"
-            | "of"
             | "by"
             | "from"
             | "with"
@@ -1045,18 +1108,44 @@ fn has_known_file_ext(word: &str) -> bool {
     .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
 }
 
-/// Scan the end offset of a filesystem path starting at index 0 of `after`, allowing spaces inside
-/// directory/file names (e.g. `/srv/Team Alpha/ProjectX/world.ridx` or
-/// `C:\Program Files\My App\world.ridx`) without swallowing surrounding prose like ` and /c/d`.
+/// Trim unbalanced trailing `)` characters (e.g. `(see /srv/Team Alpha/world.ridx)`) while
+/// preserving balanced parenthesized path segments such as `Program Files (x86)\My App\world.ridx`.
+fn trim_unbalanced_closing_parens(slice: &str) -> usize {
+    let mut depth = 0i32;
+    let mut valid_len = slice.len();
+    for (idx, ch) in slice.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    valid_len = idx;
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    valid_len
+}
+
+/// Scan the end offset of a filesystem path starting at index 0 of `after`, allowing spaces and
+/// balanced parentheses inside directory/file names (e.g. `/srv/Research and Development/ProjectX/world.ridx`
+/// or `C:\Program Files (x86)\My App\world.ridx`) without swallowing surrounding prose like
+/// ` and /c/d` or ` see src/lib.rs`.
 fn scan_path_token_end(after: &str, stop_at_colon: bool) -> usize {
     let is_char_ok = |c: char| is_path_token_char(c) && (!stop_at_colon || c != ':');
-    let mut end = after.find(|c: char| !is_char_ok(c)).unwrap_or(after.len());
+    let raw_end = after.find(|c: char| !is_char_ok(c)).unwrap_or(after.len());
+    let mut end = trim_unbalanced_closing_parens(&after[..raw_end]);
     let bytes = after.as_bytes();
 
     loop {
         if end >= bytes.len() || bytes[end] != b' ' {
             break;
         }
+        // Once the current path token already ends with a file extension (e.g. `foo.rs` or
+        // `world.ridx`), do NOT look across prose words like `and` into subsequent text.
+        let cur_ends_with_ext = has_known_file_ext(&after[..end]);
         // Look ahead up to 4 space-separated words to see if a path separator (`/` or `\`) or
         // recognizable file extension continues this path after the space(s).
         let mut probe = end;
@@ -1070,9 +1159,10 @@ fn scan_path_token_end(after: &str, stop_at_colon: bool) -> usize {
                 break;
             }
             let word_rest = &after[word_start..];
-            let word_len = word_rest
+            let raw_wlen = word_rest
                 .find(|c: char| !is_char_ok(c))
                 .unwrap_or(word_rest.len());
+            let word_len = trim_unbalanced_closing_parens(&word_rest[..raw_wlen]);
             if word_len == 0 {
                 break;
             }
@@ -1089,14 +1179,19 @@ fn scan_path_token_end(after: &str, stop_at_colon: bool) -> usize {
             {
                 break;
             }
-            if word.contains('/') || word.contains('\\') {
+            // Note: `word` containing `/` or `\` is a path continuation (e.g. `Alpha/ProjectX/...`
+            // or `(x86)\My`), UNLESS we already finished a complete file path with extension.
+            if !cur_ends_with_ext && (word.contains('/') || word.contains('\\')) {
                 matched_end = Some(word_start + word_len);
                 break;
             }
-            if is_prose_connector(word) {
+            if is_path_hard_prose_stop(word) {
                 break;
             }
-            if step == 0 && has_known_file_ext(word) {
+            if cur_ends_with_ext && matches!(word.to_ascii_lowercase().as_str(), "and" | "or") {
+                break;
+            }
+            if step == 0 && !cur_ends_with_ext && has_known_file_ext(word) {
                 matched_end = Some(word_start + word_len);
                 break;
             }
@@ -1259,7 +1354,7 @@ fn replace_username_occurrences(input: &str, user: &str) -> String {
 pub fn build_bugreport_bundle(report: &DoctorReport, redact: bool) -> BugreportBundle {
     let raw_val = serde_json::to_value(report).unwrap_or(Value::Null);
     let doctor_val = if redact {
-        let redactor = Redactor::for_workspace(&report.workspace.ws_root);
+        let redactor = Redactor::for_doctor_report(report);
         redactor.redact_value(raw_val)
     } else {
         raw_val
@@ -1523,6 +1618,22 @@ mod tests {
         assert_eq!(
             redactor.redact_str("win C:\\Program Files\\My App\\world.ridx and /a/b"),
             "win <REDACTED_PATH> and <REDACTED_PATH>"
+        );
+        assert_eq!(
+            redactor.redact_str("/srv/Research and Development/ProjectX/world.ridx"),
+            "<REDACTED_PATH>"
+        );
+        assert_eq!(
+            redactor.redact_str("win C:\\Program Files (x86)\\My App\\world.ridx and /a/b"),
+            "win <REDACTED_PATH> and <REDACTED_PATH>"
+        );
+        assert_eq!(
+            redactor.redact_str("missing /srv/Team Alpha/world.ridx see src/lib.rs"),
+            "missing <REDACTED_PATH> see src/lib.rs"
+        );
+        assert_eq!(
+            redactor.redact_str("(path /srv/Team Alpha/world.ridx)"),
+            "(path <REDACTED_PATH>)"
         );
         assert_eq!(
             redactor.redact_str("compare /a/b and /c/d"),

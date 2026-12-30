@@ -968,58 +968,76 @@ fn bugreport_redact_scrubs_paths_with_spaces_in_markdown_and_json_e2e() {
     let root = fresh_temp_dir("bugreport-redact-spaces");
     let (ws, shards) = build_two_crate_workspace(&root);
     let shards_s = shards.to_string_lossy().into_owned();
-    let spaced_world = "/srv/Team Alpha/ProjectX/world.ridx";
 
-    let out_md = Command::new(rsym_bin())
-        .current_dir(&ws)
-        .args([
-            "--world",
-            spaced_world,
-            "--cache-dir",
-            &shards_s,
-            "bugreport",
-            "--redact",
-        ])
-        .output()
-        .expect("spawn bugreport markdown with spaced world");
-    assert!(
-        out_md.status.success(),
-        "bugreport markdown failed: {}",
-        String::from_utf8_lossy(&out_md.stderr)
-    );
-    let md_str = String::from_utf8_lossy(&out_md.stdout);
-    assert!(
-        !md_str.contains("Team Alpha")
-            && !md_str.contains("Alpha/ProjectX")
-            && !md_str.contains("ProjectX"),
-        "redacted markdown leaked spaced path:\n{md_str}"
-    );
+    for (spaced_world, forbidden) in [
+        (
+            "/srv/Team Alpha/ProjectX/world.ridx",
+            &["Team Alpha", "Alpha/ProjectX", "ProjectX"][..],
+        ),
+        (
+            "/srv/Research and Development/ProjectX/world.ridx",
+            &[
+                "Research and Development",
+                "Development/ProjectX",
+                "ProjectX",
+            ][..],
+        ),
+        (
+            "C:\\Program Files (x86)\\My App\\world.ridx",
+            &["Program Files", "(x86)", "My App"][..],
+        ),
+    ] {
+        let out_md = Command::new(rsym_bin())
+            .current_dir(&ws)
+            .args([
+                "--world",
+                spaced_world,
+                "--cache-dir",
+                &shards_s,
+                "bugreport",
+                "--redact",
+            ])
+            .output()
+            .expect("spawn bugreport markdown with spaced world");
+        assert!(
+            out_md.status.success(),
+            "bugreport markdown failed: {}",
+            String::from_utf8_lossy(&out_md.stderr)
+        );
+        let md_str = String::from_utf8_lossy(&out_md.stdout);
+        for leak in forbidden {
+            assert!(
+                !md_str.contains(leak),
+                "redacted markdown leaked `{leak}` for `{spaced_world}`:\n{md_str}"
+            );
+        }
 
-    let out_json = Command::new(rsym_bin())
-        .current_dir(&ws)
-        .args([
-            "--world",
-            spaced_world,
-            "--cache-dir",
-            &shards_s,
-            "--json",
-            "bugreport",
-            "--redact",
-        ])
-        .output()
-        .expect("spawn bugreport json with spaced world");
-    assert!(
-        out_json.status.success(),
-        "bugreport json failed: {}",
-        String::from_utf8_lossy(&out_json.stderr)
-    );
-    let json_str = String::from_utf8_lossy(&out_json.stdout);
-    assert!(
-        !json_str.contains("Team Alpha")
-            && !json_str.contains("Alpha/ProjectX")
-            && !json_str.contains("ProjectX"),
-        "redacted JSON leaked spaced path:\n{json_str}"
-    );
+        let out_json = Command::new(rsym_bin())
+            .current_dir(&ws)
+            .args([
+                "--world",
+                spaced_world,
+                "--cache-dir",
+                &shards_s,
+                "--json",
+                "bugreport",
+                "--redact",
+            ])
+            .output()
+            .expect("spawn bugreport json with spaced world");
+        assert!(
+            out_json.status.success(),
+            "bugreport json failed: {}",
+            String::from_utf8_lossy(&out_json.stderr)
+        );
+        let json_str = String::from_utf8_lossy(&out_json.stdout);
+        for leak in forbidden {
+            assert!(
+                !json_str.contains(leak),
+                "redacted JSON leaked `{leak}` for `{spaced_world}`:\n{json_str}"
+            );
+        }
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

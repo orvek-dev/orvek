@@ -17,9 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::compat::{IndexCompatibilityReport, check_index_compatibility};
 use crate::config_state::{ConfigIntentSource, load_workspace_config_state};
 use crate::discovery::{CargoConfig, load_workspace_cache_config};
-use crate::{
-    compat_dir_name, default_world_path, is_compat_dir_name, rsym_root_dir_for, world_dir_for,
-};
+use crate::{compat_dir_name, is_compat_dir_name, rsym_root_dir_for, world_dir_for};
 
 /// Default minimum age (seconds) before unreferenced shards, locks, or inactive version dirs
 /// become eligible for garbage collection (protects concurrent in-flight indexing).
@@ -944,41 +942,73 @@ pub fn run_cache_gc(
 }
 
 /// Safe, strictly workspace-local orphan shard/lock cleanup confined exclusively to the active
-fn is_strict_current_compat_world_dir(dir: &Path) -> bool {
-    dir.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| name == compat_dir_name() && is_compat_dir_name(name))
-        && dir
-            .parent()
-            .is_some_and(|gp| gp.file_name() == Some(OsStr::new(".rsym")))
+fn is_real_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|md| !md.file_type().is_symlink() && md.file_type().is_dir())
+}
+
+fn is_real_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|md| !md.file_type().is_symlink() && md.file_type().is_file())
+}
+
+/// Verify that `world_path` is literally `<canon(ws_root)>/.rsym/f<F>-s<S>/world.ridx` with ZERO
+/// symlink redirections at `.rsym/`, `f<F>-s<S>/`, or `world.ridx`.
+///
+/// Only `ws_root` itself is canonicalized (supporting workspace aliases such as `/tmp` ->
+/// `/private/tmp` on macOS); every segment below `ws_root` is constructed lexically and checked
+/// via `symlink_metadata` so an isomorphic symlink `<ws>/.rsym/f1-s1 -> <other>/.rsym/f1-s1`
+/// can NEVER pass ownership verification.
+fn verify_owned_non_symlink_world_dir(ws_root: &Path, world_path: &Path) -> Option<PathBuf> {
+    let canon_root = canonicalize_clean(ws_root);
+    if !canon_root.is_dir() {
+        return None;
+    }
+    let expected_rsym = canon_root.join(".rsym");
+    let expected_ver = expected_rsym.join(compat_dir_name());
+    let expected_world = expected_ver.join("world.ridx");
+
+    if !is_real_non_symlink_dir(&expected_rsym)
+        || !is_real_non_symlink_dir(&expected_ver)
+        || !is_real_non_symlink_file(&expected_world)
+    {
+        return None;
+    }
+    if !is_real_non_symlink_file(world_path) {
+        return None;
+    }
+    let world_dir = world_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let rsym_dir = world_dir.parent().filter(|p| !p.as_os_str().is_empty())?;
+    if !is_real_non_symlink_dir(world_dir) || !is_real_non_symlink_dir(rsym_dir) {
+        return None;
+    }
+    if canonicalize_clean(world_path) != expected_world
+        || canonicalize_clean(world_dir) != expected_ver
+    {
+        return None;
+    }
+    Some(expected_ver)
 }
 
 /// Strictly verify that `world_path` is an existing, readable, current-version `world.ridx`
 /// owned by a real workspace at its default version-isolated `<ws>/.rsym/f<F>-s<S>/world.ridx`
 /// location (and, when `expected_ws_root` is provided, matches that workspace).
 ///
+/// Returns `(world, verified_version_dir)` where `verified_version_dir` is the exact canonical,
+/// non-symlink `<canon(ws_root)>/.rsym/f<F>-s<S>` directory safe for workspace-local cleanup.
+///
 /// Rejects:
 /// - Missing or unreadable `world.ridx` (fail-closed: never prune shards without live index)
 /// - Custom `--world` paths outside `<ws>/.rsym/f<F>-s<S>/`
 /// - Shared or copied directories that merely mimic the `.rsym/f<F>-s<S>/` naming shape whose
 ///   recorded `world.workspace_root()` does not own that directory
-/// - Symlinked `.rsym/f<F>-s<S>` directories pointing into a shared directory outside `.rsym`
+/// - Any symlink redirection at `.rsym/`, `f<F>-s<S>/`, or `world.ridx` (including isomorphic
+///   symlinks pointing to another workspace's `.rsym/f<F>-s<S>/`)
 pub fn open_verified_owned_workspace_world(
     world_path: &Path,
     expected_ws_root: Option<&Path>,
-) -> Option<MmapWorld> {
-    if !world_path.is_file() {
-        return None;
-    }
-    let active_world_dir = world_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())?;
-    if !is_strict_current_compat_world_dir(active_world_dir) {
-        return None;
-    }
-    let canon_world = canonicalize_clean(world_path);
-    let canon_dir = canon_world.parent()?;
-    if !is_strict_current_compat_world_dir(canon_dir) {
+) -> Option<(MmapWorld, PathBuf)> {
+    if !is_real_non_symlink_file(world_path) {
         return None;
     }
     let world = MmapWorld::open(world_path).ok()?;
@@ -993,30 +1023,26 @@ pub fn open_verified_owned_workspace_world(
     if !indexed_root.is_dir() {
         return None;
     }
-    if let Some(ws_root) = expected_ws_root {
+    let verified_dir = if let Some(ws_root) = expected_ws_root {
         if crate::compat::workspace_root_matches(&world, ws_root, Some(ws_root)).is_err() {
             return None;
         }
-        let expected_default = canonicalize_clean(&default_world_path(ws_root));
-        if canon_world != expected_default {
-            return None;
-        }
+        verify_owned_non_symlink_world_dir(ws_root, world_path)?
+    } else if let Some(dir) = verify_owned_non_symlink_world_dir(indexed_root, world_path) {
+        dir
     } else {
-        let owns_root = canon_world == canonicalize_clean(&default_world_path(indexed_root));
-        let owns_member = !owns_root
-            && world.crates().iter().any(|c| {
-                if c.is_workspace == 0 {
-                    return false;
-                }
-                let cp = world.str_at(c.root_path_off);
-                !cp.is_empty()
-                    && canon_world == canonicalize_clean(&default_world_path(Path::new(cp)))
-            });
-        if !owns_root && !owns_member {
-            return None;
-        }
-    }
-    Some(world)
+        world.crates().iter().find_map(|c| {
+            if c.is_workspace == 0 {
+                return None;
+            }
+            let cp = world.str_at(c.root_path_off);
+            if cp.is_empty() {
+                return None;
+            }
+            verify_owned_non_symlink_world_dir(Path::new(cp), world_path)
+        })?
+    };
+    Some((world, verified_dir))
 }
 
 /// Returns `true` iff `world_path` passes full real-workspace ownership verification via
@@ -1033,16 +1059,17 @@ pub fn is_owned_default_workspace_world(
 ///
 /// Designed for idle background maintenance (e.g. `rsym-lsp` idle timer):
 /// - Fails closed unless `world_path` passes [`open_verified_owned_workspace_world`] (exists,
-///   opens cleanly, and is owned by its recorded workspace's default `<ws>/.rsym/f<F>-s<S>/world.ridx`)
+///   opens cleanly, and is owned by its recorded workspace's non-symlink `<ws>/.rsym/f<F>-s<S>/world.ridx`)
+/// - NEVER follows symlinks at `.rsym/`, `f<F>-s<S>/`, `world.ridx`, `shards/`, `.locks/`, or entries
 /// - NEVER runs on custom `--world` paths, missing `world.ridx`, or unrelated shared dirs
 /// - NEVER touches active shards referenced by `world.ridx`
 /// - NEVER touches held `.lock` files or anything newer than `min_age_secs`
 /// - NEVER touches other version directories (`f*-s*`), legacy root files, or global CAS / `pm-cache`
 pub fn run_workspace_orphan_gc(world_path: &Path, min_age_secs: u64) -> io::Result<GcReport> {
-    let Some(world) = open_verified_owned_workspace_world(world_path, None) else {
+    let Some((world, active_world_dir)) = open_verified_owned_workspace_world(world_path, None)
+    else {
         return Ok(GcReport::default());
     };
-    let active_world_dir = world_dir_for(world_path);
     let now = SystemTime::now();
     let mut protected: FxHashSet<String> =
         FxHashSet::with_capacity_and_hasher(world.crates().len(), Default::default());
@@ -1057,9 +1084,14 @@ pub fn run_workspace_orphan_gc(world_path: &Path, min_age_secs: u64) -> io::Resu
     };
 
     let ws_shards_dir = active_world_dir.join("shards");
-    if let Ok(rd) = fs::read_dir(&ws_shards_dir) {
+    if is_real_non_symlink_dir(&ws_shards_dir)
+        && let Ok(rd) = fs::read_dir(&ws_shards_dir)
+    {
         for entry in rd.flatten() {
-            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+            {
                 continue;
             }
             let fname = entry.file_name();
@@ -1078,6 +1110,9 @@ pub fn run_workspace_orphan_gc(world_path: &Path, min_age_secs: u64) -> io::Resu
             let Ok(md) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            if md.file_type().is_symlink() || !md.file_type().is_file() {
+                continue;
+            }
             if age_secs_from(file_mtime(&md), now) < min_age_secs {
                 continue;
             }
@@ -1088,8 +1123,10 @@ pub fn run_workspace_orphan_gc(world_path: &Path, min_age_secs: u64) -> io::Resu
             }
         }
     }
-    report.ws_locks_removed =
-        prune_lock_dir(&ws_shards_dir.join(".locks"), now, min_age_secs, false);
+    let locks_dir = ws_shards_dir.join(".locks");
+    if is_real_non_symlink_dir(&ws_shards_dir) && is_real_non_symlink_dir(&locks_dir) {
+        report.ws_locks_removed = prune_lock_dir(&locks_dir, now, min_age_secs, false);
+    }
     report.total_bytes_freed = report.ws_shards_bytes_freed;
     Ok(report)
 }

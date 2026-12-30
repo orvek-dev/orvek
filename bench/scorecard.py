@@ -1793,13 +1793,22 @@ def render_markdown(
         )
         lines.append("## 6. Incremental Editing Stability & Consistency (`bench/git_replay.py`)")
         lines.append("")
-        lines.append(
-            f"> Replayed **{gr.get('commits_replayed', 0)}** sequential commits on `{gr.get('repo', 'rsym')}` "
-            f"(`{str(gr.get('base_commit', ''))[:8]}..{str(gr.get('head_commit', ''))[:8]}`): "
-            f"**{gr.get('rs_body_only_commits', 0)}** body-only, **{gr.get('rs_sig_edit_commits', 0)}** sig-edit, "
-            f"**{gr.get('structural_commits', 0)}** structural, **{gr.get('non_rs_commits', 0)}** non-`.rs` "
-            f"(real `.rs`-only commits: fast-path `{real_fp}`, fallback `{real_fb}`{struct_hdr}){soak_hdr}."
-        )
+        if legacy_blended:
+            lines.append(
+                f"> Replayed **{gr.get('commits_replayed', 0)}** sequential commits on `{gr.get('repo', 'rsym')}` "
+                f"(`{str(gr.get('base_commit', ''))[:8]}..{str(gr.get('head_commit', ''))[:8]}`): "
+                f"**{gr.get('rs_body_only_commits', 0)}** body-only, **{gr.get('rs_sig_edit_commits', 0)}** sig-edit, "
+                f"**{gr.get('structural_commits', 0)}** structural, **{gr.get('non_rs_commits', 0)}** non-`.rs` "
+                f"(legacy blended schema: combined fast-path `{gr.get('incremental_fast_path_count', 0)}`, combined fallback `{gr.get('full_fallback_count', 0)}`){soak_hdr}."
+            )
+        else:
+            lines.append(
+                f"> Replayed **{gr.get('commits_replayed', 0)}** sequential commits on `{gr.get('repo', 'rsym')}` "
+                f"(`{str(gr.get('base_commit', ''))[:8]}..{str(gr.get('head_commit', ''))[:8]}`): "
+                f"**{gr.get('rs_body_only_commits', 0)}** body-only, **{gr.get('rs_sig_edit_commits', 0)}** sig-edit, "
+                f"**{gr.get('structural_commits', 0)}** structural, **{gr.get('non_rs_commits', 0)}** non-`.rs` "
+                f"(real `.rs`-only commits: fast-path `{real_fp}`, fallback `{real_fb}`{struct_hdr}){soak_hdr}."
+            )
         lines.append("")
         lines.append("| Metric | Value | Notes |")
         lines.append("| :--- | :---: | :--- |")
@@ -2660,13 +2669,27 @@ def extract_phase_snapshot(label: str, sc: dict[str, Any]) -> dict[str, Any]:
         ),
         "git_replay_real_didsave_p95_ms": (
             round(float((gr.get("real_rs_only_didsave_ms") or {}).get("p95")), 2)
-            if gr and (gr.get("real_rs_only_didsave_ms") or {}).get("p95") is not None
-            else None
+            if gr and isinstance(gr.get("real_rs_only_didsave_ms"), dict) and (gr.get("real_rs_only_didsave_ms") or {}).get("p95") is not None
+            else (
+                round(float(gr["rs_only_didsave_p95_ms"]), 2)
+                if gr
+                and not isinstance(gr.get("real_rs_only_didsave_ms"), dict)
+                and int(gr.get("body_edit_replay_count") or 0) == 0
+                and gr.get("rs_only_didsave_p95_ms") is not None
+                and int(gr.get("rs_only_commits") or 0) > 0
+                else None
+            )
         ),
         "git_replay_body_edit_soak_p95_ms": (
             round(float((gr.get("synthetic_body_edit_didsave_ms") or {}).get("p95")), 2)
-            if gr and (gr.get("synthetic_body_edit_didsave_ms") or {}).get("p95") is not None
-            else None
+            if gr and isinstance(gr.get("synthetic_body_edit_didsave_ms"), dict) and (gr.get("synthetic_body_edit_didsave_ms") or {}).get("p95") is not None
+            else (
+                round(float(gr["body_edit_didsave_p95_ms"]), 2)
+                if gr
+                and int(gr.get("body_edit_replay_count") or 0) > 0
+                and gr.get("body_edit_didsave_p95_ms") is not None
+                else None
+            )
         ),
         "git_replay_max_phys_mb": round(float(gr["max_phys_mb"]), 2) if gr and gr.get("max_phys_mb") is not None else None,
         "git_replay_idle_phys_mb": round(float(gr["idle_phys_mb"]), 2) if gr and gr.get("idle_phys_mb") is not None else None,
@@ -4027,7 +4050,26 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
             : { val: 0, text: M.git_replay_consistency_pct != null ? "Measured" : "—", neutral: true },
           since0: null,
           detail: (M.git_replay_consistency_pct != null || latestDetail.git_replay != null)
-            ? num(M.git_replay_matched != null ? M.git_replay_matched : 0) + "/" + num(M.git_replay_checked != null ? M.git_replay_checked : 0) + " cold parity · " + num(M.git_replay_crashes != null ? M.git_replay_crashes : 0) + " crashes · " + (M.git_replay_body_edit_soak_p95_ms != null ? ("soak P95 " + M.git_replay_body_edit_soak_p95_ms.toFixed(1) + "ms" + (M.git_replay_real_didsave_p95_ms != null ? " · real P95 " + M.git_replay_real_didsave_p95_ms.toFixed(1) + "ms" : "")) : ("real didSave P95 " + (M.git_replay_real_didsave_p95_ms != null ? M.git_replay_real_didsave_p95_ms.toFixed(1) + "ms" : (M.git_replay_didsave_p95_ms != null ? M.git_replay_didsave_p95_ms.toFixed(1) + "ms" : "N/A"))))
+            ? (function () {
+                var grD = latestDetail.git_replay || {};
+                var legBlended = !grD.real_rs_only_didsave_ms && Number(grD.body_edit_replay_count || 0) > 0;
+                var latTxt;
+                if (M.git_replay_body_edit_soak_p95_ms != null) {
+                  latTxt = "soak P95 " + M.git_replay_body_edit_soak_p95_ms.toFixed(1) + "ms" +
+                    (M.git_replay_real_didsave_p95_ms != null
+                      ? " · real P95 " + M.git_replay_real_didsave_p95_ms.toFixed(1) + "ms"
+                      : " · real P95 N/A");
+                } else if (legBlended && M.git_replay_didsave_p95_ms != null) {
+                  latTxt = "legacy blended P95 " + M.git_replay_didsave_p95_ms.toFixed(1) + "ms";
+                } else if (M.git_replay_real_didsave_p95_ms != null) {
+                  latTxt = "real didSave P95 " + M.git_replay_real_didsave_p95_ms.toFixed(1) + "ms";
+                } else {
+                  latTxt = "didSave P95 N/A";
+                }
+                return num(M.git_replay_matched != null ? M.git_replay_matched : 0) + "/" +
+                  num(M.git_replay_checked != null ? M.git_replay_checked : 0) + " cold parity · " +
+                  num(M.git_replay_crashes != null ? M.git_replay_crashes : 0) + " crashes · " + latTxt;
+              })()
             : "Not measured in this run"
         },
         {
@@ -4597,6 +4639,7 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
       var gr = latestDetail.git_replay;
       if (!sec || !card || !gr) return;
       sec.style.display = "block";
+      var isLegacyBlended = !gr.real_rs_only_didsave_ms && Number(gr.body_edit_replay_count || 0) > 0;
       if (sub) {
         var realDsHdr = gr.real_rs_only_didsave_ms || {};
         var soakDsHdr = gr.synthetic_body_edit_didsave_ms || {};
@@ -4604,11 +4647,19 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
         var realFbHdr = realDsHdr.full_fallback_count != null ? realDsHdr.full_fallback_count : (gr.rs_only_full_fallback_count != null ? gr.rs_only_full_fallback_count : gr.full_fallback_count);
         var soakNHdr = Number(soakDsHdr.count != null ? soakDsHdr.count : (gr.body_edit_replay_count || 0));
         var soakFpHdr = soakDsHdr.fast_path_count != null ? soakDsHdr.fast_path_count : (gr.body_edit_fast_path_count || 0);
-        sub.textContent = "Replayed " + gr.commits_replayed + " sequential commits on " + (gr.repo || "rsym") +
-          " (" + String(gr.base_commit || "").slice(0, 8) + ".." + String(gr.head_commit || "").slice(0, 8) +
-          ") · real .rs-only commits: fast-path " + realFpHdr + ", fallback " + realFbHdr +
-          (gr.structural_full_fallback_count != null ? " (structural fallback " + gr.structural_full_fallback_count + ")" : "") +
-          (soakNHdr > 0 ? " · synthetic body-edit soak: " + soakFpHdr + "/" + soakNHdr + " fast-path" : "");
+        if (isLegacyBlended) {
+          sub.textContent = "Replayed " + gr.commits_replayed + " sequential commits on " + (gr.repo || "rsym") +
+            " (" + String(gr.base_commit || "").slice(0, 8) + ".." + String(gr.head_commit || "").slice(0, 8) +
+            ") · legacy blended schema: combined fast-path " + (gr.incremental_fast_path_count != null ? gr.incremental_fast_path_count : "N/A") +
+            ", fallback " + (gr.full_fallback_count != null ? gr.full_fallback_count : "N/A") +
+            (soakNHdr > 0 ? " · synthetic body-edit soak: " + soakFpHdr + "/" + soakNHdr + " fast-path" : "");
+        } else {
+          sub.textContent = "Replayed " + gr.commits_replayed + " sequential commits on " + (gr.repo || "rsym") +
+            " (" + String(gr.base_commit || "").slice(0, 8) + ".." + String(gr.head_commit || "").slice(0, 8) +
+            ") · real .rs-only commits: fast-path " + realFpHdr + ", fallback " + realFbHdr +
+            (gr.structural_full_fallback_count != null ? " (structural fallback " + gr.structural_full_fallback_count + ")" : "") +
+            (soakNHdr > 0 ? " · synthetic body-edit soak: " + soakFpHdr + "/" + soakNHdr + " fast-path" : "");
+        }
       }
       var byM = gr.consistency_by_method || {};
       var mRows = Object.keys(byM).map(function (mk) {
@@ -4625,21 +4676,21 @@ python3 bench/scorecard.py --pages-dir docs/scorecard --strict-guardrails</div>
       var soakP50 = soakDs.p50 != null ? soakDs.p50 : gr.body_edit_didsave_p50_ms;
       var soakP95 = soakDs.p95 != null ? soakDs.p95 : gr.body_edit_didsave_p95_ms;
       var realN = Number(realDs.count != null ? realDs.count : (gr.rs_only_commits || 0));
-      var realP50 = realDs.p50 != null ? realDs.p50 : gr.rs_only_didsave_p50_ms;
-      var realP95 = realDs.p95 != null ? realDs.p95 : gr.rs_only_didsave_p95_ms;
+      var realP50 = isLegacyBlended ? null : (realDs.p50 != null ? realDs.p50 : gr.rs_only_didsave_p50_ms);
+      var realP95 = isLegacyBlended ? null : (realDs.p95 != null ? realDs.p95 : gr.rs_only_didsave_p95_ms);
       var hasSoak = soakN > 0 && soakP95 != null;
       var hasReal = realN > 0 && realP95 != null;
-      var activeP50 = hasSoak ? soakP50 : realP50;
-      var activeP95 = hasSoak ? soakP95 : realP95;
-      var hasRsSamples = hasSoak || hasReal;
+      var activeP50 = hasSoak ? soakP50 : (isLegacyBlended ? gr.rs_only_didsave_p50_ms : realP50);
+      var activeP95 = hasSoak ? soakP95 : (isLegacyBlended ? gr.rs_only_didsave_p95_ms : realP95);
+      var hasRsSamples = hasSoak || hasReal || (isLegacyBlended && activeP95 != null);
       var dsColor = !hasRsSamples ? 'var(--muted)' : (Number(activeP95) <= 40.0 ? 'var(--green)' : 'var(--red)');
-      var dsLabel = hasSoak ? 'Body-Edit Soak didSave P50 / P95' : 'Real .rs-Only didSave P50 / P95';
+      var dsLabel = hasSoak ? 'Body-Edit Soak didSave P50 / P95' : (isLegacyBlended ? 'Legacy Blended didSave P50 / P95' : 'Real .rs-Only didSave P50 / P95');
       var dsVal = hasRsSamples
         ? (activeP50 != null ? Number(activeP50).toFixed(1) : "N/A") + ' / ' + Number(activeP95).toFixed(1) + ' ms'
         : 'N/A';
       var dsSub = hasSoak
         ? (soakN + ' synthetic body edits &middot; real commits P95 ' + (hasReal ? Number(realP95).toFixed(1) + 'ms' : 'N/A'))
-        : (hasReal ? (realN + ' real commits &middot; target &lt;= 40ms') : '0 .rs-only commits (N/A) &middot; target &lt;= 40ms');
+        : (isLegacyBlended ? ('legacy blended (' + realN + ' real + ' + soakN + ' synthetic)') : (hasReal ? (realN + ' real commits &middot; target &lt;= 40ms') : '0 .rs-only commits (N/A) &middot; target &lt;= 40ms'));
       var consVal = gr.consistency_pct != null ? Number(gr.consistency_pct).toFixed(1) + '%' : 'N/A';
       var consColor = gr.consistency_pct == null ? 'var(--muted)' : (Number(gr.consistency_pct) >= 98.0 ? 'var(--green)' : 'var(--red)');
       var crashColor = (Number(gr.crashes || 0) === 0 && Number(gr.lsp_errors || 0) === 0) ? 'var(--green)' : 'var(--red)';

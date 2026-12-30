@@ -3234,16 +3234,15 @@ pub(super) fn run_safe_idle_workspace_orphan_gc(
     min_age_secs: u64,
 ) -> IdleGcReport {
     let mut report = IdleGcReport::default();
-    let Some(world) = rsym_index::open_verified_owned_workspace_world(world_path, Some(ws_root))
+    let Some((world, active_world_dir)) =
+        rsym_index::open_verified_owned_workspace_world(world_path, Some(ws_root))
     else {
-        // Fail closed: missing/unreadable/unowned/custom world must never prune shards!
+        // Fail closed: missing/unreadable/unowned/custom/symlinked world must never prune shards!
         return report;
     };
-    let Some(active_world_dir) = world_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-    else {
-        return report;
+    let is_real_dir = |p: &Path| {
+        fs::symlink_metadata(p)
+            .is_ok_and(|md| !md.file_type().is_symlink() && md.file_type().is_dir())
     };
     let now = std::time::SystemTime::now();
     let age_secs = |md: &fs::Metadata| -> u64 {
@@ -3267,10 +3266,16 @@ pub(super) fn run_safe_idle_workspace_orphan_gc(
     }
 
     // 1. Prune strictly unreferenced old `.ridx` and orphan `.tmp` files in `<active_world_dir>/shards/`.
+    //    Refuse if `shards/` itself is a symlink!
     let ws_shards_dir = active_world_dir.join("shards");
-    if let Ok(rd) = fs::read_dir(&ws_shards_dir) {
+    if is_real_dir(&ws_shards_dir)
+        && let Ok(rd) = fs::read_dir(&ws_shards_dir)
+    {
         for entry in rd.flatten() {
-            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+            {
                 continue;
             }
             let fname = entry.file_name();
@@ -3289,6 +3294,9 @@ pub(super) fn run_safe_idle_workspace_orphan_gc(
             let Ok(md) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            if md.file_type().is_symlink() || !md.file_type().is_file() {
+                continue;
+            }
             if age_secs(&md) < min_age_secs {
                 continue;
             }
@@ -3299,10 +3307,17 @@ pub(super) fn run_safe_idle_workspace_orphan_gc(
     }
 
     // 2. Prune strictly unheld, old `.lock` files in `<active_world_dir>/shards/.locks/`.
+    //    Refuse if `shards/` or `.locks/` is a symlink!
     let locks_dir = ws_shards_dir.join(".locks");
-    if let Ok(rd) = fs::read_dir(&locks_dir) {
+    if is_real_dir(&ws_shards_dir)
+        && is_real_dir(&locks_dir)
+        && let Ok(rd) = fs::read_dir(&locks_dir)
+    {
         for entry in rd.flatten() {
-            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+            {
                 continue;
             }
             let fname = entry.file_name();
@@ -3313,6 +3328,9 @@ pub(super) fn run_safe_idle_workspace_orphan_gc(
             let Ok(md) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            if md.file_type().is_symlink() || !md.file_type().is_file() {
+                continue;
+            }
             if age_secs(&md) < min_age_secs {
                 continue;
             }
@@ -3342,7 +3360,7 @@ pub(super) fn run_safe_idle_workspace_orphan_gc(
     // 3. Prune old orphan `degraded-*.ridx` files inside `<active_world_dir>/` (never touching
     //    `active_degraded`, `world.ridx`, or `world.*.snap.ridx`).
     let active_deg_canon = active_degraded.map(canonical_key_tolerant);
-    if let Ok(rd) = fs::read_dir(active_world_dir) {
+    if let Ok(rd) = fs::read_dir(&active_world_dir) {
         for entry in rd.flatten() {
             if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
                 continue;

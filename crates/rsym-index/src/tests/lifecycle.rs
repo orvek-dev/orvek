@@ -2105,4 +2105,48 @@ fn run_workspace_orphan_gc_refuses_custom_world_outside_rsym_compat_dir() {
     assert_eq!(rep6.ws_shards_bytes_freed, 12);
     assert!(rep6.protected_active_shards >= 1);
     assert!(!orphan_ridx.exists());
+
+    // Case 7 (Unix): Isomorphic symlinked `.rsym/f*-s*`, `.rsym`, `shards/`, and `.locks/`
+    // directories MUST ALL fail closed and NEVER delete files in symlink targets!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // 7a: `<ws2>/.rsym/f1-s1` symlinked to `<real_ws>/.rsym/f1-s1` (isomorphic target!)
+        let target_orphan = owned_shards.join("target_orphan.ridx");
+        fs::write(&target_orphan, b"target-orphan").unwrap();
+        let sym_ws = tmp.path().join("sym_ver_ws");
+        fs::create_dir_all(sym_ws.join(".rsym")).unwrap();
+        let sym_ver = sym_ws.join(".rsym").join(compat_dir_name());
+        symlink(owned_world.parent().unwrap(), &sym_ver).unwrap();
+        let sym_world = sym_ver.join("world.ridx");
+        let rep7a = run_workspace_orphan_gc(&sym_world, 0).expect("symlinked ver dir gc");
+        assert_eq!(rep7a, GcReport::default());
+        assert!(
+            target_orphan.is_file(),
+            "isomorphic symlinked .rsym/f*-s* MUST NEVER sweep target shards"
+        );
+        let _ = fs::remove_file(&target_orphan);
+
+        // 7b: `<real_ws>/.rsym/f1-s1/shards` replaced with symlink to external dir
+        let ext_shards = tmp.path().join("ext_shards");
+        let ext_locks = ext_shards.join(".locks");
+        fs::create_dir_all(&ext_locks).unwrap();
+        let ext_ridx = ext_shards.join("external.ridx");
+        let ext_lock = ext_locks.join("external.lock");
+        fs::write(&ext_ridx, b"ext").unwrap();
+        fs::write(&ext_lock, b"").unwrap();
+        let backup_shards = owned_world.parent().unwrap().join("shards_backup");
+        fs::rename(&owned_shards, &backup_shards).unwrap();
+        symlink(&ext_shards, &owned_shards).unwrap();
+        let rep7b = run_workspace_orphan_gc(&owned_world, 0).expect("symlinked shards dir gc");
+        assert_eq!(rep7b.ws_shards_removed, 0);
+        assert_eq!(rep7b.ws_locks_removed, 0);
+        assert!(
+            ext_ridx.is_file() && ext_lock.is_file(),
+            "symlinked shards/ or .locks/ directory MUST NEVER be swept"
+        );
+        let _ = fs::remove_file(&owned_shards);
+        let _ = fs::rename(&backup_shards, &owned_shards);
+    }
 }
