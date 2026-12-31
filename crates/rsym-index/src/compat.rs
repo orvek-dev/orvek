@@ -257,8 +257,20 @@ pub fn check_index_compatibility_with_shards_dir(
     shards_dir_override: Option<&Path>,
 ) -> IndexCompatibilityReport {
     // 1. Missing `world_path` (or broken pointer snapshot).
+    // On Windows pointer-snapshot publication (`publish_world_via_pointer`), a concurrent writer
+    // can rotate `world.ridx` from `snap_N` to `snap_{N+1}` and prune `snap_N` between our
+    // pointer read and `exists()` / header open. Re-check once so concurrent pointer rotation
+    // reports `ConcurrentWriteChurn` instead of false `Missing` or `CorruptHeader`, while a
+    // genuinely missing file or static broken pointer still returns `Missing`.
     let data_path = resolve_world_data_path(world_path);
     if !world_path.exists() || !data_path.exists() {
+        let retry_data = resolve_world_data_path(world_path);
+        if world_path.exists() && retry_data != data_path {
+            return IndexCompatibilityReport::new(
+                IndexCompatibility::Unverifiable(UnverifiableReason::ConcurrentWriteChurn),
+                "world.ridx pointer rotated concurrently during existence check",
+            );
+        }
         return IndexCompatibilityReport::new(
             IndexCompatibility::Missing,
             format!("index not found at {}", world_path.display()),
@@ -273,13 +285,21 @@ pub fn check_index_compatibility_with_shards_dir(
     // 2. Header-only inspection (does NOT fail on version mismatches).
     let hdr_info = match inspect_world_header(world_path) {
         Ok(info) => info,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return report.with_status(
-                IndexCompatibility::Missing,
-                format!("index not found at {}", world_path.display()),
-            );
-        }
         Err(e) => {
+            let retry_data = resolve_world_data_path(world_path);
+            let retry_sig = world_file_sig(world_path);
+            if retry_data != data_path || (cur_sig_opt.is_some() && retry_sig != cur_sig_opt) {
+                return report.with_status(
+                    IndexCompatibility::Unverifiable(UnverifiableReason::ConcurrentWriteChurn),
+                    "world.ridx changed concurrently during header inspection",
+                );
+            }
+            if e.kind() == io::ErrorKind::NotFound {
+                return report.with_status(
+                    IndexCompatibility::Missing,
+                    format!("index not found at {}", world_path.display()),
+                );
+            }
             return report.with_status(
                 IndexCompatibility::Incompatible(IncompatibleReason::CorruptHeader(e.to_string())),
                 format!("corrupt world.ridx header: {e}"),
@@ -320,6 +340,14 @@ pub fn check_index_compatibility_with_shards_dir(
     let world = match MmapWorld::open(world_path) {
         Ok(w) => w,
         Err(e) => {
+            let retry_data = resolve_world_data_path(world_path);
+            let retry_sig = world_file_sig(world_path);
+            if retry_data != data_path || (cur_sig_opt.is_some() && retry_sig != cur_sig_opt) {
+                return report.with_status(
+                    IndexCompatibility::Unverifiable(UnverifiableReason::ConcurrentWriteChurn),
+                    "world.ridx changed concurrently during open",
+                );
+            }
             return report.with_status(
                 IndexCompatibility::Incompatible(IncompatibleReason::CorruptHeader(e.to_string())),
                 format!("failed to open world.ridx: {e}"),
