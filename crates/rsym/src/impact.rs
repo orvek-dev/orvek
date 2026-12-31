@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use rsym_resolve::{
     GlobalDefId, IncomingCallsReport, NESTED_FN_LOCAL_DEF, NavEngine, OutlineNode, RefHit,
-    ResolutionConfidence, ResolvedDef, RunnableItem, RunnableKind, is_synthetic_local_def,
-    runnables_in_source,
+    ResolutionConfidence, ResolvedDef, RunnableItem, RunnableKind, SemanticDiffReport,
+    is_synthetic_local_def, runnables_in_source,
 };
 use rsym_store::{LineIndex, mem};
 use serde::Serialize;
@@ -1871,35 +1871,6 @@ pub fn build_diff_impact_agent_json(ctx: &AgentCtx<'_>, report: &DiffImpactRepor
         return initial;
     }
 
-    fn shrink_arr<F>(arr: &mut Vec<Value>, max_bytes: usize, render: F) -> Option<String>
-    where
-        F: Fn(&[Value]) -> String,
-    {
-        if arr.is_empty() {
-            return None;
-        }
-        let empty = render(&[]);
-        if empty.len() > max_bytes {
-            arr.clear();
-            return None;
-        }
-        let mut lo = 0usize;
-        let mut hi = arr.len() - 1;
-        let mut best = empty;
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let cand = render(&arr[..mid]);
-            if cand.len() <= max_bytes {
-                best = cand;
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        arr.truncate(lo);
-        Some(best)
-    }
-
     let reason_out = report
         .truncation_reason
         .as_deref()
@@ -2098,6 +2069,454 @@ pub fn print_diff_impact_text(report: &DiffImpactReport, elapsed_ms: f64) {
     };
     eprintln!(
         "(diff-impact{trunc_label} in {elapsed_ms:.2} ms | rss={:.2} MB, phys={:.2} MB)",
+        msnap.rss_mb(),
+        msnap.phys_mb()
+    );
+}
+
+fn shrink_arr<F>(arr: &mut Vec<Value>, max_bytes: usize, render: F) -> Option<String>
+where
+    F: Fn(&[Value]) -> String,
+{
+    if arr.is_empty() {
+        return None;
+    }
+    let empty = render(&[]);
+    if empty.len() > max_bytes {
+        arr.clear();
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = arr.len() - 1;
+    let mut best = empty;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand = render(&arr[..mid]);
+        if cand.len() <= max_bytes {
+            best = cand;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    arr.truncate(lo);
+    Some(best)
+}
+
+/// Compact single-line `--format agent` JSON serialization for dual-snapshot semantic diff
+/// (`rsym impact --between <BASE> <HEAD>`), strictly honoring `--max-bytes`.
+pub fn build_semantic_diff_agent_json(
+    max_bytes: usize,
+    stats: Option<&Value>,
+    base_fresh: bool,
+    head_fresh: bool,
+    extra_incomplete: &[String],
+    report: &SemanticDiffReport,
+) -> String {
+    let mut removed: Vec<Value> = report
+        .removed_defs
+        .iter()
+        .map(|d| {
+            let mut m = Map::new();
+            m.insert("path".to_owned(), json!(d.logical_path));
+            m.insert("kind".to_owned(), json!(d.kind));
+            m.insert("vis".to_owned(), json!(d.visibility));
+            m.insert("file".to_owned(), json!(d.base_file));
+            m.insert("line".to_owned(), json!(d.base_line));
+            if d.absent_from_head_index {
+                m.insert("absent_from_head_index".to_owned(), json!(true));
+            }
+            if d.file_deleted {
+                m.insert("file_deleted".to_owned(), json!(true));
+            }
+            if let Some(rc) = d.original_ref_count {
+                m.insert("orig_refs".to_owned(), json!(rc));
+            }
+            if !d.original_callers.is_empty() {
+                let cs: Vec<Value> = d
+                    .original_callers
+                    .iter()
+                    .map(|c| {
+                        if c.enclosing_fn.is_empty() {
+                            json!([c.file, c.line, c.col, c.context])
+                        } else {
+                            json!([c.file, c.line, c.col, c.context, c.enclosing_fn])
+                        }
+                    })
+                    .collect();
+                m.insert("orig_callers".to_owned(), Value::Array(cs));
+            }
+            if d.callers_truncated {
+                m.insert("callers_truncated".to_owned(), json!(true));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let mut added: Vec<Value> = report
+        .added_defs
+        .iter()
+        .map(|d| {
+            json!({
+                "path": d.logical_path,
+                "kind": d.kind,
+                "vis": d.visibility,
+                "file": d.head_file,
+                "line": d.head_line,
+            })
+        })
+        .collect();
+    let mut sig_changed: Vec<Value> = report
+        .signature_changed
+        .iter()
+        .map(|d| {
+            let mut m = Map::new();
+            m.insert("path".to_owned(), json!(d.logical_path));
+            m.insert("kind".to_owned(), json!(d.kind));
+            m.insert("base_vis".to_owned(), json!(d.base_visibility));
+            m.insert("head_vis".to_owned(), json!(d.head_visibility));
+            m.insert("base_sig".to_owned(), json!(d.base_signature));
+            m.insert("head_sig".to_owned(), json!(d.head_signature));
+            m.insert("file".to_owned(), json!(d.head_file));
+            m.insert("line".to_owned(), json!(d.head_line));
+            if let Some(rc) = d.head_ref_count {
+                m.insert("head_refs".to_owned(), json!(rc));
+            }
+            if !d.affected_files.is_empty() {
+                m.insert("affected_files".to_owned(), json!(d.affected_files));
+            }
+            if d.affected_files_truncated {
+                m.insert("affected_files_truncated".to_owned(), json!(true));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let mut impl_changes: Vec<Value> = report
+        .impl_changes
+        .iter()
+        .map(|ic| {
+            let mut m = Map::new();
+            m.insert("change".to_owned(), json!(ic.change));
+            m.insert("crate".to_owned(), json!(ic.crate_name));
+            m.insert("module".to_owned(), json!(ic.module_path));
+            if let Some(ref tr) = ic.trait_name {
+                m.insert("trait".to_owned(), json!(tr));
+            }
+            m.insert("self_type".to_owned(), json!(ic.self_type));
+            m.insert("sig".to_owned(), json!(ic.signature));
+            m.insert("file".to_owned(), json!(ic.file));
+            m.insert("line".to_owned(), json!(ic.line));
+            if ic.derived {
+                m.insert("derived".to_owned(), json!(true));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let mut rebound: Vec<Value> = report
+        .rebound_calls
+        .iter()
+        .map(|rc| {
+            json!({
+                "file": rc.file,
+                "line": rc.line,
+                "col": rc.col,
+                "ident": rc.ident,
+                "text_unchanged": rc.text_unchanged,
+                "base_target": rc.base_target,
+                "head_target": rc.head_target,
+                "reason": rc.reason,
+            })
+        })
+        .collect();
+    let mut ambiguous: Vec<Value> = report
+        .ambiguous_mappings
+        .iter()
+        .map(|a| {
+            json!({
+                "path": a.logical_path,
+                "kind": a.kind,
+                "base_count": a.base_count,
+                "head_count": a.head_count,
+            })
+        })
+        .collect();
+
+    let merged_incomplete = merge_incomplete(&report.incomplete, extra_incomplete);
+    let any_item_truncated = report.removed_defs.iter().any(|r| r.callers_truncated)
+        || report
+            .signature_changed
+            .iter()
+            .any(|s| s.affected_files_truncated);
+    let build = |rem: &[Value],
+                 add: &[Value],
+                 sig: &[Value],
+                 imps: &[Value],
+                 reb: &[Value],
+                 amb: &[Value],
+                 trunc: bool,
+                 reason: Option<&str>|
+     -> Value {
+        let is_complete = !trunc
+            && !any_item_truncated
+            && merged_incomplete.is_empty()
+            && base_fresh
+            && head_fresh;
+        let mut m = Map::new();
+        m.insert("v".to_owned(), json!(1));
+        m.insert("mode".to_owned(), json!("semantic_diff"));
+        m.insert("base_snapshot".to_owned(), json!(report.base_snapshot));
+        m.insert("head_snapshot".to_owned(), json!(report.head_snapshot));
+        m.insert("base_fresh".to_owned(), json!(base_fresh));
+        m.insert("head_fresh".to_owned(), json!(head_fresh));
+        m.insert("removed_defs".to_owned(), Value::Array(rem.to_vec()));
+        m.insert("added_defs".to_owned(), Value::Array(add.to_vec()));
+        m.insert("signature_changed".to_owned(), Value::Array(sig.to_vec()));
+        m.insert("impl_changes".to_owned(), Value::Array(imps.to_vec()));
+        m.insert("rebound_calls".to_owned(), Value::Array(reb.to_vec()));
+        if !amb.is_empty() {
+            m.insert("ambiguous_mappings".to_owned(), Value::Array(amb.to_vec()));
+        }
+        m.insert("complete".to_owned(), json!(is_complete));
+        m.insert("truncated".to_owned(), json!(trunc));
+        if let Some(r) = reason {
+            m.insert("truncation_reason".to_owned(), json!(r));
+        }
+        m.insert("incomplete".to_owned(), json!(merged_incomplete));
+        if let Some(st) = stats {
+            m.insert("stats".to_owned(), st.clone());
+        }
+        Value::Object(m)
+    };
+
+    let full = serde_json::to_string(&build(
+        &removed,
+        &added,
+        &sig_changed,
+        &impl_changes,
+        &rebound,
+        &ambiguous,
+        report.truncated,
+        report.truncation_reason.as_deref(),
+    ))
+    .unwrap_or_default();
+    if max_bytes == 0 || full.len() <= max_bytes {
+        return full;
+    }
+
+    let reason_out = report
+        .truncation_reason
+        .as_deref()
+        .unwrap_or("output_max_bytes");
+    // Trim lowest-priority sections first so rebound_calls & removed_defs stay visible longest.
+    if let Some(s) = shrink_arr(&mut ambiguous, max_bytes, |a| {
+        serde_json::to_string(&build(
+            &removed,
+            &added,
+            &sig_changed,
+            &impl_changes,
+            &rebound,
+            a,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut added, max_bytes, |ad| {
+        serde_json::to_string(&build(
+            &removed,
+            ad,
+            &sig_changed,
+            &impl_changes,
+            &rebound,
+            &ambiguous,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut impl_changes, max_bytes, |ic| {
+        serde_json::to_string(&build(
+            &removed,
+            &added,
+            &sig_changed,
+            ic,
+            &rebound,
+            &ambiguous,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut sig_changed, max_bytes, |sc| {
+        serde_json::to_string(&build(
+            &removed,
+            &added,
+            sc,
+            &impl_changes,
+            &rebound,
+            &ambiguous,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut removed, max_bytes, |rm| {
+        serde_json::to_string(&build(
+            rm,
+            &added,
+            &sig_changed,
+            &impl_changes,
+            &rebound,
+            &ambiguous,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    if let Some(s) = shrink_arr(&mut rebound, max_bytes, |rb| {
+        serde_json::to_string(&build(
+            &removed,
+            &added,
+            &sig_changed,
+            &impl_changes,
+            rb,
+            &ambiguous,
+            true,
+            Some(reason_out),
+        ))
+        .unwrap_or_default()
+    }) {
+        return s;
+    }
+    enforce_max_bytes(
+        build(&[], &[], &[], &[], &[], &[], true, Some(reason_out)),
+        max_bytes,
+    )
+}
+
+#[cold]
+pub fn print_semantic_diff_text(
+    report: &SemanticDiffReport,
+    base_fresh: bool,
+    head_fresh: bool,
+    extra_incomplete: &[String],
+    elapsed_ms: f64,
+) {
+    println!(
+        "Semantic diff ({} [fresh={}] -> {} [fresh={}]):",
+        report.base_snapshot, base_fresh, report.head_snapshot, head_fresh
+    );
+    println!("  Removed definitions ({}):", report.removed_defs.len());
+    for d in &report.removed_defs {
+        let del = if d.file_deleted {
+            " [file deleted]"
+        } else if d.absent_from_head_index {
+            " [absent from head index]"
+        } else {
+            ""
+        };
+        let refs_str = d
+            .original_ref_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".to_owned());
+        println!(
+            "    - [{} {}] {}  {}:{}{}  (orig_refs={}{})",
+            d.visibility,
+            d.kind,
+            d.logical_path,
+            d.base_file,
+            d.base_line,
+            del,
+            refs_str,
+            if d.callers_truncated {
+                ", truncated"
+            } else {
+                ""
+            }
+        );
+        for c in d.original_callers.iter().take(5) {
+            let fn_ctx = if c.enclosing_fn.is_empty() {
+                String::new()
+            } else {
+                format!(" (in fn {})", c.enclosing_fn)
+            };
+            println!(
+                "        orig ref: {}:{}:{} [{}]{}",
+                c.file, c.line, c.col, c.context, fn_ctx
+            );
+        }
+    }
+    println!("  Added definitions ({}):", report.added_defs.len());
+    for d in &report.added_defs {
+        println!(
+            "    + [{} {}] {}  {}:{}",
+            d.visibility, d.kind, d.logical_path, d.head_file, d.head_line
+        );
+    }
+    println!(
+        "  Signature / visibility changes ({}):",
+        report.signature_changed.len()
+    );
+    for d in &report.signature_changed {
+        let refs_str = d
+            .head_ref_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".to_owned());
+        println!(
+            "    ~ [{}] {}  {}:{}  (head_refs={})",
+            d.kind, d.logical_path, d.head_file, d.head_line, refs_str
+        );
+        println!("        base ({}): {}", d.base_visibility, d.base_signature);
+        println!("        head ({}): {}", d.head_visibility, d.head_signature);
+    }
+    println!("  Impl changes ({}):", report.impl_changes.len());
+    for ic in &report.impl_changes {
+        let sym = if ic.change == "added" { "+" } else { "-" };
+        println!("    {sym} {}  {}:{}", ic.signature, ic.file, ic.line);
+    }
+    println!("  Rebound call sites ({}):", report.rebound_calls.len());
+    for rc in &report.rebound_calls {
+        println!(
+            "    ! {}:{}:{} `{}` [{}]: {} -> {}",
+            rc.file, rc.line, rc.col, rc.ident, rc.reason, rc.base_target, rc.head_target
+        );
+    }
+    if !report.ambiguous_mappings.is_empty() {
+        println!(
+            "  Ambiguous logical mappings ({}):",
+            report.ambiguous_mappings.len()
+        );
+        for a in &report.ambiguous_mappings {
+            println!(
+                "    ? [{}] {} (base={}, head={})",
+                a.kind, a.logical_path, a.base_count, a.head_count
+            );
+        }
+    }
+    let merged_inc = merge_incomplete(&report.incomplete, extra_incomplete);
+    if !merged_inc.is_empty() {
+        println!("  Incomplete: {}", merged_inc.join(", "));
+    }
+    let msnap = mem::snapshot();
+    let trunc_label = if report.truncated {
+        match report.truncation_reason.as_deref() {
+            Some(r) => format!(" (truncated: {r})"),
+            None => " (truncated)".to_owned(),
+        }
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "(semantic-diff{trunc_label} in {elapsed_ms:.2} ms | rss={:.2} MB, phys={:.2} MB)",
         msnap.rss_mb(),
         msnap.phys_mb()
     );

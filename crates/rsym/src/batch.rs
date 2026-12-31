@@ -18,7 +18,7 @@ use crate::agent::{
     AgentCtx, EXIT_IO_ERROR, EXIT_USAGE, FreshMode, MIN_AGENT_MAX_BYTES, OutputFormat, TargetSpec,
     attach_req_id, attach_snapshot_changed, build_calls_in_agent_json, build_calls_out_agent_json,
     build_def_agent_json, build_error_agent_json, build_impls_agent_json, build_outline_agent_json,
-    build_refs_agent_json, build_stale_json_with_reason, build_symbols_agent_json,
+    build_refs_agent_json_opts, build_stale_json_with_reason, build_symbols_agent_json,
     build_unresolved_json, mark_agent_json_missing_shard, parse_target_spec,
 };
 use crate::impact::{
@@ -47,6 +47,7 @@ enum BatchOp {
         target: String,
         kind: Option<String>,
         limit: usize,
+        explain: bool,
     },
     Impls {
         target: String,
@@ -160,6 +161,34 @@ fn execute_batch_req(
         );
     }
 
+    let mut prev_snapshot_on_change: Option<String> = None;
+    // Revalidate source freshness before auditable `refs --explain` requests so edits made
+    // between batch lines can never produce a stale `safe_to_assume_unused: true` verdict.
+    if matches!(req.op, BatchOp::Refs { explain: true, .. })
+        && let Some((reason_code, detail)) = opened.revalidate_freshness()
+    {
+        if fresh_mode == FreshMode::Check {
+            return attach_req_id(
+                build_stale_json_with_reason(snap, snap, &detail, &reason_code, req.max_bytes),
+                req.id.as_ref(),
+                req.max_bytes,
+            );
+        }
+        if fresh_mode == FreshMode::Auto {
+            let prev_snap = snap.clone();
+            let prev_sig = opened.world_sig;
+            if opened.try_repair_once() {
+                let new_snap = opened.engine.snapshot_id();
+                let new_sig = opened.world_sig;
+                if new_snap != prev_snap || new_sig != prev_sig {
+                    prev_snapshot_on_change = Some(prev_snap);
+                }
+                *snap = new_snap;
+                *ws_root = opened.engine.workspace_root().to_owned();
+            }
+        }
+    }
+
     opened.engine.reset_missing_shard_count();
     let mut res = execute_batch_op(
         &opened.engine,
@@ -172,7 +201,6 @@ fn execute_batch_req(
         t0,
     );
     let mut saw_missing_shard = opened.engine.missing_shard_count() > 0;
-    let mut prev_snapshot_on_change: Option<String> = None;
     if saw_missing_shard {
         if fresh_mode == FreshMode::Check {
             opened.mark_missing_shard();
@@ -304,13 +332,14 @@ fn execute_batch_op(
             target,
             kind,
             limit,
+            explain,
         } => {
             validate_refs_kind(kind.as_deref()).map_err(|e| (EXIT_USAGE, e))?;
             let spec = normalize_spec_path(
                 parse_target_spec(target).map_err(|e| (EXIT_USAGE, e))?,
                 ws_root,
             );
-            let report = match exec_refs(engine, &spec, kind.as_deref(), *limit, false)
+            let report = match exec_refs(engine, &spec, kind.as_deref(), *limit, false, *explain)
                 .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?
             {
                 RefsQueryOutcome::Report(r) => r,
@@ -334,7 +363,14 @@ fn execute_batch_op(
                 "unresolved"
             };
             let ctx = make_ctx();
-            Ok(build_refs_agent_json(&ctx, res_str, &report, &report.hits))
+            Ok(build_refs_agent_json_opts(
+                &ctx,
+                res_str,
+                &report,
+                &report.hits,
+                kind.is_some(),
+                *explain,
+            ))
         }
 
         BatchOp::Impls {
@@ -620,10 +656,12 @@ fn parse_json_object_req(
                 get_str("target").ok_or_else(|| err("`refs` requires `target`".to_owned()))?;
             let kind = get_str("kind");
             let limit = get_usize("limit")?.unwrap_or(20);
+            let explain = get_bool("explain");
             BatchOp::Refs {
                 target,
                 kind,
                 limit,
+                explain,
             }
         }
         "impls" => {
@@ -888,6 +926,7 @@ fn parse_cli_tokens(
     let mut blanket = false;
     let mut all_crates = false;
     let mut pub_only = false;
+    let mut explain = false;
     let mut kind: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut depth: Option<usize> = None;
@@ -907,6 +946,7 @@ fn parse_cli_tokens(
             "--blanket" => blanket = true,
             "--all-crates" => all_crates = true,
             "--pub-only" => pub_only = true,
+            "--explain" => explain = true,
             "--kind" => {
                 let v = rest
                     .get(i + 1)
@@ -1084,6 +1124,7 @@ fn parse_cli_tokens(
                 target: pos.remove(0),
                 kind,
                 limit: limit.unwrap_or(20),
+                explain,
             }
         }
         "impls" => {

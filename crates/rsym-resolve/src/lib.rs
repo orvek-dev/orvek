@@ -11,6 +11,7 @@ pub mod overlay;
 mod refs;
 pub mod rename;
 pub mod resolver;
+pub mod semantic_diff;
 mod sig;
 pub mod stats;
 pub(crate) mod std_tables;
@@ -49,6 +50,11 @@ pub use refs::{
 pub use rename::{WorkspaceRenameEdit, WorkspaceRenameOutcome};
 pub use resolver::{FstKindHint, Resolver};
 pub use rsym_parser::{Edition, release_thread_scratch as release_parser_scratch};
+pub use semantic_diff::{
+    AddedDef, AmbiguousDefMapping, ImplChange, LogicalDefKey, ReboundCall, RemovedDef,
+    SemanticDiffOptions, SemanticDiffRef, SemanticDiffReport, SignatureChange,
+    compute_semantic_diff,
+};
 pub use sig::TypeExpr;
 pub use stats::{
     AnalysisStatsOptions, AnalysisStatsReport, CallCoverage, CrateStatsSummary,
@@ -63,6 +69,6 @@ pub use types::{
     CompletionTextEdit, DeepRetryStats, DocumentHighlightHit, GlobalDefId, HoverInfo, ImplFilter,
     ImplInfo, IncomingCall, IncomingCallsReport, InlayHintInfo, Location, NESTED_FN_LOCAL_DEF,
     OutgoingCall, OutgoingCallsReport, OutlineNode, PositionTargetResolution, RefHit, RefsReport,
-    ResolutionConfidence, ResolvedDef, SignatureHelpInfo, SignatureParamInfo, SymbolHit,
-    WorldStats, is_synthetic_local_def,
+    ResolutionConfidence, ResolvedDef, SearchEvidence, SignatureHelpInfo, SignatureParamInfo,
+    SymbolHit, UnverifiedSite, WorldStats, is_synthetic_local_def,
 };

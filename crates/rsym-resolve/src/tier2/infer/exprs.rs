@@ -946,6 +946,48 @@ impl<'a, 'r> FnInferCtx<'a, 'r> {
     }
 
     pub(in crate::tier2) fn infer_let_stmt(&mut self, nid: u32) {
+        // Respect active `#[cfg(...)]` attributes on `let` statements so `def`/`hover` agree
+        // with `refs` (never letting an inactive `#[cfg(not(unix))] let x = ...;` shadow an
+        // active `#[cfg(unix)] let x = ...;`), while still allowing inference when the cursor
+        // itself sits inside that inactive statement.
+        let n = &self.tree.nodes[nid as usize];
+        let cursor_inside = self.active_range.is_some_and(|(lo, hi)| {
+            n.byte_start != u32::MAX && lo == hi && lo >= n.byte_start && lo <= n.byte_end
+        });
+        if !cursor_inside {
+            let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+            let resolver = self.session.resolver;
+            let crate_id = self.crate_id;
+            let eval_cfg = |expr: &str| -> bool {
+                let trimmed = expr.trim();
+                if trimmed.is_empty() {
+                    return true;
+                }
+                if let Some(active) = resolver.eval_world_cfg(crate_id, trimmed) {
+                    return active;
+                }
+                if let Some(shard) = resolver.cache().get_shard(crate_id) {
+                    let view = shard.view();
+                    let world = resolver.cache().world();
+                    for cid in 1..view.cfgs().len() {
+                        let cid16 = cid as u16;
+                        let shard_expr = view.cfg_expr(cid16);
+                        if shard_expr == trimmed
+                            || rsym_cfg::cfg_strs_equivalent(shard_expr, trimmed)
+                        {
+                            return world.is_cfg_active(crate_id, cid16);
+                        }
+                    }
+                }
+                fallback_cfg.eval_str(trimmed)
+            };
+            let (cfgs, _) =
+                crate::locals::extract_node_cfg_exprs(self.tree, self.src, nid, Some(&eval_cfg));
+            if cfgs.iter().any(|expr| !eval_cfg(expr)) {
+                return;
+            }
+        }
+
         let mut pat = None;
         let mut ann_ty = None;
         let mut rhs = None;

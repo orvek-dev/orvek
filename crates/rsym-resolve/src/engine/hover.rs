@@ -588,8 +588,17 @@ impl NavEngine {
             // Hover on implicit format string argument (`format_args!("{aaaaa}")`, `foo!(r"{aaaaa}")`).
             if let Some((fmt_ident, fmt_span)) =
                 crate::cursor::extract_format_arg_ident_any_macro_at(&tree, src, byte_offset)
-                && let Some(local) = resolve_local_name_in_tree(&tree, src, byte_offset, &fmt_ident)
-                && let Some(lt2) = self.analyze_fn_at_cursor(
+            {
+                let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+                let cfg_eval =
+                    |expr: &str| self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg);
+                if let Some(local) = resolve_local_name_in_tree_with_cfg(
+                    &tree,
+                    src,
+                    byte_offset,
+                    &fmt_ident,
+                    Some(&cfg_eval),
+                ) && let Some(lt2) = self.analyze_fn_at_cursor(
                     &tree,
                     crate_id,
                     file_id,
@@ -597,29 +606,29 @@ impl NavEngine {
                     byte_offset,
                     local.decl_start,
                     overlay,
-                )
-                && let Some((ref name, ref ty, decl_start, decl_len)) = lt2.cursor_local
-            {
-                let disp = ty.display_string();
-                let mut def = self.format_local_def(
-                    crate_id,
-                    resolved_path,
-                    src,
-                    name,
-                    decl_start,
-                    decl_len,
-                    Some(&disp),
-                );
-                if name == "self" || is_param_binding_decl(&tree, decl_start) {
-                    def.signature = format!("{name}: {disp}");
+                ) && let Some((ref name, ref ty, decl_start, decl_len)) = lt2.cursor_local
+                {
+                    let disp = ty.display_string();
+                    let mut def = self.format_local_def(
+                        crate_id,
+                        resolved_path,
+                        src,
+                        name,
+                        decl_start,
+                        decl_len,
+                        Some(&disp),
+                    );
+                    if name == "self" || is_param_binding_decl(&tree, decl_start) {
+                        def.signature = format!("{name}: {disp}");
+                    }
+                    return Ok(Some(HoverInfo {
+                        def,
+                        doc: None,
+                        container: None,
+                        instantiated_type: Some(disp),
+                        span: Some(fmt_span),
+                    }));
                 }
-                return Ok(Some(HoverInfo {
-                    def,
-                    doc: None,
-                    container: None,
-                    instantiated_type: Some(disp),
-                    span: Some(fmt_span),
-                }));
             }
             // Lifetimes (`'lifetime`), keywords (`return`, `move`, `fn`), inert attributes (`#[doc]`),
             // lints, literals (`"..."`, `b"..."`, `c"..."`, `1.0`, `42`), and `_` placeholders.

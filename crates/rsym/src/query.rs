@@ -190,26 +190,38 @@ pub enum RefsQueryOutcome {
     NonUnique(ResolvedTarget),
 }
 
-/// Shared `refs` execution with pre-filter limit handling and `--kind` filtering.
+/// Shared `refs` execution with pre-filter limit handling, `--kind` filtering, and optional
+/// structured [`rsym_resolve::SearchEvidence`] collection (`explain = true`).
 pub fn exec_refs(
     engine: &NavEngine,
     spec: &TargetSpec,
     kind: Option<&str>,
     eff_limit: usize,
     include_snippets: bool,
+    explain: bool,
 ) -> io::Result<RefsQueryOutcome> {
     let search_limit = if kind.is_some() { 0 } else { eff_limit };
     let mut report = match spec {
-        TargetSpec::Position { file, line, col } => {
-            engine.find_refs_opts(file, *line, *col, search_limit, include_snippets)?
-        }
+        TargetSpec::Position { file, line, col } => engine.find_refs_opts_explain(
+            file,
+            *line,
+            *col,
+            search_limit,
+            include_snippets,
+            explain,
+        )?,
         _ => match resolve_target(engine, spec)? {
             ResolvedTarget::Unique { def, .. } => {
                 let gid = GlobalDefId {
                     crate_id: def.crate_id,
                     local_def: def.local_def,
                 };
-                engine.find_refs_for_def_opts(gid, search_limit, include_snippets)?
+                engine.find_refs_for_def_opts_explain(
+                    gid,
+                    search_limit,
+                    include_snippets,
+                    explain,
+                )?
             }
             other => return Ok(RefsQueryOutcome::NonUnique(other)),
         },

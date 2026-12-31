@@ -36,6 +36,7 @@ pub use crate::cache_gc::{
 pub use crate::compat::{
     IncompatibleReason, IncompleteReason, IndexCompatibility, IndexCompatibilityReport,
     StaleReason, UnverifiableReason, check_index_compatibility,
+    check_index_compatibility_with_shards_dir,
 };
 pub use crate::config_state::{
     CONFIG_STATE_VERSION, ConfigIntentSource, EffectiveIndexConfig, WorkspaceConfigState,

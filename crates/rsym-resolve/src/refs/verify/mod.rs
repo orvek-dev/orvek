@@ -2111,6 +2111,120 @@ impl NavEngine {
         ReceiverVerify::Unresolved
     }
 
+    /// 3-valued companion to [`Self::qualifier_matches_self_type`] distinguishing a proven
+    /// mismatch (resolved to a different concrete type or provably foreign crate) from an
+    /// unresolvable local alias (e.g. `type A = S; A::make()`).
+    pub(super) fn qualifier_matches_self_type_verdict(
+        &self,
+        site: VerifySite<'_>,
+        path: (&[&str], bool),
+        expected: (Option<GlobalDefId>, &str, u16),
+    ) -> ReceiverVerify {
+        if self.qualifier_matches_self_type(site, path, expected) {
+            return ReceiverVerify::Matched;
+        }
+        let VerifySite {
+            crate_id,
+            file_id,
+            byte_off,
+            overlay,
+            ..
+        } = site;
+        let (segs, is_global) = path;
+        let (_, _, target_crate) = expected;
+        if segs.len() == 1 && !is_global && segs[0] == "Self" {
+            // Check whether enclosing impl self type is unresolvable (e.g. local alias or
+            // opaque/unexpanded alias chain) before classifying as a proven mismatch.
+            if let Some((from_mod, inline_path, Some(enc_def))) =
+                self.scope_context_at(crate_id, file_id, byte_off, overlay)
+                && let Some(einfo) = self.resolver.def_info(
+                    GlobalDefId {
+                        crate_id,
+                        local_def: enc_def,
+                    },
+                    overlay,
+                )
+                && einfo.kind == DefKind::Impl
+            {
+                let hdr = parse_impl_header(&einfo.signature);
+                if let Some((impl_segs, impl_global)) =
+                    extract_head_path_from_type_str(&hdr.self_type_display)
+                {
+                    let res = self.resolver.resolve_path_with_overlay(
+                        crate_id,
+                        from_mod,
+                        &inline_path,
+                        None,
+                        &impl_segs,
+                        impl_global,
+                        0,
+                        overlay,
+                    );
+                    if res.is_empty() {
+                        return ReceiverVerify::Unresolved;
+                    }
+                    let mut saw_unexpanded_alias = false;
+                    for td in res {
+                        let concrete = self.resolver.unwrap_type_alias_with_overlay(td, 0, overlay);
+                        if self.self_type_def_matches(
+                            concrete, expected.0, expected.1, expected.2, overlay,
+                        ) {
+                            return ReceiverVerify::Matched;
+                        }
+                        if self.resolver.def_kind(concrete, overlay) == Some(DefKind::TypeAlias) {
+                            saw_unexpanded_alias = true;
+                        }
+                    }
+                    return if saw_unexpanded_alias {
+                        ReceiverVerify::Unresolved
+                    } else {
+                        ReceiverVerify::Mismatched
+                    };
+                }
+            }
+            return ReceiverVerify::Unresolved;
+        }
+        let Some((from_mod, inline_path, enclosing_item)) =
+            self.scope_context_at(crate_id, file_id, byte_off, overlay)
+        else {
+            return ReceiverVerify::Unresolved;
+        };
+        let resolved_types = self.resolver.resolve_path_with_overlay(
+            crate_id,
+            from_mod,
+            &inline_path,
+            enclosing_item,
+            segs,
+            is_global,
+            0,
+            overlay,
+        );
+        if resolved_types.is_empty() {
+            if self.path_is_provably_other_crate(
+                VerifyScope {
+                    crate_id,
+                    from_mod,
+                    inline_path: &inline_path,
+                    enclosing_item: None,
+                    overlay,
+                },
+                segs,
+                is_global,
+                target_crate,
+            ) {
+                return ReceiverVerify::Mismatched;
+            }
+            return ReceiverVerify::Unresolved;
+        }
+        for td in resolved_types {
+            let concrete = self.resolver.unwrap_type_alias_with_overlay(td, 0, overlay);
+            if self.resolver.def_kind(concrete, overlay) == Some(DefKind::TypeAlias) {
+                return ReceiverVerify::Unresolved;
+            }
+        }
+        ReceiverVerify::Mismatched
+    }
+
     pub(super) fn qualifier_matches_self_type(
         &self,
         site: VerifySite<'_>,
@@ -2127,9 +2241,10 @@ impl NavEngine {
         let (segs, is_global) = path;
         let (target_ty_opt, expected_qual, target_crate) = expected;
         if segs.len() == 1 && !is_global && segs[0] == "Self" {
-            // Verify enclosing impl's self type matches `expected_qual` (falling back to lexical
-            // header scan for inactive `#[cfg]` / macro-wrapped impl blocks like `named_pipe.rs`).
-            if let Some((_, _, Some(enc_def))) =
+            // Verify enclosing impl's self type matches `expected_qual` (unwrapping type aliases
+            // like `type A = S; impl A { Self::make() }`, and falling back to lexical header scan
+            // for inactive `#[cfg]` / macro-wrapped impl blocks like `named_pipe.rs`).
+            if let Some((from_mod, inline_path, Some(enc_def))) =
                 self.scope_context_at(crate_id, file_id, byte_off, overlay)
                 && let Some(einfo) = self.resolver.def_info(
                     GlobalDefId {
@@ -2141,7 +2256,36 @@ impl NavEngine {
                 && einfo.kind == DefKind::Impl
             {
                 let hdr = parse_impl_header(&einfo.signature);
-                return hdr.self_type_head.is_empty() || hdr.self_type_head == expected_qual;
+                if hdr.self_type_head.is_empty() || hdr.self_type_head == expected_qual {
+                    return true;
+                }
+                if let Some((impl_segs, impl_global)) =
+                    extract_head_path_from_type_str(&hdr.self_type_display)
+                {
+                    let res = self.resolver.resolve_path_with_overlay(
+                        crate_id,
+                        from_mod,
+                        &inline_path,
+                        None,
+                        &impl_segs,
+                        impl_global,
+                        0,
+                        overlay,
+                    );
+                    for td in res {
+                        let concrete = self.resolver.unwrap_type_alias_with_overlay(td, 0, overlay);
+                        if self.self_type_def_matches(
+                            concrete,
+                            target_ty_opt,
+                            expected_qual,
+                            target_crate,
+                            overlay,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
             }
             if let Some((is_impl, hdr_str)) =
                 find_enclosing_impl_or_trait_header_in_src(src, byte_off as usize)

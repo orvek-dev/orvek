@@ -1338,6 +1338,209 @@ def sample_goto_def_sites(
     return combined[:n_samples]
 
 
+def sample_zero_ref_controls(
+    gt: RepoGroundTruth,
+    n_samples: int,
+    seed: int,
+    include_examples: bool = False,
+) -> list[tuple[str, ResolvedOcc, str]]:
+    """Deterministic sampling of workspace definitions with ZERO in-scope SCIP references
+    (including expanded trait-impl definitions and calls).
+
+    Used as negative controls for auditable references (`rsym refs --explain`) to measure
+    `safe_to_assume_unused` answerability and unnecessary-refusal rates.
+    """
+    rng = make_repo_rng(seed, gt.repo_name, "zero_ref_controls")
+    impl_by_full_trait, impl_by_trait_member_sym, _ = _build_trait_impl_members_lookup(gt)
+    candidates: list[tuple[str, ResolvedOcc, str]] = []
+    for sym in sorted(gt.defs_by_symbol.keys()):
+        defs = gt.defs_by_symbol[sym]
+        if len(defs) != 1:
+            continue
+        d = defs[0]
+        if d.token_text in SKIP_QUERY_KEYWORDS:
+            continue
+        if not include_examples and is_non_indexed_target_relpath(d.rel_path):
+            continue
+        refs = gt.refs_by_symbol.get(sym, [])
+        def_exact = (d.realpath, d.line_0, d.byte_col_0)
+        in_scope_refs = [
+            r
+            for r in refs
+            if (r.realpath, r.line_0, r.byte_col_0) != def_exact
+            and (include_examples or not is_non_indexed_target_relpath(r.rel_path))
+        ]
+        if in_scope_refs:
+            continue
+        impl_defs, impl_defs_idx, impl_calls, impl_calls_idx = _trait_impl_sites_for_symbol(
+            sym, gt, impl_by_full_trait, impl_by_trait_member_sym
+        )
+        expanded_sites = (impl_defs | impl_calls) if include_examples else (impl_defs_idx | impl_calls_idx)
+        expanded_sites = {s for s in expanded_sites if s != (d.realpath, d.line_0)}
+        if expanded_sites:
+            continue
+        kind = infer_symbol_kind_from_scip(sym, gt.sym_info.get(sym))
+        candidates.append((sym, d, kind))
+    rng.shuffle(candidates)
+    return candidates[:n_samples]
+
+
+def run_zero_ref_controls_bench(
+    gt: RepoGroundTruth,
+    samples: list[tuple[str, ResolvedOcc, str]],
+    world_path: str,
+    rsym_bin: str,
+    used_samples: list[tuple[str, ResolvedOcc, list[ResolvedOcc], str]] | None = None,
+) -> dict[str, Any]:
+    """Audit `rsym --format agent refs --explain` on zero-reference negative controls AND
+    known-used positive controls (tracking `false_safe_unused_count`, which must be 0)."""
+    env = toolchain_env()
+    confirmed_safe = 0
+    refused = 0
+    unexpected_hits = 0
+    blocker_counts: dict[str, int] = defaultdict(int)
+    latencies: list[float] = []
+    sample_refusals: list[dict[str, Any]] = []
+
+    for _sym, def_occ, kind in samples:
+        pos = f"{def_occ.realpath}:{def_occ.line_0 + 1}:{def_occ.byte_col_0 + 1}"
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            [
+                rsym_bin,
+                "--world",
+                world_path,
+                "--format",
+                "agent",
+                "--fresh",
+                "allow",
+                "--max-bytes",
+                "0",
+                "refs",
+                pos,
+                "--limit",
+                "0",
+                "--explain",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+        try:
+            obj = json.loads(proc.stdout.strip())
+        except json.JSONDecodeError:
+            refused += 1
+            blocker_counts["json_error"] += 1
+            continue
+        if "safe_to_assume_unused" not in obj:
+            refused += 1
+            res_tag = obj.get("resolution") or ("error" if "error" in obj else "missing_verdict")
+            blocker_counts[f"non_unique:{res_tag}"] += 1
+            continue
+        hits_n = sum(len(grp[1]) for grp in obj.get("files", []))
+        if hits_n > 0:
+            unexpected_hits += 1
+        blockers = list(obj.get("audit_blockers", []))
+        if obj.get("safe_to_assume_unused") is True and hits_n == 0:
+            confirmed_safe += 1
+        else:
+            refused += 1
+            eff_blockers = blockers if blockers else ["unknown_refusal"]
+            for b in eff_blockers:
+                blocker_counts[b] += 1
+            if len(sample_refusals) < 15:
+                sample_refusals.append(
+                    {
+                        "file": def_occ.rel_path,
+                        "line": def_occ.line_0 + 1,
+                        "token": def_occ.token_text,
+                        "kind": kind,
+                        "hits": hits_n,
+                        "blockers": eff_blockers,
+                        "coverage": obj.get("coverage"),
+                    }
+                )
+
+    # Also audit known-used positive controls to catch the most dangerous failure mode:
+    # `safe_to_assume_unused: true` on a symbol that actually has references!
+    used_checked = 0
+    used_errored = 0
+    false_safe_unused = 0
+    false_safe_samples: list[dict[str, Any]] = []
+    for _sym, def_occ, _refs, kind in (used_samples or []):
+        pos = f"{def_occ.realpath}:{def_occ.line_0 + 1}:{def_occ.byte_col_0 + 1}"
+        proc = subprocess.run(
+            [
+                rsym_bin,
+                "--world",
+                world_path,
+                "--format",
+                "agent",
+                "--fresh",
+                "allow",
+                "--max-bytes",
+                "0",
+                "refs",
+                pos,
+                "--limit",
+                "0",
+                "--explain",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            used_errored += 1
+            continue
+        try:
+            obj = json.loads(proc.stdout.strip())
+        except json.JSONDecodeError:
+            used_errored += 1
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("safe_to_assume_unused"), bool):
+            used_errored += 1
+            continue
+        used_checked += 1
+        if obj["safe_to_assume_unused"] is True:
+            false_safe_unused += 1
+            if len(false_safe_samples) < 15:
+                false_safe_samples.append(
+                    {
+                        "file": def_occ.rel_path,
+                        "line": def_occ.line_0 + 1,
+                        "token": def_occ.token_text,
+                        "kind": kind,
+                        "coverage": obj.get("coverage"),
+                    }
+                )
+
+    latencies.sort()
+    n = len(samples)
+    return {
+        "total_sampled": n,
+        "confirmed_safe_unused": confirmed_safe,
+        "answerable_rate": round(confirmed_safe / n, 6) if n else 0.0,
+        "refused_unused": refused,
+        "unexpected_hits_count": unexpected_hits,
+        "blocker_counts": dict(sorted(blocker_counts.items())),
+        "latency_ms": {
+            "p50": round(latencies[len(latencies) // 2], 2) if latencies else 0.0,
+            "p95": round(latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))], 2)
+            if latencies
+            else 0.0,
+        },
+        "sample_refusals": sample_refusals,
+        "used_controls_checked": used_checked,
+        "used_controls_errored": used_errored,
+        "false_safe_unused_count": false_safe_unused,
+        "false_safe_samples": false_safe_samples,
+    }
+
+
 def sample_find_refs_symbols(
     gt: RepoGroundTruth,
     n_samples: int,
@@ -2737,6 +2940,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lsp-bin", default=DEFAULT_LSP_BIN)
     ap.add_argument("--def-samples", type=int, default=500)
     ap.add_argument("--ref-samples", type=int, default=100)
+    ap.add_argument(
+        "--zero-ref-controls",
+        type=int,
+        default=0,
+        help="Optional number of zero-reference negative controls per repo to audit `refs --explain`",
+    )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--generate-scip", action="store_true", help="Generate missing .scip files via rust-analyzer scip")
     ap.add_argument("--no-refresh-stale", action="store_true", help="Fail instead of auto-regenerating stale .scip files")
@@ -3056,6 +3265,25 @@ def main() -> int:
         if ref_samples:
             print(f"  Running Find-Refs ({len(ref_samples)} sampled symbols) via rsym refs...", flush=True)
         ref_res = run_find_refs_bench(gt, ref_samples, world_path, args.rsym_bin)
+        zero_ref_res: dict[str, Any] = {"total_sampled": 0}
+        if args.zero_ref_controls > 0:
+            z_samples = sample_zero_ref_controls(gt, args.zero_ref_controls, args.seed, args.include_examples)
+            used_ctrl = ref_samples[: args.zero_ref_controls] if ref_samples else []
+            print(
+                f"  Running Explain Controls ({len(z_samples)} zero-ref + {len(used_ctrl)} known-used) via rsym refs --explain...",
+                flush=True,
+            )
+            zero_ref_res = run_zero_ref_controls_bench(
+                gt, z_samples, world_path, args.rsym_bin, used_samples=used_ctrl
+            )
+            print(
+                f"    Explain Audit: safe_unused={zero_ref_res['confirmed_safe_unused']}/{zero_ref_res['total_sampled']} "
+                f"({zero_ref_res['answerable_rate']*100:.1f}%) refused={zero_ref_res['refused_unused']} "
+                f"unexpected_hits={zero_ref_res['unexpected_hits_count']} "
+                f"false_safe_used={zero_ref_res['false_safe_unused_count']}/{zero_ref_res['used_controls_checked']} "
+                f"blockers={zero_ref_res['blocker_counts']}",
+                flush=True,
+            )
         if ref_samples:
             st = ref_res["strict"]
             print(
@@ -3088,6 +3316,7 @@ def main() -> int:
                 "rsym_index": index_info,
                 "goto_def": def_res,
                 "find_refs": ref_res,
+                "zero_ref_controls": zero_ref_res,
             }
         )
 

@@ -44,6 +44,9 @@ pub struct LocalVarResolution {
     pub decl_start: u32,
     pub decl_len: u32,
     pub occurrences: Vec<LocalOccurrence>,
+    /// True when the resolved declaration itself lives inside a `#[cfg(...)]` statement that
+    /// evaluated to `false` under the active crate configuration.
+    pub cursor_decl_inactive_cfg: bool,
 }
 
 /// Complete generic type/const parameter resolution within its lexical declaring item scope.
@@ -588,6 +591,13 @@ struct LocalDecl {
     byte_len: u32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NodeCfgState {
+    Active,
+    SkipInactive,
+    InactiveContainsCursor,
+}
+
 struct ScopeWalker<'a> {
     outer_tree: &'a SyntaxTree,
     src: &'a str,
@@ -619,6 +629,15 @@ struct ScopeWalker<'a> {
     snapshot_at: Option<u32>,
     snapshot_taken: bool,
     snapshot_names: Vec<String>,
+    /// Optional `#[cfg(...)]` active predicate for skipping inactive conditional statements
+    /// (e.g. `#[cfg(not(unix))] let x = ...;` shadowing an active `#[cfg(unix)] let x = ...;`).
+    cfg_eval: Option<&'a dyn Fn(&str) -> bool>,
+    /// Cursor byte offset (prevents skipping the inactive `#[cfg]` stmt the cursor itself sits on).
+    cursor_offset: Option<u32>,
+    /// True if any walked `LET_STMT` / statement in the enclosing function carried a `#[cfg(...)]`.
+    has_cfg_gated_local: bool,
+    /// `decl_id`s bound by an inactive `#[cfg(...)]` statement containing `cursor_offset`.
+    inactive_cfg_decls: FxHashSet<usize>,
 }
 
 impl<'a> ScopeWalker<'a> {
@@ -648,7 +667,43 @@ impl<'a> ScopeWalker<'a> {
             snapshot_at: None,
             snapshot_taken: false,
             snapshot_names: Vec::new(),
+            cfg_eval: None,
+            cursor_offset: None,
+            has_cfg_gated_local: false,
+            inactive_cfg_decls: FxHashSet::default(),
         }
+    }
+
+    /// Extract inner `#[cfg(...)]` predicate expressions attached directly to `nid`.
+    fn node_cfg_exprs(&self, tree: &SyntaxTree, nid: u32) -> (Vec<String>, bool) {
+        extract_node_cfg_exprs(tree, self.src, nid, self.cfg_eval)
+    }
+
+    /// Classify whether `nid` carries a `#[cfg(...)]` predicate that evaluates to `false`
+    /// under `self.cfg_eval`, distinguishing cursor-outside (`SkipInactive`) from
+    /// cursor-inside (`InactiveContainsCursor`, which must bind only in an isolated scope so
+    /// the inactive declaration never leaks into active code and claims active references).
+    fn classify_cfg_node(&mut self, tree: &SyntaxTree, nid: u32) -> NodeCfgState {
+        let (cfgs, saw_any_cfg) = self.node_cfg_exprs(tree, nid);
+        if !saw_any_cfg {
+            return NodeCfgState::Active;
+        }
+        self.has_cfg_gated_local = true;
+        let Some(eval) = self.cfg_eval else {
+            return NodeCfgState::Active;
+        };
+        if !cfgs.iter().any(|expr| !eval(expr)) {
+            return NodeCfgState::Active;
+        }
+        let n = &tree.nodes[nid as usize];
+        if let Some(cur) = self.cursor_offset
+            && n.byte_start != u32::MAX
+            && cur >= n.byte_start
+            && cur <= n.byte_end
+        {
+            return NodeCfgState::InactiveContainsCursor;
+        }
+        NodeCfgState::SkipInactive
     }
 
     fn is_value_pat_item(&self, name: &str) -> bool {
@@ -1098,6 +1153,10 @@ impl<'a> ScopeWalker<'a> {
                 self.pop_scope();
             }
             SyntaxKind::LET_STMT => {
+                let cfg_state = self.classify_cfg_node(tree, nid);
+                if cfg_state == NodeCfgState::SkipInactive {
+                    return;
+                }
                 // CRITICAL for Rust shadowing: walk the RHS initializer BEFORE binding the LHS pattern!
                 let mut pat = None;
                 let mut seen_eq = false;
@@ -1133,7 +1192,20 @@ impl<'a> ScopeWalker<'a> {
                     self.walk_node_in(tree, le);
                 }
                 if let Some(p) = pat {
-                    self.walk_pat_in(tree, p);
+                    if cfg_state == NodeCfgState::InactiveContainsCursor {
+                        // Bind pattern in an isolated scope and immediately pop so an inactive
+                        // `#[cfg]` local declaration NEVER shadows active bindings or claims
+                        // subsequent active references.
+                        self.push_scope();
+                        let prev_decls = self.decls.len();
+                        self.walk_pat_in(tree, p);
+                        for id in prev_decls..self.decls.len() {
+                            self.inactive_cfg_decls.insert(id);
+                        }
+                        self.pop_scope();
+                    } else {
+                        self.walk_pat_in(tree, p);
+                    }
                 }
             }
             SyntaxKind::FOR_EXPR => {
@@ -1716,6 +1788,16 @@ pub(crate) fn resolve_local_in_tree_with(
     byte_offset: u32,
     extra_pat_item_check: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<LocalVarResolution> {
+    resolve_local_in_tree_with_cfg(tree, src, byte_offset, extra_pat_item_check, None)
+}
+
+pub(crate) fn resolve_local_in_tree_with_cfg(
+    tree: &SyntaxTree,
+    src: &str,
+    byte_offset: u32,
+    extra_pat_item_check: Option<&dyn Fn(&str) -> bool>,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
+) -> Option<LocalVarResolution> {
     let tid = tree.find_token_at(byte_offset)?;
     let tok = tree.tokens[tid as usize];
     if !matches!(tok.kind, SyntaxKind::IDENT | SyntaxKind::SELF_KW) {
@@ -1731,6 +1813,8 @@ pub(crate) fn resolve_local_in_tree_with(
 
     let local_pat_items = collect_source_value_pat_items(tree, src, fn_node);
     let mut walker = ScopeWalker::new(tree, src, local_pat_items, extra_pat_item_check);
+    walker.cfg_eval = cfg_eval;
+    walker.cursor_offset = Some(byte_offset);
     walker.walk_fn(fn_node);
 
     let &decl_id = walker.tok_to_decl.get(&tid)?;
@@ -1738,32 +1822,41 @@ pub(crate) fn resolve_local_in_tree_with(
     let mut occs = walker.occ_by_decl[decl_id].clone();
     sort_dedup_local_occs(&mut occs);
 
+    let cursor_decl_inactive_cfg = walker.inactive_cfg_decls.contains(&decl_id);
     Some(LocalVarResolution {
         name: decl.name.clone(),
         decl_start: decl.byte_start,
         decl_len: decl.byte_len,
         occurrences: occs,
+        cursor_decl_inactive_cfg,
     })
 }
 
 /// Resolve an identifier name referenced synthetically inside a string literal (e.g.
-/// `format_args!("hello {a}")`) to the innermost preceding local binding in the enclosing `fn`.
-pub(crate) fn resolve_local_name_in_tree(
+/// `format_args!("hello {a}")`) to the innermost preceding active local binding in the enclosing
+/// `fn`, honoring active `#[cfg(...)]` predicates so format captures never jump to inactive `let`s.
+pub(crate) fn resolve_local_name_in_tree_with_cfg(
     tree: &SyntaxTree,
     src: &str,
     byte_offset: u32,
     target_name: &str,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<LocalVarResolution> {
     let tid = tree.find_token_at(byte_offset)?;
     let tok = tree.tokens[tid as usize];
     let fn_node = tree.enclosing_fn(tok.parent)?;
     let local_pat_items = collect_source_value_pat_items(tree, src, fn_node);
     let mut walker = ScopeWalker::new(tree, src, local_pat_items, None);
+    walker.cfg_eval = cfg_eval;
+    walker.cursor_offset = Some(byte_offset);
     walker.walk_fn(fn_node);
 
     let key = nfc_ident_key(target_name);
     let mut best: Option<usize> = None;
     for (idx, decl) in walker.decls.iter().enumerate() {
+        if walker.inactive_cfg_decls.contains(&idx) {
+            continue;
+        }
         if decl.byte_start < byte_offset && nfc_ident_key(&decl.name) == key {
             match best {
                 Some(prev) if walker.decls[prev].byte_start >= decl.byte_start => {}
@@ -1780,6 +1873,7 @@ pub(crate) fn resolve_local_name_in_tree(
         decl_start: decl.byte_start,
         decl_len: decl.byte_len,
         occurrences: occs,
+        cursor_decl_inactive_cfg: false,
     })
 }
 
@@ -2237,6 +2331,259 @@ pub(crate) fn local_rename_checked_in_tree(
     new_name: &str,
 ) -> LocalRenameOutcome {
     local_rename_checked_in_tree_with(tree, src, byte_offset, new_name, None)
+}
+
+/// Strict local-variable audit check for `rsym refs --explain`: returns `Some(blocker_code)`
+/// when the enclosing function contains an opaque/unexpanded macro, `macro_rules!` body,
+/// non-static format string, or a strict-walker format capture resolving to this local that
+/// was not already reported in `verified_hits`.
+pub(crate) fn local_audit_blocker_for_explain(
+    tree: &SyntaxTree,
+    src: &str,
+    byte_offset: u32,
+    local_name: &str,
+    verified_hits: usize,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
+) -> Option<&'static str> {
+    let tid = tree.find_token_at(byte_offset)?;
+    let tok = tree.tokens[tid as usize];
+    let fn_node = tree.enclosing_fn(tok.parent)?;
+    let local_pat_items = collect_source_value_pat_items(tree, src, fn_node);
+    let mut walker = ScopeWalker::new(tree, src, local_pat_items, None);
+    walker.cfg_eval = cfg_eval;
+    walker.cursor_offset = Some(byte_offset);
+    walker.track_format_captures = true;
+    walker.strict_macro_mode = true;
+    walker.walk_fn(fn_node);
+    let key = nfc_ident_key(strip_raw_ident(local_name));
+    if walker.has_opaque_macro || walker.opaque_macro_idents.contains(key.as_ref()) {
+        return Some("local_opaque_macro");
+    }
+    if verified_hits == 0 {
+        if walker.has_cfg_gated_local {
+            return Some("cfg_gated_local_binding");
+        }
+        if let Some(&target_decl_id) = walker.tok_to_decl.get(&tid)
+            && walker
+                .fmt_captures
+                .iter()
+                .any(|&(_, _, resolved)| resolved == Some(target_decl_id))
+        {
+            return Some("local_format_capture_detected");
+        }
+        // In Rust, local bindings can anchor RAII drop guards (`let _lock = ...`,
+        // `let _tmp = TempDir::new(...)`, or any type with `Drop` glue) whose side effect runs
+        // implicitly at scope exit; zero textual references never proves deletion is safe!
+        if strip_raw_ident(local_name).starts_with('_') {
+            return Some("raii_drop_guard_binding");
+        }
+        return Some("local_lifetime_or_drop_effect");
+    }
+    None
+}
+
+/// Strip comments (`/* ... */`, `// ...`) from an attribute body while preserving string literals.
+fn strip_attr_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(b as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            if let Some(ch) = s[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Split top-level comma-separated arguments inside `cfg_attr(cond, attr1, attr2, ...)`.
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn extract_cfg_exprs_from_clean_attr(
+    inner: &str,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
+    out: &mut Vec<String>,
+    saw_any_cfg: &mut bool,
+    depth: u8,
+) {
+    if depth >= 64 {
+        if inner.trim().starts_with("cfg") {
+            *saw_any_cfg = true;
+        }
+        return;
+    }
+    let inner = inner.trim();
+    if let Some(rest) = inner.strip_prefix("cfg") {
+        let rest_trim = rest.trim_start();
+        if let Some(arg) = rest_trim
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            *saw_any_cfg = true;
+            out.push(arg.trim().to_owned());
+            return;
+        }
+    }
+    if let Some(rest) = inner.strip_prefix("cfg_attr") {
+        let rest_trim = rest.trim_start();
+        if let Some(arg) = rest_trim
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let parts = split_top_level_commas(arg);
+            if parts.len() >= 2 {
+                let cond = parts[0];
+                let mentions_cfg = parts[1..].iter().any(|p| p.trim().starts_with("cfg"));
+                if mentions_cfg {
+                    *saw_any_cfg = true;
+                }
+                if cfg_eval.is_none_or(|ev| ev(cond)) {
+                    for sub in &parts[1..] {
+                        extract_cfg_exprs_from_clean_attr(
+                            sub,
+                            cfg_eval,
+                            out,
+                            saw_any_cfg,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract active `#[cfg(...)]` predicate expressions attached directly to AST node `nid`,
+/// handling comments between `cfg` and `(` as well as nested `#[cfg_attr(cond, cfg(...))]`.
+/// Shared by both lexical `ScopeWalker` (`locals.rs`) and Tier 2 `infer_let_stmt`.
+pub(crate) fn extract_node_cfg_exprs(
+    tree: &SyntaxTree,
+    src: &str,
+    nid: u32,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
+) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut saw_any_cfg = false;
+    for &ch in &tree.nodes[nid as usize].children {
+        let Child::Node(cid) = ch else {
+            continue;
+        };
+        if tree.nodes[cid as usize].kind != SyntaxKind::ATTR {
+            continue;
+        }
+        let n = &tree.nodes[cid as usize];
+        if n.byte_start == u32::MAX || n.byte_end <= n.byte_start {
+            continue;
+        }
+        let Some(raw) = src.get(n.byte_start as usize..n.byte_end as usize) else {
+            continue;
+        };
+        let cleaned = strip_attr_comments(raw);
+        let t = cleaned.trim();
+        // Rust allows whitespace and comments between `#` and `[` (`# [cfg(any())]`).
+        let Some(after_hash) = t.strip_prefix('#') else {
+            continue;
+        };
+        let Some(inner) = after_hash
+            .trim_start()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        else {
+            continue;
+        };
+        extract_cfg_exprs_from_clean_attr(inner, cfg_eval, &mut out, &mut saw_any_cfg, 0);
+    }
+    (out, saw_any_cfg)
 }
 
 pub(crate) fn local_rename_checked_in_tree_with(
@@ -2935,12 +3282,12 @@ fn fmt_cap() {
             pat_mac.find("pat!(bind)").unwrap() + 5
         );
 
-        // `resolve_local_name_in_tree` locates nearest preceding binding for format args.
+        // `resolve_local_name_in_tree_with_cfg` locates nearest preceding binding for format args.
         let fmt_src = "fn f() { let a = 1; format_args!(\"{a}\"); }";
         let fmt_off = fmt_src.find("{a}").unwrap() as u32 + 1;
         let tree_fmt = SyntaxTree::build_for_offset(fmt_src, fmt_off);
-        let res_fmt =
-            resolve_local_name_in_tree(&tree_fmt, fmt_src, fmt_off, "a").expect("fmt local");
+        let res_fmt = resolve_local_name_in_tree_with_cfg(&tree_fmt, fmt_src, fmt_off, "a", None)
+            .expect("fmt local");
         assert_eq!(res_fmt.name, "a");
     }
 }

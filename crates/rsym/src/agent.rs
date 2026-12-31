@@ -394,6 +394,23 @@ pub fn merge_incomplete(base: &[String], extra: &[String]) -> Vec<String> {
     out
 }
 
+fn revoke_audit_verdict_in_obj(m: &mut Map<String, Value>, extra_blockers: &[&str]) {
+    if !m.contains_key("safe_to_assume_unused") {
+        return;
+    }
+    m.insert("safe_to_assume_unused".to_owned(), json!(false));
+    let blockers = m
+        .entry("audit_blockers".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(arr) = blockers {
+        for &b in extra_blockers {
+            if !arr.iter().any(|v| v.as_str() == Some(b)) {
+                arr.push(Value::String(b.to_owned()));
+            }
+        }
+    }
+}
+
 pub fn mark_agent_json_missing_shard(json_str: String, max_bytes: usize) -> String {
     let Ok(mut val) = serde_json::from_str::<Value>(&json_str) else {
         return json_str;
@@ -411,6 +428,7 @@ pub fn mark_agent_json_missing_shard(json_str: String, max_bytes: usize) -> Stri
         {
             items.push(Value::String("missing_shard".to_owned()));
         }
+        revoke_audit_verdict_in_obj(m, &["stale_index", "incomplete:missing_shard"]);
     }
     enforce_max_bytes(val, max_bytes)
 }
@@ -703,11 +721,69 @@ fn matches_ref_kind(
     }
 }
 
+pub fn compute_refs_audit_blockers(
+    resolution: &str,
+    fresh: bool,
+    truncated: bool,
+    kind_filtered: bool,
+    hits_len: usize,
+    incomplete: &[String],
+    evidence: Option<&rsym_resolve::SearchEvidence>,
+) -> Vec<String> {
+    let mut blockers = Vec::new();
+    if resolution != "unique" {
+        blockers.push("target_not_unique".to_owned());
+    }
+    if !fresh {
+        blockers.push("stale_index".to_owned());
+    }
+    if truncated {
+        blockers.push("truncated".to_owned());
+    }
+    if kind_filtered {
+        blockers.push("kind_filtered".to_owned());
+    }
+    if hits_len > 0 || evidence.is_some_and(|ev| ev.verified_hits > 0) {
+        blockers.push("has_verified_hits".to_owned());
+    }
+    if let Some(ev) = evidence {
+        if ev.unresolved_sites > 0 {
+            blockers.push("unresolved_sites".to_owned());
+        }
+        if ev.skipped_candidates > 0 {
+            blockers.push("skipped_candidates".to_owned());
+        }
+        for b in &ev.audit_blockers {
+            if !blockers.iter().any(|existing| existing == b) {
+                blockers.push(b.clone());
+            }
+        }
+    } else {
+        blockers.push("no_coverage_evidence".to_owned());
+    }
+    for inc in incomplete {
+        blockers.push(format!("incomplete:{inc}"));
+    }
+    blockers
+}
+
+#[cfg(test)]
 pub fn build_refs_agent_json(
     ctx: &AgentCtx<'_>,
     resolution: &str,
     report: &RefsReport,
     hits: &[RefHit],
+) -> String {
+    build_refs_agent_json_opts(ctx, resolution, report, hits, false, false)
+}
+
+pub fn build_refs_agent_json_opts(
+    ctx: &AgentCtx<'_>,
+    resolution: &str,
+    report: &RefsReport,
+    hits: &[RefHit],
+    kind_filtered: bool,
+    explain: bool,
 ) -> String {
     // Group hits by workspace-relative file path for minimal token footprint:
     // [["crates/foo/src/lib.rs", [[line, col, kind] | [line, col, kind, enclosing_fn]]]]
@@ -742,9 +818,41 @@ pub fn build_refs_agent_json(
             None
         };
     let incomplete = merge_incomplete(&report.incomplete, ctx.extra_incomplete);
+    let explain_unverified_sites: Vec<Value> = if explain {
+        report
+            .evidence
+            .as_ref()
+            .map(|ev| {
+                ev.unverified_sites
+                    .iter()
+                    .map(|s| {
+                        let mut obj = Map::new();
+                        obj.insert("file".to_owned(), json!(rel_path(ctx.ws_root, &s.file)));
+                        if s.line > 0 {
+                            obj.insert("line".to_owned(), json!(s.line));
+                        }
+                        if s.col > 0 {
+                            obj.insert("col".to_owned(), json!(s.col));
+                        }
+                        if !s.enclosing_fn.is_empty() {
+                            obj.insert("fn".to_owned(), json!(s.enclosing_fn));
+                        }
+                        obj.insert("reason".to_owned(), json!(s.reason));
+                        Value::Object(obj)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let public_visibility = report
+        .target
+        .as_ref()
+        .is_some_and(|t| t.visibility == "pub");
 
-    fit_refs_file_groups_budget(
-        &|arr, trunc| {
+    let build_with_sites =
+        |arr: &[Value], trunc: bool, sites: &[Value], sites_trunc: bool| -> Value {
             let is_complete = resolution == "unique" && !trunc && incomplete.is_empty();
             let mut m = Map::new();
             m.insert("v".to_owned(), json!(1));
@@ -764,13 +872,93 @@ pub fn build_refs_agent_json(
             m.insert("complete".to_owned(), json!(is_complete));
             m.insert("truncated".to_owned(), json!(trunc));
             m.insert("incomplete".to_owned(), json!(incomplete));
+            if explain {
+                if let Some(ref ev) = report.evidence {
+                    m.insert(
+                        "coverage".to_owned(),
+                        json!({
+                            "postings": ev.postings_seen,
+                            "context_candidates": ev.context_candidates,
+                            "reachable": ev.reachable_candidates,
+                            "checked": ev.bodies_checked,
+                            "verified": ev.verified_hits,
+                            "rejected": ev.rejected_mismatches,
+                            "unverified": ev.unresolved_sites,
+                            "skipped": ev.skipped_candidates,
+                        }),
+                    );
+                    if !sites.is_empty() {
+                        m.insert("unverified_sites".to_owned(), Value::Array(sites.to_vec()));
+                    }
+                    if ev.unverified_sites_truncated || sites_trunc {
+                        m.insert("unverified_sites_truncated".to_owned(), json!(true));
+                    }
+                }
+                let blockers = compute_refs_audit_blockers(
+                    resolution,
+                    ctx.fresh,
+                    trunc,
+                    kind_filtered,
+                    hits.len(),
+                    &incomplete,
+                    report.evidence.as_ref(),
+                );
+                m.insert(
+                    "safe_to_assume_unused".to_owned(),
+                    json!(blockers.is_empty()),
+                );
+                if !blockers.is_empty() {
+                    m.insert("audit_blockers".to_owned(), json!(blockers));
+                }
+                if public_visibility {
+                    m.insert("public_visibility".to_owned(), json!(true));
+                }
+            }
             if let Some(ref st) = ctx.stats {
                 m.insert("stats".to_owned(), st.clone());
             }
             Value::Object(m)
-        },
+        };
+
+    // Budget `unverified_sites` separately first so large sample arrays never blow `--max-bytes`
+    // and wipe out `id`, `target`, `coverage`, `safe_to_assume_unused`, and `audit_blockers`.
+    let mut kept_sites = explain_unverified_sites;
+    let mut sites_truncated = false;
+    if explain && ctx.max_bytes > 0 && !kept_sites.is_empty() {
+        let base_only =
+            serde_json::to_string(&build_with_sites(&[], truncated, &kept_sites, false))
+                .unwrap_or_default();
+        let reserve = if by_file.is_empty() {
+            0
+        } else {
+            512.min(ctx.max_bytes / 3)
+        };
+        let site_budget = ctx.max_bytes.saturating_sub(reserve);
+        if base_only.len() > site_budget {
+            let mut lo = 0usize;
+            let mut hi = kept_sites.len();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let s =
+                    serde_json::to_string(&build_with_sites(&[], true, &kept_sites[..mid], true))
+                        .unwrap_or_default();
+                if s.len() <= site_budget {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if lo < kept_sites.len() {
+                kept_sites.truncate(lo);
+                sites_truncated = true;
+            }
+        }
+    }
+
+    fit_refs_file_groups_budget(
+        &|arr, trunc| build_with_sites(arr, trunc || sites_truncated, &kept_sites, sites_truncated),
         by_file,
-        truncated,
+        truncated || sites_truncated,
         ctx.max_bytes,
     )
 }
@@ -1433,6 +1621,42 @@ pub fn enforce_max_bytes(mut val: Value, max_bytes: usize) -> String {
         if root.contains_key("complete") {
             root.insert("complete".to_owned(), json!(false));
         }
+        revoke_audit_verdict_in_obj(root, &["truncated"]);
+
+        // 0. Trim `unverified_sites` array first so audit verdict, coverage, target & id survive.
+        if let Some(Value::Array(sites)) = root.get("unverified_sites").cloned()
+            && !sites.is_empty()
+        {
+            let mut lo = 0usize;
+            let mut hi = sites.len();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                root.insert(
+                    "unverified_sites".to_owned(),
+                    Value::Array(sites[..mid].to_vec()),
+                );
+                root.insert("unverified_sites_truncated".to_owned(), json!(true));
+                s = serde_json::to_string(&Value::Object(root.clone())).unwrap_or_default();
+                if s.len() <= max_bytes {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if lo == 0 {
+                root.remove("unverified_sites");
+            } else {
+                root.insert(
+                    "unverified_sites".to_owned(),
+                    Value::Array(sites[..lo].to_vec()),
+                );
+            }
+            root.insert("unverified_sites_truncated".to_owned(), json!(true));
+            s = serde_json::to_string(&Value::Object(root.clone())).unwrap_or_default();
+            if s.len() <= max_bytes {
+                return s;
+            }
+        }
 
         // 1. Trim or remove `target.docs` first (largest optional field).
         if let Some(Value::Object(tobj)) = root.get_mut("target")
@@ -1482,6 +1706,8 @@ pub fn enforce_max_bytes(mut val: Value, max_bytes: usize) -> String {
 
         // 4. Drop non-essential top-level fields progressively under extreme small budgets.
         for key in [
+            "unverified_sites",
+            "unverified_sites_truncated",
             "stats",
             "data",
             "ref_sites",
@@ -1493,6 +1719,12 @@ pub fn enforce_max_bytes(mut val: Value, max_bytes: usize) -> String {
             "modified_symbols",
             "changed_files",
             "impacted_tests",
+            "added_defs",
+            "impl_changes",
+            "signature_changed",
+            "ambiguous_mappings",
+            "removed_defs",
+            "rebound_calls",
             "ext_omitted",
             "unresolved_count",
             "depth",
@@ -1503,8 +1735,12 @@ pub fn enforce_max_bytes(mut val: Value, max_bytes: usize) -> String {
             "files",
             "items",
             "scope",
+            "public_visibility",
+            "coverage",
             "complete",
             "incomplete",
+            "audit_blockers",
+            "safe_to_assume_unused",
             "reason",
             "confidence",
             "error",
@@ -1714,6 +1950,7 @@ mod tests {
             ],
             truncated: false,
             incomplete: Vec::new(),
+            evidence: None,
         };
 
         // `None` kind filter leaves report untouched.
@@ -1772,6 +2009,7 @@ mod tests {
             hits: single_file_hits.clone(),
             truncated: false,
             incomplete: Vec::new(),
+            evidence: None,
         };
         let full_single =
             build_refs_agent_json(&make_ctx(0), "unique", &report_single, &single_file_hits);

@@ -26,9 +26,53 @@ use super::super::scan::{
     src_may_glob_or_import_enum_variant,
 };
 
+use super::super::ReceiverVerify;
 use super::{VerifyScope, VerifySite, VerifyTarget};
 
 impl NavEngine {
+    /// 3-valued companion to [`Self::verify_stage2_assoc_path_hit`] so unresolvable local
+    /// aliases (e.g. `type A = S; A::make()`) produce `Unresolved` instead of a proven mismatch.
+    pub(in crate::refs) fn verify_stage2_assoc_path_hit_verdict(
+        &self,
+        loc: (u16, &str, u32),
+        target: VerifyTarget<'_>,
+        overlay: Option<&DirtyOverlay>,
+        loc_cache: &mut EphemeralLineCache,
+    ) -> ReceiverVerify {
+        let (crate_id, file_path, byte_off) = loc;
+        let Some(fsrc) = loc_cache.get_or_load(file_path).map(|(s, _)| Arc::clone(s)) else {
+            return ReceiverVerify::Unresolved;
+        };
+        let Some(lfid) = self.local_file_id_for_path(crate_id, file_path) else {
+            return ReceiverVerify::Unresolved;
+        };
+        let site = VerifySite {
+            crate_id,
+            file_id: lfid,
+            src: &fsrc,
+            byte_off,
+            overlay,
+        };
+        if self.verify_stage2_assoc_path_in_src(site, target) {
+            return ReceiverVerify::Matched;
+        }
+        // Distinguish proven mismatch from unresolvable local alias (`type A = S; A::make()`).
+        let VerifyTarget { meta, target_id } = target;
+        if meta.is_inherent_assoc
+            && let Some(qual) = extract_qualifier_before(&fsrc, byte_off as usize)
+            && qual.ufcs_trait.is_none()
+            && qual.ufcs_proj_tail.is_empty()
+            && let Some((segs, is_global)) = qual.path.as_ref()
+        {
+            return self.qualifier_matches_self_type_verdict(
+                site,
+                (segs, *is_global),
+                (meta.target_self_type_def, &meta.qual, target_id.crate_id),
+            );
+        }
+        ReceiverVerify::Mismatched
+    }
+
     pub(in crate::refs) fn verify_stage2_assoc_path_hit(
         &self,
         loc: (u16, &str, u32),
@@ -594,13 +638,13 @@ impl NavEngine {
         meta: &RefMeta,
         overlay: Option<&DirtyOverlay>,
         loc_cache: &mut EphemeralLineCache,
-    ) -> bool {
+    ) -> ReceiverVerify {
         let (crate_id, file_path, byte_off) = loc;
         let Some(fsrc) = loc_cache.get_or_load(file_path).map(|(s, _)| Arc::clone(s)) else {
-            return true;
+            return ReceiverVerify::Unresolved;
         };
         let Some(lfid) = self.local_file_id_for_path(crate_id, file_path) else {
-            return true;
+            return ReceiverVerify::Unresolved;
         };
         self.verify_stage2_record_field_in_src(
             VerifySite {
@@ -616,13 +660,14 @@ impl NavEngine {
     }
 
     /// O-2: Verify that the enclosing `RECORD_PAT` or `RECORD_EXPR` path matches `meta.qual` /
-    /// `meta.target_parent_def`, eliminating false positives like `let OtherStruct { header: h2 } = o`.
+    /// `meta.target_parent_def`, returning a 3-valued verdict so unresolvable local aliases
+    /// (e.g. `type A = S; A { f: 1 }`) report `Unresolved` instead of a proven mismatch.
     pub(in crate::refs) fn verify_stage2_record_field_in_src(
         &self,
         site: VerifySite<'_>,
         rp: (u32, u32),
         meta: &RefMeta,
-    ) -> bool {
+    ) -> ReceiverVerify {
         let VerifySite {
             crate_id,
             file_id,
@@ -632,20 +677,20 @@ impl NavEngine {
         } = site;
         let (rp_start, rp_end) = rp;
         if meta.qual.is_empty() && meta.target_parent_def.is_none() {
-            return true;
+            return ReceiverVerify::Matched;
         }
         let Some(raw_path) = src
             .get(rp_start as usize..rp_end as usize)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return true;
+            return ReceiverVerify::Unresolved;
         };
         let Some((segs, is_global)) = extract_head_path_from_type_str(raw_path) else {
-            return true;
+            return ReceiverVerify::Unresolved;
         };
         if segs.len() == 1 && !is_global && segs[0] == "Self" {
-            if let Some((_, _, Some(enc_def))) =
+            if let Some((from_mod, inline_path, Some(enc_def))) =
                 self.scope_context_at(crate_id, file_id, byte_off, overlay)
                 && let Some(einfo) = self.resolver.def_info(
                     GlobalDefId {
@@ -657,14 +702,55 @@ impl NavEngine {
                 && einfo.kind == DefKind::Impl
             {
                 let hdr = parse_impl_header(&einfo.signature);
-                return hdr.self_type_head.is_empty() || hdr.self_type_head == meta.qual;
+                if hdr.self_type_head.is_empty() || hdr.self_type_head == meta.qual {
+                    return ReceiverVerify::Matched;
+                }
+                // Resolve `impl AliasForS` through type aliases before declaring a mismatch!
+                if let Some((impl_segs, impl_global)) =
+                    extract_head_path_from_type_str(&hdr.self_type_display)
+                {
+                    let res = self.resolver.resolve_path_with_overlay(
+                        crate_id,
+                        from_mod,
+                        &inline_path,
+                        None,
+                        &impl_segs,
+                        impl_global,
+                        0,
+                        overlay,
+                    );
+                    if res.is_empty() {
+                        return ReceiverVerify::Unresolved;
+                    }
+                    for td in res {
+                        let concrete = self.resolver.unwrap_type_alias_with_overlay(td, 0, overlay);
+                        if let Some(parent_def) = meta.target_parent_def {
+                            if self.def_matches_target(concrete, parent_def, overlay) {
+                                return ReceiverVerify::Matched;
+                            }
+                        } else if meta.def_crate.is_none_or(|dc| concrete.crate_id == dc)
+                            && self
+                                .resolver
+                                .def_info(concrete, overlay)
+                                .is_some_and(|i| strip_raw_ident(&i.name) == meta.qual)
+                        {
+                            return ReceiverVerify::Matched;
+                        }
+                    }
+                    return ReceiverVerify::Mismatched;
+                }
+                return ReceiverVerify::Unresolved;
             }
-            return true;
+            return ReceiverVerify::Unresolved;
         }
         let Some((from_mod, inline_path, enclosing_item)) =
             self.scope_context_at(crate_id, file_id, byte_off, overlay)
         else {
-            return segs.last() == Some(&meta.qual.as_str());
+            return if segs.last() == Some(&meta.qual.as_str()) {
+                ReceiverVerify::Matched
+            } else {
+                ReceiverVerify::Unresolved
+            };
         };
         let resolved = self.resolver.resolve_path_with_overlay(
             crate_id,
@@ -677,13 +763,17 @@ impl NavEngine {
             overlay,
         );
         if resolved.is_empty() {
-            return segs.last() == Some(&meta.qual.as_str());
+            return if segs.last() == Some(&meta.qual.as_str()) {
+                ReceiverVerify::Matched
+            } else {
+                ReceiverVerify::Unresolved
+            };
         }
         for td in resolved {
             let concrete = self.resolver.unwrap_type_alias_with_overlay(td, 0, overlay);
             if let Some(parent_def) = meta.target_parent_def {
                 if self.def_matches_target(concrete, parent_def, overlay) {
-                    return true;
+                    return ReceiverVerify::Matched;
                 }
             } else if meta.def_crate.is_none_or(|dc| concrete.crate_id == dc)
                 && self
@@ -691,10 +781,10 @@ impl NavEngine {
                     .def_info(concrete, overlay)
                     .is_some_and(|i| strip_raw_ident(&i.name) == meta.qual)
             {
-                return true;
+                return ReceiverVerify::Matched;
             }
         }
-        false
+        ReceiverVerify::Mismatched
     }
 
     /// Zero-parse Stage 2 disambiguation for non-alias colliding-name hits.

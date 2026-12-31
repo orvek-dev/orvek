@@ -11,7 +11,8 @@ use rustc_hash::FxHashSet;
 use crate::cursor::{CursorAnalysis, CursorTarget, analyze_cursor_in_tree};
 use crate::engine::{EphemeralLineCache, NavEngine};
 use crate::locals::{
-    HighlightKind, LocalVarResolution, resolve_generic_type_param_in_tree, resolve_local_in_tree,
+    HighlightKind, LocalVarResolution, extract_node_cfg_exprs, resolve_generic_type_param_in_tree,
+    resolve_local_in_tree, resolve_local_in_tree_with_cfg,
 };
 use crate::overlay::{DirtyOverlay, is_overlay_def};
 use crate::sig::{TypeExpr, strip_raw_ident};
@@ -69,9 +70,14 @@ impl NavEngine {
             &*loaded.src,
             loaded.overlay(),
         );
-        // 1. Local variable lexical-scope Read/Write highlights!
+        // 1. Local variable lexical-scope Read/Write highlights (honoring active #[cfg] predicates)!
         let tree = SyntaxTree::build_for_offset(src, byte_offset);
-        if let Some(local) = resolve_local_in_tree(&tree, src, byte_offset) {
+        let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+        let cfg_eval =
+            |expr: &str| self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg);
+        if let Some(local) =
+            resolve_local_in_tree_with_cfg(&tree, src, byte_offset, None, Some(&cfg_eval))
+        {
             let mut out: Vec<DocumentHighlightHit> = local
                 .occurrences
                 .into_iter()
@@ -1029,6 +1035,7 @@ pub(super) fn collect_nested_fn_occurrences(
             t.parent,
             t.byte_start,
             &nested_def.name,
+            None,
         )
         .is_some()
         {
@@ -1840,8 +1847,15 @@ pub(super) fn collect_nested_local_item_occurrences(
         }
         if is_value_item {
             if from_token_tree {
-                if find_enclosing_local_resolution_by_name(tree, src, t.parent, t.byte_start, &name)
-                    .is_some()
+                if find_enclosing_local_resolution_by_name(
+                    tree,
+                    src,
+                    t.parent,
+                    t.byte_start,
+                    &name,
+                    None,
+                )
+                .is_some()
                 {
                     continue;
                 }
@@ -4308,33 +4322,96 @@ fn parse_format_string_captures(raw_lit: &str, lit_byte_start: u32) -> Vec<(Stri
                 i += 2;
                 continue;
             }
-            let ident_start = i + 1;
-            if ident_start < bytes.len()
-                && (bytes[ident_start].is_ascii_alphabetic() || bytes[ident_start] == b'_')
-            {
-                let mut ident_end = ident_start + 1;
-                while ident_end < bytes.len()
-                    && (bytes[ident_end].is_ascii_alphanumeric() || bytes[ident_end] == b'_')
-                {
-                    ident_end += 1;
-                }
-                if ident_end < bytes.len() && (bytes[ident_end] == b'}' || bytes[ident_end] == b':')
-                {
-                    let name = &inner[ident_start..ident_end];
-                    if name != "_" {
-                        let abs_s = lit_byte_start + (inner_off + ident_start) as u32;
-                        let abs_e = lit_byte_start + (inner_off + ident_end) as u32;
-                        out.push((name.to_owned(), abs_s, abs_e));
-                    }
-                    // Advance past closing `}` of this format placeholder.
-                    let mut k = ident_end;
-                    while k < bytes.len() && bytes[k] != b'}' {
-                        k += 1;
-                    }
-                    i = (k + 1).min(bytes.len());
-                    continue;
+            let open = i + 1;
+            let mut close = open;
+            while close < bytes.len() && bytes[close] != b'}' {
+                if !is_raw && bytes[close] == b'\\' {
+                    close = (close + 2).min(bytes.len());
+                } else {
+                    close += 1;
                 }
             }
+            if close >= bytes.len() {
+                break;
+            }
+            let inside = &inner[open..close];
+            let colon_rel = inside.find(':');
+            let (arg_part, spec_off_opt) = match colon_rel {
+                Some(c) => (&inside[..c], Some(open + c + 1)),
+                None => (inside, None),
+            };
+            let arg_trimmed = arg_part.trim();
+            if !arg_trimmed.is_empty()
+                && arg_trimmed
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '_' || c.is_alphabetic())
+                && arg_trimmed.chars().all(|c| c == '_' || c.is_alphanumeric())
+                && arg_trimmed != "_"
+            {
+                let lead_ws = arg_part.len() - arg_part.trim_start().len();
+                let abs_s = lit_byte_start + (inner_off + open + lead_ws) as u32;
+                let abs_e = abs_s + arg_trimmed.len() as u32;
+                out.push((arg_trimmed.to_owned(), abs_s, abs_e));
+            }
+            // Also extract dynamic width/precision identifier captures (`{:width$}`, `{:0width$}`,
+            // `{:.prec$}`, `{:宽$}`), skipping optional `[fill]align` (`<`, `^`, `>`) and
+            // `[+|-][#][0]` format flags using UTF-8-safe character boundaries.
+            if let Some(mut spec_start) = spec_off_opt {
+                let spec_slice = &inner[spec_start..close];
+                let mut sc = spec_slice.char_indices();
+                if let Some((_, c0)) = sc.next() {
+                    if let Some((i1, c1)) = sc.next()
+                        && matches!(c1, '<' | '^' | '>')
+                    {
+                        spec_start += i1 + c1.len_utf8();
+                    } else if matches!(c0, '<' | '^' | '>') {
+                        spec_start += c0.len_utf8();
+                    }
+                }
+                // Strip optional `[+|-]`, `#`, and leading `0` (zero-padding flag) before width!
+                if matches!(inner.as_bytes().get(spec_start), Some(b'+' | b'-')) {
+                    spec_start += 1;
+                }
+                if inner.as_bytes().get(spec_start) == Some(&b'#') {
+                    spec_start += 1;
+                }
+                if inner.as_bytes().get(spec_start) == Some(&b'0')
+                    && inner
+                        .get(spec_start + 1..close)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(|c| c == '_' || c.is_alphabetic())
+                {
+                    spec_start += 1;
+                }
+                let spec_rest = &inner[spec_start..close];
+                for (dollar_pos, ch) in spec_rest.char_indices() {
+                    if ch != '$' {
+                        continue;
+                    }
+                    let before = &spec_rest[..dollar_pos];
+                    let start_in_before = before
+                        .char_indices()
+                        .rev()
+                        .find(|&(_, c)| !(c == '_' || c.is_alphanumeric()))
+                        .map_or(0, |(idx, c)| idx + c.len_utf8());
+                    let cap = &before[start_in_before..];
+                    if !cap.is_empty()
+                        && cap
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c == '_' || c.is_alphabetic())
+                        && cap != "_"
+                    {
+                        let abs_s =
+                            lit_byte_start + (inner_off + spec_start + start_in_before) as u32;
+                        let abs_e = abs_s + cap.len() as u32;
+                        out.push((cap.to_owned(), abs_s, abs_e));
+                    }
+                }
+            }
+            i = (close + 1).min(bytes.len());
+            continue;
         } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
             i += 2;
             continue;
@@ -4388,12 +4465,26 @@ fn collect_format_named_args(tree: &SyntaxTree, src: &str, tt_nid: u32) -> FxHas
 
 /// Find the nearest local variable binding named `var_name` visible at `ref_offset` inside `tree`
 /// by locating its declaration `NAME` token in enclosing blocks/params and resolving via `resolve_local_in_tree`.
+fn node_is_inactive_cfg(
+    tree: &SyntaxTree,
+    src: &str,
+    nid: u32,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
+) -> bool {
+    let Some(eval) = cfg_eval else {
+        return false;
+    };
+    let (cfgs, _) = extract_node_cfg_exprs(tree, src, nid, cfg_eval);
+    cfgs.iter().any(|expr| !eval(expr))
+}
+
 fn find_enclosing_local_resolution_by_name(
     tree: &SyntaxTree,
     src: &str,
     scope_node: u32,
     ref_offset: u32,
     var_name: &str,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<LocalVarResolution> {
     let ancs = tree.ancestors(scope_node);
     for &anc in &ancs {
@@ -4407,8 +4498,11 @@ fn find_enclosing_local_resolution_by_name(
                     if cn.byte_start >= ref_offset {
                         break;
                     }
-                    if cn.kind == SyntaxKind::LET_STMT
-                        && let Some(pat) = tree.child_nodes(ch).find(|&p| {
+                    if cn.kind == SyntaxKind::LET_STMT {
+                        if node_is_inactive_cfg(tree, src, ch, cfg_eval) {
+                            continue;
+                        }
+                        if let Some(pat) = tree.child_nodes(ch).find(|&p| {
                             matches!(
                                 tree.nodes[p as usize].kind,
                                 SyntaxKind::IDENT_PAT
@@ -4418,14 +4512,15 @@ fn find_enclosing_local_resolution_by_name(
                                     | SyntaxKind::SLICE_PAT
                                     | SyntaxKind::REF_PAT
                             )
-                        })
-                        && let Some(off) = find_pat_binding_offset(tree, src, pat, var_name)
-                    {
-                        best_decl = Some(off);
+                        }) && let Some(off) = find_pat_binding_offset(tree, src, pat, var_name)
+                        {
+                            best_decl = Some(off);
+                        }
                     }
                 }
                 if let Some(off) = best_decl
-                    && let Some(res) = resolve_local_in_tree(tree, src, off)
+                    && let Some(res) =
+                        resolve_local_in_tree_with_cfg(tree, src, off, None, cfg_eval)
                 {
                     return Some(res);
                 }
@@ -4435,7 +4530,8 @@ fn find_enclosing_local_resolution_by_name(
                     for p in tree.child_nodes(pl) {
                         if tree.nodes[p as usize].kind == SyntaxKind::PARAM
                             && let Some(off) = find_pat_binding_offset(tree, src, p, var_name)
-                            && let Some(res) = resolve_local_in_tree(tree, src, off)
+                            && let Some(res) =
+                                resolve_local_in_tree_with_cfg(tree, src, off, None, cfg_eval)
                         {
                             return Some(res);
                         }
@@ -4448,7 +4544,8 @@ fn find_enclosing_local_resolution_by_name(
             SyntaxKind::FOR_EXPR | SyntaxKind::MATCH_ARM | SyntaxKind::LET_EXPR => {
                 if let Some(off) = find_pat_binding_offset(tree, src, anc, var_name)
                     && off < ref_offset
-                    && let Some(res) = resolve_local_in_tree(tree, src, off)
+                    && let Some(res) =
+                        resolve_local_in_tree_with_cfg(tree, src, off, None, cfg_eval)
                 {
                     return Some(res);
                 }
@@ -4487,6 +4584,7 @@ pub(super) fn resolve_format_arg_local_at_cursor(
     tree: &SyntaxTree,
     src: &str,
     byte_offset: u32,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<LocalVarResolution> {
     let tid = tree
         .find_token_at(byte_offset)
@@ -4523,7 +4621,7 @@ pub(super) fn resolve_format_arg_local_at_cursor(
         return None;
     }
     let mc_start = tree.nodes[mc_nid as usize].byte_start;
-    find_enclosing_local_resolution_by_name(tree, src, mc_nid, mc_start, &cap_name)
+    find_enclosing_local_resolution_by_name(tree, src, mc_nid, mc_start, &cap_name, cfg_eval)
 }
 
 /// Collect all implicit `{local}` format-string capture spans inside the enclosing function
@@ -4532,6 +4630,7 @@ pub(super) fn collect_format_arg_captures_for_local(
     tree: &SyntaxTree,
     src: &str,
     local: &LocalVarResolution,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<(u32, u32)> {
     let Some(decl_tid) = tree.find_token_at(local.decl_start) else {
         return Vec::new();
@@ -4550,7 +4649,7 @@ pub(super) fn collect_format_arg_captures_for_local(
         return Vec::new();
     };
     let mut out = Vec::new();
-    collect_format_captures_rec(tree, src, root, local, &mut out);
+    collect_format_captures_rec(tree, src, root, local, cfg_eval, &mut out);
     out.sort_unstable();
     out.dedup();
     out
@@ -4561,10 +4660,14 @@ fn collect_format_captures_rec(
     src: &str,
     nid: u32,
     local: &LocalVarResolution,
+    cfg_eval: Option<&dyn Fn(&str) -> bool>,
     out: &mut Vec<(u32, u32)>,
 ) {
     let node = &tree.nodes[nid as usize];
     if node.byte_end <= local.decl_start {
+        return;
+    }
+    if node.kind == SyntaxKind::LET_STMT && node_is_inactive_cfg(tree, src, nid, cfg_eval) {
         return;
     }
     if node.kind == SyntaxKind::MACRO_CALL
@@ -4589,6 +4692,7 @@ fn collect_format_captures_rec(
                                 nid,
                                 node.byte_start,
                                 &local.name,
+                                cfg_eval,
                             )
                             .is_some_and(|r| r.decl_start == local.decl_start)
                         {
@@ -4601,7 +4705,7 @@ fn collect_format_captures_rec(
         return;
     }
     for ch in tree.child_nodes(nid) {
-        collect_format_captures_rec(tree, src, ch, local, out);
+        collect_format_captures_rec(tree, src, ch, local, cfg_eval, out);
     }
 }
 

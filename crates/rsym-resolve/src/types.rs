@@ -280,6 +280,57 @@ pub struct PositionTargetResolution {
     pub incomplete: Vec<String>,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Concrete unverified candidate site recorded during Stage 2 reference verification
+/// when detailed explain evidence is requested (`--explain`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnverifiedSite {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub col: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub enclosing_fn: String,
+    pub reason: String,
+}
+
+/// Structured audit counters explaining how a reference search narrowed and verified
+/// candidates, allowing callers and coding agents to distinguish genuinely unused symbols
+/// from pruned, unresolved, skipped, or cfg-inactive sites.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SearchEvidence {
+    /// Raw postings decoded from `world.ridx` (primary + derive + alias names) before filtering.
+    pub postings_seen: usize,
+    /// Postings surviving Stage 1 syntactic context filtering (`ctx_mask`) plus synthetic entries.
+    pub context_candidates: usize,
+    /// Deduplicated candidates surviving visibility, module-scope, and reachability pruning.
+    pub reachable_candidates: usize,
+    /// Candidate function bodies and item scopes actually opened and verified in Stage 2.
+    pub bodies_checked: usize,
+    /// Verified matching reference sites.
+    pub verified_hits: usize,
+    /// Candidate occurrences rejected as proven mismatches (`ReceiverVerify::Mismatched` / path mismatch).
+    pub rejected_mismatches: usize,
+    /// Candidate occurrences left unresolved (`ReceiverVerify::Unresolved`, macro unexpanded, etc.).
+    pub unresolved_sites: usize,
+    /// Reachable candidates not verified (stopped early by `limit`/cancel, oversized body, or unreadable source).
+    pub skipped_candidates: usize,
+    /// Concrete unverified candidate locations (populated when explain mode is enabled; capped at 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_sites: Vec<UnverifiedSite>,
+    /// `true` when more than 64 unverified sites were observed and the site list was capped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified_sites_truncated: bool,
+    /// Engine-level safety blockers discovered during search or target classification
+    /// (e.g. `constructor_filtered`, `trait_impl_member`, `entry_point_target`, `local_opaque_macro`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit_blockers: Vec<String>,
+}
+
 /// Complete reference search report including pruning and re-parse telemetry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RefsReport {
@@ -294,6 +345,8 @@ pub struct RefsReport {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub incomplete: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<SearchEvidence>,
 }
 
 /// Incoming caller edge for LSP `callHierarchy/incomingCalls`.

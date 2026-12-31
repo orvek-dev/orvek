@@ -3016,12 +3016,53 @@ pub(super) fn extract_head_path_from_type_str(ty_str: &str) -> Option<(Vec<&str>
 /// Zero-parse reverse extraction of the qualifier immediately preceding `::ident`,
 /// supporting both plain/turbofish paths (`AliasS::build`, `crate::foo::Bar::<T>::new`)
 /// and UFCS forms (`<Runtime>::spawn`, `<Runtime as MyTrait>::spawn`).
+fn trim_end_trivia(mut s: &str) -> &str {
+    loop {
+        let trimmed =
+            s.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200E}' | '\u{200F}'));
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        // Strip trailing nested `/* ... */` block comment.
+        if s.ends_with("*/") {
+            let bytes = s.as_bytes();
+            let mut i = bytes.len().saturating_sub(2);
+            let mut depth = 1usize;
+            while i >= 2 && depth > 0 {
+                if bytes[i - 2] == b'*' && bytes[i - 1] == b'/' {
+                    depth += 1;
+                    i -= 2;
+                } else if bytes[i - 2] == b'/' && bytes[i - 1] == b'*' {
+                    depth -= 1;
+                    i -= 2;
+                } else {
+                    i -= 1;
+                }
+            }
+            if depth == 0 {
+                s = &s[..i];
+                continue;
+            }
+        }
+        // Strip trailing `// ...` line comment if the final line starts with `//` (after code/ws).
+        let line_start = s.rfind('\n').map_or(0, |p| p + 1);
+        let tail = &s[line_start..];
+        if let Some(rel_sl) = tail.find("//")
+            && !tail[..rel_sl].contains('"')
+        {
+            s = &s[..line_start + rel_sl];
+            continue;
+        }
+        break;
+    }
+    s
+}
+
 pub(super) fn extract_qualifier_before(src: &str, byte_off: usize) -> Option<QualifierBefore<'_>> {
-    let mut s = src
-        .get(..byte_off)?
-        .trim_end()
-        .strip_suffix("::")?
-        .trim_end();
+    let before = src.get(..byte_off)?;
+    let before = before.strip_suffix("r#").unwrap_or(before);
+    let mut s = trim_end_trivia(trim_end_trivia(before).strip_suffix("::")?);
     if s.is_empty() {
         return None;
     }

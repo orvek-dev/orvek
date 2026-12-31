@@ -3,48 +3,60 @@
   <img src="docs/assets/rsym-banner-light.svg" alt="rsym — Rust code navigation for editors and agents" width="100%" />
 </picture>
 
-**rsym** is an experimental, low-memory Rust language server and command-line code navigation tool.
+**rsym** is a Rust semantic navigation engine built around an immutable, memory-mapped index.
 
-It builds a memory-mapped index for fast cross-crate navigation, runs on-demand type inference via a temporary per-query [`ra-ap-rustc_next_trait_solver`](docs/architecture.md) arena (no Salsa, no resident syntax trees), and exposes a structured JSON interface for coding agents.
+Index a workspace once, then navigate it from your editor (`rsym lsp`), your terminal, or multiple independent coding agents (`rsym --format agent`). Published snapshots are read without an inter-process reader lock, and on-demand type inference runs inside a temporary per-query [`ra-ap-rustc_next_trait_solver`](docs/architecture.md) arena (no Salsa, no resident syntax trees).
 
-> **Limitations:** rsym prioritizes fast cross-crate navigation and low resident memory. Complex proc-macros, deeply nested trait/type inference, and single-active-config feature selection (`--target` / `--features` / `--all-features` / `.rsym.toml`) can leave inactive `#[cfg]` files or unexpanded macro sites incomplete. Multi-root LSP sessions isolate each `workspaceFolder` independently (cross-root navigation between separate Cargo workspaces is not linked), and semantic highlighting and formatting are out of scope. `rust-analyzer` remains the recommended choice for a full Rust IDE experience.
+> **Limitations & Non-Goals:** rsym prioritizes fast cross-crate navigation, low resident memory, and multi-process sharing — not full IDE feature parity. Complex proc-macros, deeply nested trait/type inference, and single-active-config feature selection (`--target` / `--features` / `--all-features` / `.rsym.toml`) can leave inactive `#[cfg]` files or unexpanded macro sites incomplete. Multi-root LSP sessions isolate each `workspaceFolder` independently (cross-root navigation between separate Cargo workspaces is not linked), and semantic highlighting, formatting, resident AST/Salsa databases, and giant hand-maintained proc-macro rule registries are explicitly out of scope. `rust-analyzer` remains the recommended choice for a full Rust IDE experience.
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#when-to-use-rsym-vs-rust-analyzer">When to use</a> · <a href="#editor-setup">Editors</a> ·
+  <a href="#quick-start">Quick start</a> · <a href="#how-rsym-compares">How it compares</a> · <a href="#editor-setup">Editors</a> ·
   <a href="#agent-cli">CLI</a> · <a href="#benchmarks--semantic-evaluation">Benchmarks</a> · <a href="#architecture">Architecture</a> · <a href="#workspace-trust">Workspace trust</a>
 </p>
 
 ## Quick start
 
-rsym is currently installed from source (requires Rust 1.96 or newer; installs both `rsym` and `rsym-lsp`):
+### Prebuilt binaries (macOS arm64, Linux x86_64 glibc/musl, Linux aarch64, Windows x86_64)
 
 ```sh
-cargo install --git https://github.com/rsym-dev/rsym rsym --locked
+# macOS / Linux (installs both `rsym` and `rsym-lsp` to ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/rsym-dev/rsym/main/scripts/install.sh | sh
 rustup component add rust-src
 ```
 
-> Prebuilt binaries (`cargo binstall rsym`, [`scripts/install.sh`](scripts/install.sh) for Linux `x86_64` glibc + static `musl`, Linux `aarch64`, and macOS `arm64`, plus [`scripts/install.ps1`](scripts/install.ps1) for Windows `x86_64`) will become active once `v0.1.0` is published on [GitHub Releases](https://github.com/rsym-dev/rsym/releases).
+```powershell
+# Windows (PowerShell, x86_64)
+irm https://raw.githubusercontent.com/rsym-dev/rsym/main/scripts/install.ps1 | iex
+rustup component add rust-src
+```
+
+- **VS Code**: install directly from the [VS Code Marketplace (`rsym-dev.rsym`)](https://marketplace.visualstudio.com/items?itemName=rsym-dev.rsym) (bundles platform binaries; no separate CLI install needed).
+- **Release archives & checksums**: download directly from [GitHub Releases](https://github.com/rsym-dev/rsym/releases).
+- **Build from source** (requires Rust 1.96+): `cargo install --git https://github.com/rsym-dev/rsym rsym --locked`.
 
 From a Rust workspace (for example, an rsym checkout), build the index and run queries:
 
 ```sh
 rsym index
 rsym def NavEngine::open
+rsym refs NavEngine::snapshot_id --explain
 rsym calls in NavEngine::open --limit 3
 ```
 
 Initial `rsym index` invokes `cargo metadata` (trying `--offline` first, with online fallback unless `CARGO_NET_OFFLINE=true` is set) and `rustc --print cfg`, while build scripts (`build.rs`) and procedural macro dylibs remain disabled by default. Navigation queries run offline. rsym writes `.rsym/.gitignore` and `CACHEDIR.TAG` automatically so `.rsym/` stays out of `git status`. In an rsym checkout, `NavEngine::open` resolves to [`engine/mod.rs`](crates/rsym-resolve/src/engine/mod.rs).
 
-## When to use rsym vs rust-analyzer
+## How rsym compares
 
-| If you need… | Start with |
-| --- | --- |
-| Cross-crate navigation with a small resident memory footprint (large repos, laptops, multiple git worktrees) | **rsym** |
-| Scriptable definitions, references, and call graphs without a running language server | **rsym CLI** |
-| Navigation with background Cargo checks and compiled procedural macros disabled by default | **rsym** |
-| Full IDE semantics, complex proc-macro expansion, semantic highlighting, formatting, or broad assists | **rust-analyzer** |
+Different tools optimize for different ownership models of Rust semantic state:
 
-You can keep `rust-analyzer` in your editor and use rsym’s CLI alongside it.
+| Tool | Architecture & State Ownership | Best fit |
+| --- | --- | --- |
+| **[`rust-analyzer`](https://github.com/rust-lang/rust-analyzer)** | Pure in-memory Salsa incremental DB (1–4 GiB RAM on large repos) | Full Rust IDE experience, complex proc-macros, semantic highlighting, formatting, broad assists |
+| **[`rust-glancer`](https://github.com/rust-glancer/rust-glancer)** | Persistent incremental query engine (`ajika` on `redb`), per-workspace engine subprocess (`<100 MiB` idle target), declarative proc-macro registry | Low-memory full-IDE editor experience (including semantic highlighting, formatting, and live unsaved trait-impl analysis) |
+| **Tree-sitter / search CLIs (`rg`, `ast-grep`, `probe`, `codanna`)** | Fast syntactic/text/BM25/vector scanning without a Rust trait solver | Multi-language search, literal/comment grep, zero-index exploration |
+| **`rsym`** | Immutable zero-copy `mmap` index (`world.ridx` + per-crate CAS shards) + ephemeral per-query trait solver arena | **One index shared lock-free across your editor (`rsym lsp`), terminal, multi-worktree repos, and parallel offline coding agents (`rsym --format agent`, `refs --explain`, `impact --between`)** |
+
+You can keep `rust-analyzer` (or `rust-glancer`) in your editor and use rsym’s CLI alongside it.
 
 ## Editor setup
 
@@ -183,7 +195,7 @@ rsym --format agent --max-bytes 16384 calls in NavEngine::open --limit 100
 
 </details>
 
-The [agent guide](SKILL.md) documents all 8 query families (`symbols`, `def` / `hover` alias, `refs`, `impls`, `calls`, `outline`, `impact` including `--diff <rev>`, `--changed-files <paths...>`, and `--max-ms` / `--max-candidates` compute budgets, and generation-honest `batch` for single-world-open stdin JSONL queries), addressing modes, and exit codes.
+The [agent guide](SKILL.md) documents all 8 query families (`symbols`, `def` / `hover` alias, auditable `refs` with `--explain` coverage & `safe_to_assume_unused`, `impls`, `calls`, `outline`, `impact` including `--diff <rev>`, `--changed-files <paths...>`, dual-snapshot semantic diff `--between <BASE> <HEAD>` for deleted-file callers & unchanged-text dispatch rebinding, and `--max-ms` / `--max-candidates` compute budgets, plus generation-honest `batch` for single-world-open stdin JSONL queries), addressing modes, and exit codes.
 
 ## Benchmarks & Semantic Evaluation
 
@@ -193,7 +205,7 @@ rsym is evaluated against `rust-analyzer` SCIP indexes, upstream `rust-analyzer`
 
 ### Find All References in Zed
 
-Single-symbol interactive measurement on `SourceRoot` (`crates/base-db/src/input.rs:93:14`) inside a modified `rust-analyzer` source snapshot (`1d49649b8859`, based on `5964147a2155`). Medians across 5 alternating runs, timed **after indexing completed** (startup and indexing excluded), with background checks, build scripts, and procedural macros disabled on both servers. Both servers returned 35 matching reference locations across 10 files plus 1 declaration location (with differing selection ranges on line 93). See [Methodology](bench/README.md#find-all-references-in-zed) and [Raw measurements (CSV)](bench/results/zed-references.csv); the screen recording will be hosted as a release asset upon `v0.1.0`.
+Single-symbol interactive measurement on `SourceRoot` (`crates/base-db/src/input.rs:93:14`) inside a modified `rust-analyzer` source snapshot (`1d49649b8859`, based on `5964147a2155`). Medians across 5 alternating runs, timed **after indexing completed** (startup and indexing excluded), with background checks, build scripts, and procedural macros disabled on both servers. Both servers returned 35 matching reference locations across 10 files plus 1 declaration location (with differing selection ranges on line 93). See [Methodology](bench/README.md#find-all-references-in-zed) and [Raw measurements (CSV)](bench/results/zed-references.csv).
 
 | Metric (median of 5 runs, single symbol `SourceRoot`) | rsym 0.1.0 | rust-analyzer 1.100.1 |
 | --- | ---: | ---: |
@@ -228,7 +240,7 @@ Evaluation spans three repository sets (plus `--all-features` runs on `tower`, `
 
 <details><summary><strong>LSP comparison & indexing snapshots (macOS arm64 public baseline)</strong></summary>
 
-These snapshots were captured on `macOS arm64` against the `rsym` workspace (`254,118` workspace Rust LOC; `1,460,505` indexed LOC across `132` crates including dependencies & sysroot) and a `308`-crate `rust-analyzer` tree (`2,753,018` indexed LOC). Raw JSON: [`bench/results/parity_macos_arm64.json`](bench/results/parity_macos_arm64.json) · [`bench/results/baseline_macos_arm64.json`](bench/results/baseline_macos_arm64.json).
+These unloaded `macOS arm64` snapshots were captured on `2026-12-29` against the `rsym` workspace (`254,118` workspace Rust LOC; `1,460,505` indexed LOC across `132` crates including dependencies & sysroot) and a `308`-crate `rust-analyzer` tree (`2,753,018` indexed LOC). Raw JSON: [`bench/results/parity_macos_arm64.json`](bench/results/parity_macos_arm64.json) · [`bench/results/baseline_macos_arm64.json`](bench/results/baseline_macos_arm64.json).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-compare-dark.svg" />

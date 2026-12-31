@@ -20,7 +20,7 @@ use crate::cursor::{CursorAnalysis, CursorTarget, analyze_cursor_in_tree};
 use crate::locals::{
     GenericParamResolution, LocalRenameEdit, LocalRenameOutcome, LocalRenamePrepare,
     local_rename_checked_in_tree_with, prepare_local_rename_in_tree_with,
-    resolve_generic_type_param_in_tree, resolve_local_in_tree, resolve_local_name_in_tree,
+    resolve_generic_type_param_in_tree, resolve_local_in_tree, resolve_local_name_in_tree_with_cfg,
 };
 use crate::module_tree::CrateModTree;
 use crate::overlay::{DirtyOverlay, OverlayFile, is_overlay_def};
@@ -395,8 +395,18 @@ pub struct NavEngine {
 impl NavEngine {
     /// Open a merged `world.ridx` super-index for semantic navigation queries.
     pub fn open(world_path: &Path) -> io::Result<Self> {
+        Self::open_with_shards_dir(world_path, None)
+    }
+
+    pub fn open_with_shards_dir(
+        world_path: &Path,
+        shards_dir_override: Option<&Path>,
+    ) -> io::Result<Self> {
         let world_sig = rsym_store::world_file_sig(world_path);
-        let world = Arc::new(MmapWorld::open(world_path)?);
+        let world = Arc::new(MmapWorld::open_with_shards_dir(
+            world_path,
+            shards_dir_override,
+        )?);
         let cache = Arc::new(ShardCache::new(Arc::clone(&world)));
         let resolver = Resolver::new(Arc::clone(&cache));
         Ok(Self {

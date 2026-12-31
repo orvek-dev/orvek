@@ -23,7 +23,7 @@ use crate::overlay::{DirtyOverlay, is_overlay_def};
 use crate::sig::{TypeExpr, parse_impl_header, strip_raw_ident};
 use crate::syntax_tree::{FileSkeletonParse, SyntaxTree};
 use crate::tier2;
-use crate::types::{GlobalDefId, Location, RefHit, ResolvedDef};
+use crate::types::{GlobalDefId, Location, RefHit, ResolvedDef, SearchEvidence};
 
 use super::call_hierarchy::classify_call_site_in_tree;
 use super::scan::{
@@ -41,7 +41,13 @@ use super::verify::{
     FastConcreteRejectCache, FastDotCheck, FastDotMemberReq, MacroTtVerifyReq, VerifyScope,
     VerifySite, VerifyTarget,
 };
-use super::{OutgoingCallSiteKind, ReceiverVerify, Stage2Cursor, Stage2Sink};
+use super::{OutgoingCallSiteKind, ReceiverVerify, Stage2Cursor, Stage2EvidenceTrack, Stage2Sink};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Stage1PruneStats {
+    pub(super) postings_seen: usize,
+    pub(super) context_candidates: usize,
+}
 
 type QualSelfCacheKey = (u16, u32, Vec<String>, Vec<String>, bool);
 type ScopeCtxEntry = (u32, Vec<String>, Option<u32>);
@@ -57,6 +63,8 @@ pub(super) struct Stage2VerifyReq<'a> {
     pub overlay: Option<&'a DirtyOverlay>,
     pub cancel: Option<&'a AtomicBool>,
     pub include_snippets: bool,
+    pub deadline: Option<std::time::Instant>,
+    pub max_candidates: Option<usize>,
 }
 
 /// Request bundle for [`NavEngine::scan_source_refs_verified`].
@@ -104,6 +112,7 @@ struct Stage2CursorOut<'a> {
     sink: &'a mut Stage2Sink,
     incomplete_set: &'a mut FxHashSet<&'static str>,
     truncated: &'a mut bool,
+    evidence: &'a mut Stage2EvidenceTrack,
 }
 
 #[derive(Clone, Copy)]
@@ -1309,18 +1318,39 @@ impl NavEngine {
     }
 
     pub(super) fn run_stage1_prune(&self, meta: &RefMeta) -> Vec<(u32, u16)> {
+        self.run_stage1_prune_with_stats(meta).0
+    }
+
+    pub(super) fn run_stage1_prune_with_stats(
+        &self,
+        meta: &RefMeta,
+    ) -> (Vec<(u32, u16)>, Stage1PruneStats) {
         let mut raw_postings = Vec::new();
         self.world
             .decode_ident_postings_u32(hash64_str(&meta.ident), &mut raw_postings);
+        let mut postings_seen = raw_postings.len();
 
         // Context-tag mask derived from `DefKind` + receiver.
         let mut required_ctx: u8 = if !meta.has_resolved_target {
             0xFF
         } else {
             match meta.kind {
-                DefKind::Fn if meta.is_inherent_assoc && !meta.has_self => CTX_QUALIFIED_SEG,
-                DefKind::Fn if meta.is_trait_method && !meta.has_self => CTX_QUALIFIED_SEG,
-                DefKind::Fn if meta.has_self => CTX_METHOD_CALL | CTX_QUALIFIED_SEG,
+                DefKind::Fn if meta.is_inherent_assoc && !meta.has_self => {
+                    // Include `CTX_PATH_SEG` so `Type::make::<u8>()` (turbofish) is never
+                    // dropped even on pre-existing indexes where `next_is_colon2` ran first.
+                    CTX_QUALIFIED_SEG | CTX_PATH_SEG
+                }
+                DefKind::Fn if meta.is_trait_method && !meta.has_self => {
+                    CTX_QUALIFIED_SEG | CTX_PATH_SEG
+                }
+                DefKind::Fn if meta.has_self => {
+                    // Include `CTX_TYPE` (`0x08`) so qualified turbofish calls like
+                    // `Type::method::<T>(&val)` (tagged `CTX_TYPE | CTX_PATH_SEG = 0x09`
+                    // in `f1-s1` because `next_is_colon2` precedes `prev_is_colon2`) are
+                    // never pruned on existing v0.1.0 or freshly built `f1-s1` indexes,
+                    // while plain `CTX_PATH_SEG` (`0x01`) and `CTX_FIELD` (`0x04`) stay pruned.
+                    CTX_METHOD_CALL | CTX_QUALIFIED_SEG | CTX_TYPE
+                }
                 DefKind::Fn => CTX_PATH_SEG | CTX_IMPORT,
                 DefKind::TypeAlias if meta.is_inherent_assoc || meta.is_trait_method => {
                     CTX_TYPE | CTX_PATH_SEG | CTX_QUALIFIED_SEG
@@ -1367,6 +1397,7 @@ impl NavEngine {
             let mut derive_postings = Vec::new();
             self.world
                 .decode_ident_postings_u32(hash64_str(dname), &mut derive_postings);
+            postings_seen += derive_postings.len();
             for &(fid, fn_idx, _) in &derive_postings {
                 candidates.push((fid, fn_idx));
             }
@@ -1385,6 +1416,7 @@ impl NavEngine {
             for alias_name in unique_names {
                 self.world
                     .decode_ident_postings_u32(hash64_str(alias_name), &mut alias_postings);
+                postings_seen += alias_postings.len();
                 if alias_postings.is_empty() {
                     continue;
                 }
@@ -1460,6 +1492,7 @@ impl NavEngine {
         }
 
         // Visibility & Crate Reachability Mask.
+        let context_candidates = candidates.len();
         if let Some(def_crate) = meta.def_crate {
             let ws_files = self.world.ws_files();
             match meta.vis {
@@ -1550,14 +1583,28 @@ impl NavEngine {
 
         candidates.sort_unstable();
         candidates.dedup();
-        candidates
+        (
+            candidates,
+            Stage1PruneStats {
+                postings_seen,
+                context_candidates,
+            },
+        )
     }
 
-    pub(super) fn run_stage2_verify(
+    pub(super) fn run_stage2_verify_with_evidence(
         &self,
         req: Stage2VerifyReq<'_>,
+        s1_stats: Stage1PruneStats,
+        collect_evidence: bool,
         loc_cache: &mut EphemeralLineCache,
-    ) -> (usize, Vec<RefHit>, bool, Vec<String>) {
+    ) -> (
+        usize,
+        Vec<RefHit>,
+        bool,
+        Vec<String>,
+        Option<SearchEvidence>,
+    ) {
         let Stage2VerifyReq {
             meta,
             target_id,
@@ -1567,6 +1614,8 @@ impl NavEngine {
             overlay,
             cancel,
             include_snippets,
+            deadline,
+            max_candidates,
         } = req;
         let module_super_files = self.module_super_ws_files(meta);
         let mut cursor = Stage2Cursor::new(
@@ -1582,13 +1631,50 @@ impl NavEngine {
                 include_snippets,
             },
         );
+        cursor.deadline = deadline;
+        cursor.max_candidates = max_candidates;
+        cursor.evidence.collect_sites = collect_evidence;
         self.step_stage2_cursor(&mut cursor, overlay, loc_cache, cancel, None);
+        // In explain / semantic-diff audit mode, scan reachable workspace files for string-literal
+        // attribute callbacks (`#[serde(skip_serializing_if = "foo")]`, `#[serde(with = "mod")]`)
+        // and implicit format captures (`eprintln!("{MY_CONST}")`) — even when ordinary Rust hits
+        // were already verified (so mixed targets like `ERROR_CAT_TAG_PREFIX` / `PROGRESS_TOKEN`
+        // never undercount or report falsely complete coverage).
+        if collect_evidence
+            && !cursor.truncated
+            && meta.has_resolved_target
+            && matches!(
+                meta.kind,
+                DefKind::Const | DefKind::Static | DefKind::Fn | DefKind::Module
+            )
+        {
+            self.audit_string_and_attr_references(meta, overlay, &mut cursor);
+        }
         let incomplete = cursor.incomplete_sorted();
         let hits = match cursor.sink {
             Stage2Sink::Refs { hits, .. } => hits,
             Stage2Sink::IncomingCalls { .. } => Vec::new(),
         };
-        (cursor.fns_parsed, hits, cursor.truncated, incomplete)
+        let evidence = collect_evidence.then(|| SearchEvidence {
+            postings_seen: s1_stats.postings_seen,
+            context_candidates: s1_stats.context_candidates,
+            reachable_candidates: candidates.len(),
+            bodies_checked: cursor.fns_parsed + cursor.evidence.item_scopes_checked,
+            verified_hits: hits.len(),
+            rejected_mismatches: cursor.evidence.rejected_mismatches,
+            unresolved_sites: cursor.evidence.unresolved_sites,
+            skipped_candidates: cursor.evidence.skipped_candidates,
+            unverified_sites: cursor.evidence.unverified_sites,
+            unverified_sites_truncated: cursor.evidence.unverified_sites_truncated,
+            audit_blockers: Vec::new(),
+        });
+        (
+            cursor.fns_parsed,
+            hits,
+            cursor.truncated,
+            incomplete,
+            evidence,
+        )
     }
 
     /// Sound crate-scoped check: could `ident` possibly resolve to `target_qual` via a reachable
@@ -1778,7 +1864,7 @@ impl NavEngine {
             if is_same_as_def(target.target_def, file_path, m.byte_off, Some(file_src)) {
                 continue;
             }
-            if !self.verify_stage2_item_match(
+            match self.verify_stage2_item_match(
                 ItemMatchCtx {
                     crate_id,
                     local_fid,
@@ -1792,7 +1878,30 @@ impl NavEngine {
                 &mut item_verify_tree,
                 out.incomplete_set,
             ) {
-                continue;
+                ReceiverVerify::Matched => {}
+                ReceiverVerify::Mismatched => {
+                    out.evidence.rejected_mismatches += 1;
+                    continue;
+                }
+                ReceiverVerify::Unresolved => {
+                    let (line, col) = if out.evidence.collect_sites {
+                        item_line_idx
+                            .get_or_insert_with(|| LineIndex::new(file_src))
+                            .line_col(m.byte_off)
+                    } else {
+                        (0, 0)
+                    };
+                    let reason = if m.in_macro_tt {
+                        "macro_unexpanded"
+                    } else if target.meta.kind == DefKind::Field && m.record_path.is_some() {
+                        "path_type_unresolved"
+                    } else {
+                        "receiver_type_unresolved"
+                    };
+                    out.evidence
+                        .record_unverified(file_path, line, col, String::new(), reason);
+                    continue;
+                }
             }
             if let Stage2Sink::Refs {
                 include_snippets, ..
@@ -1982,10 +2091,36 @@ impl NavEngine {
                 && cursor.candidates[cursor.next_idx].0 == run_ws_fid
             {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    cursor.evidence.skipped_candidates +=
+                        cursor.candidates.len().saturating_sub(cursor.next_idx);
                     cursor.truncated = true;
                     return Some(true);
                 }
+                if cursor
+                    .deadline
+                    .is_some_and(|dl| std::time::Instant::now() >= dl)
+                {
+                    cursor.evidence.skipped_candidates +=
+                        cursor.candidates.len().saturating_sub(cursor.next_idx);
+                    cursor.truncated = true;
+                    cursor.incomplete_set.insert("compute_budget_time_exceeded");
+                    return Some(true);
+                }
+                if cursor
+                    .max_candidates
+                    .is_some_and(|cap| cursor.fns_parsed >= cap)
+                {
+                    cursor.evidence.skipped_candidates +=
+                        cursor.candidates.len().saturating_sub(cursor.next_idx);
+                    cursor.truncated = true;
+                    cursor
+                        .incomplete_set
+                        .insert("compute_budget_candidates_exceeded");
+                    return Some(true);
+                }
                 if cursor.sink.at_limit() {
+                    cursor.evidence.skipped_candidates +=
+                        cursor.candidates.len().saturating_sub(cursor.next_idx);
                     cursor.truncated = true;
                     return Some(true);
                 }
@@ -2096,6 +2231,15 @@ impl NavEngine {
                     if (meta.is_proc_macro_attr || meta.is_proc_macro_derive)
                         && fentry.byte_len > 1024 * 1024
                     {
+                        cursor.incomplete_set.insert("oversized_body");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "oversized_body",
+                        );
                         continue;
                     }
                     read_buf.clear();
@@ -2103,6 +2247,15 @@ impl NavEngine {
                         .and_then(|mut f| f.read_to_end(&mut read_buf))
                         .is_err()
                     {
+                        cursor.incomplete_set.insert("stale_source");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "unreadable_source",
+                        );
                         continue;
                     }
                     let allow_super = cursor.module_super_files.contains(&ws_fid)
@@ -2144,6 +2297,15 @@ impl NavEngine {
                         continue;
                     }
                     let Ok(file_src) = std::str::from_utf8(&read_buf) else {
+                        cursor.incomplete_set.insert("stale_source");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "invalid_utf8",
+                        );
                         continue;
                     };
                     if meta.kind == DefKind::Module
@@ -2331,6 +2493,7 @@ impl NavEngine {
                             continue;
                         }
                     }
+                    cursor.evidence.item_scopes_checked += 1;
                     let (matches, saw_unverified_macro) = scan_item_level_refs_with_macro_flag(
                         file_src,
                         meta,
@@ -2339,6 +2502,13 @@ impl NavEngine {
                     );
                     if saw_unverified_macro {
                         cursor.incomplete_set.insert("macro_unexpanded");
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "macro_unexpanded",
+                        );
                     }
                     if self.emit_verified_item_matches(
                         Stage2Target {
@@ -2354,18 +2524,39 @@ impl NavEngine {
                             sink: &mut cursor.sink,
                             incomplete_set: &mut cursor.incomplete_set,
                             truncated: &mut cursor.truncated,
+                            evidence: &mut cursor.evidence,
                         },
                     ) {
+                        cursor.evidence.skipped_candidates +=
+                            cursor.candidates.len().saturating_sub(cursor.next_idx);
                         return Some(true);
                     }
                     continue;
                 }
 
                 if fn_idx >= fentry.fn_count {
+                    cursor.incomplete_set.insert("stale_source");
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "stale_source",
+                    );
                     continue;
                 }
                 let span_idx = fentry.fn_base as usize + fn_idx as usize;
                 let Some(span) = fn_spans.get(span_idx) else {
+                    cursor.incomplete_set.insert("stale_source");
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "stale_source",
+                    );
                     continue;
                 };
                 if span.body_len == 0 {
@@ -2373,6 +2564,23 @@ impl NavEngine {
                 }
                 if span.body_len > 256 * 1024 {
                     cursor.incomplete_set.insert("oversized_body");
+                    cursor.evidence.skipped_candidates += 1;
+                    let (line, col) = if cursor.evidence.collect_sites {
+                        file_loc_cache
+                            .get_or_load(file_path)
+                            .map(|(_, idx)| idx.line_col(span.body_start))
+                            .unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    let enc = if cursor.evidence.collect_sites {
+                        self.lookup_enclosing_fn_name(fentry.crate_id, file_path, span.body_start)
+                    } else {
+                        String::new()
+                    };
+                    cursor
+                        .evidence
+                        .record_unverified(file_path, line, col, enc, "oversized_body");
                     continue;
                 }
 
@@ -2391,15 +2599,40 @@ impl NavEngine {
                     open_file_id = Some(ws_fid);
                 }
                 let Some(ref f) = open_file else {
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "unreadable_source",
+                    );
                     continue;
                 };
 
                 read_buf.resize(span.body_len as usize, 0);
                 if read_exact_at_file(f, &mut read_buf, span.body_start as u64).is_err() {
                     cursor.incomplete_set.insert("stale_source");
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "stale_source",
+                    );
                     continue;
                 }
                 let Ok(body_str) = std::str::from_utf8(&read_buf) else {
+                    cursor.incomplete_set.insert("stale_source");
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "invalid_utf8",
+                    );
                     continue;
                 };
                 if !self.step_stage2_fn_body_prefilter(
@@ -2489,7 +2722,10 @@ impl NavEngine {
                                     fast_matched_offsets.insert(m.byte_off);
                                     true
                                 }
-                                FastDotCheck::Mismatched => false,
+                                FastDotCheck::Mismatched => {
+                                    cursor.evidence.rejected_mismatches += 1;
+                                    false
+                                }
                                 FastDotCheck::Unknown => true,
                             }
                         } else {
@@ -2695,8 +2931,11 @@ impl NavEngine {
                         sink: &mut cursor.sink,
                         incomplete_set: &mut cursor.incomplete_set,
                         truncated: &mut cursor.truncated,
+                        evidence: &mut cursor.evidence,
                     },
                 ) {
+                    cursor.evidence.skipped_candidates +=
+                        cursor.candidates.len().saturating_sub(cursor.next_idx);
                     return Some(true);
                 }
             }
@@ -3077,6 +3316,7 @@ impl NavEngine {
                     }
                 };
                 if !keep {
+                    out.evidence.rejected_mismatches += 1;
                     continue;
                 }
             }
@@ -3218,21 +3458,93 @@ impl NavEngine {
                     })
                 };
                 if !ok {
+                    if out.evidence.collect_sites
+                        && !m.in_assoc_type_binding
+                        && meta.is_inherent_assoc
+                        && matches!(
+                            self.verify_stage2_assoc_path_hit_verdict(
+                                (fentry.crate_id, file_path, m.byte_off),
+                                VerifyTarget {
+                                    meta,
+                                    target_id: tid,
+                                },
+                                overlay,
+                                file_loc_cache,
+                            ),
+                            ReceiverVerify::Unresolved
+                        )
+                    {
+                        out.incomplete_set.insert("path_type_unresolved");
+                        let enc = enclosing_fn_cache
+                            .get_or_insert_with(|| {
+                                self.lookup_enclosing_fn_name(
+                                    fentry.crate_id,
+                                    file_path,
+                                    span.body_start,
+                                )
+                            })
+                            .clone();
+                        let (l, c) = file_loc_cache
+                            .get_or_load(file_path)
+                            .map_or((0, 0), |(_, idx)| idx.line_col(m.byte_off));
+                        out.evidence.record_unverified(
+                            file_path,
+                            l,
+                            c,
+                            enc,
+                            "path_type_unresolved",
+                        );
+                        continue;
+                    }
+                    out.evidence.rejected_mismatches += 1;
                     continue;
                 }
             }
             if meta.kind == DefKind::Field
                 && m.ctx == "field"
                 && let Some((rp_start, rp_end)) = m.record_path
-                && !self.verify_stage2_record_field_hit(
+            {
+                match self.verify_stage2_record_field_hit(
                     (fentry.crate_id, file_path, m.byte_off),
                     (rp_start, rp_end),
                     meta,
                     overlay,
                     file_loc_cache,
-                )
-            {
-                continue;
+                ) {
+                    ReceiverVerify::Matched => {}
+                    ReceiverVerify::Mismatched => {
+                        out.evidence.rejected_mismatches += 1;
+                        continue;
+                    }
+                    ReceiverVerify::Unresolved => {
+                        out.incomplete_set.insert("path_type_unresolved");
+                        let (line, col, enc) = if out.evidence.collect_sites {
+                            let enc = enclosing_fn_cache
+                                .get_or_insert_with(|| {
+                                    self.lookup_enclosing_fn_name(
+                                        fentry.crate_id,
+                                        file_path,
+                                        span.body_start,
+                                    )
+                                })
+                                .clone();
+                            let (l, c) = file_loc_cache
+                                .get_or_load(file_path)
+                                .map_or((0, 0), |(_, idx)| idx.line_col(m.byte_off));
+                            (l, c, enc)
+                        } else {
+                            (0, 0, String::new())
+                        };
+                        out.evidence.record_unverified(
+                            file_path,
+                            line,
+                            col,
+                            enc,
+                            "path_type_unresolved",
+                        );
+                        continue;
+                    }
+                }
             }
             if m.in_macro_tt && matches!(m.ctx, "method_call" | "field") {
                 let t2_verdict = t2_fn.map_or(ReceiverVerify::Unresolved, |t2| {
@@ -3240,7 +3552,10 @@ impl NavEngine {
                 });
                 match t2_verdict {
                     ReceiverVerify::Matched => {}
-                    ReceiverVerify::Mismatched => continue,
+                    ReceiverVerify::Mismatched => {
+                        out.evidence.rejected_mismatches += 1;
+                        continue;
+                    }
                     ReceiverVerify::Unresolved => {
                         if let Some(lfid) = cur_local_fid {
                             let full_src = file_loc_cache
@@ -3266,14 +3581,66 @@ impl NavEngine {
                                 Some(shared_in_scope),
                             ) {
                                 ReceiverVerify::Matched => {}
-                                ReceiverVerify::Mismatched => continue,
+                                ReceiverVerify::Mismatched => {
+                                    out.evidence.rejected_mismatches += 1;
+                                    continue;
+                                }
                                 ReceiverVerify::Unresolved => {
                                     out.incomplete_set.insert("macro_unexpanded");
+                                    let (line, col, enc) = if out.evidence.collect_sites {
+                                        let enc = enclosing_fn_cache
+                                            .get_or_insert_with(|| {
+                                                self.lookup_enclosing_fn_name(
+                                                    fentry.crate_id,
+                                                    file_path,
+                                                    span.body_start,
+                                                )
+                                            })
+                                            .clone();
+                                        let (l, c) = file_loc_cache
+                                            .get_or_load(file_path)
+                                            .map(|(_, idx)| idx.line_col(m.byte_off))
+                                            .unwrap_or((0, 0));
+                                        (l, c, enc)
+                                    } else {
+                                        (0, 0, String::new())
+                                    };
+                                    out.evidence.record_unverified(
+                                        file_path,
+                                        line,
+                                        col,
+                                        enc,
+                                        "macro_unexpanded",
+                                    );
                                     continue;
                                 }
                             }
                         } else {
                             out.incomplete_set.insert("macro_unexpanded");
+                            let (line, col, enc) = if out.evidence.collect_sites {
+                                let enc = enclosing_fn_cache
+                                    .get_or_insert_with(|| {
+                                        self.lookup_enclosing_fn_name(
+                                            fentry.crate_id,
+                                            file_path,
+                                            span.body_start,
+                                        )
+                                    })
+                                    .clone();
+                                let (l, c) = file_loc_cache
+                                    .get_or_load(file_path)
+                                    .map_or((0, 0), |(_, idx)| idx.line_col(m.byte_off));
+                                (l, c, enc)
+                            } else {
+                                (0, 0, String::new())
+                            };
+                            out.evidence.record_unverified(
+                                file_path,
+                                line,
+                                col,
+                                enc,
+                                "macro_unexpanded",
+                            );
                             continue;
                         }
                     }
@@ -3288,14 +3655,67 @@ impl NavEngine {
                         .verify_stage2_hit_receiver(t2, m.byte_off, m.ctx, meta, target_id, overlay)
                     {
                         ReceiverVerify::Matched => {}
-                        ReceiverVerify::Mismatched => continue,
+                        ReceiverVerify::Mismatched => {
+                            out.evidence.rejected_mismatches += 1;
+                            continue;
+                        }
                         ReceiverVerify::Unresolved => {
                             out.incomplete_set.insert("receiver_type_unresolved");
+                            let (line, col, enc) = if out.evidence.collect_sites {
+                                let enc = enclosing_fn_cache
+                                    .get_or_insert_with(|| {
+                                        self.lookup_enclosing_fn_name(
+                                            fentry.crate_id,
+                                            file_path,
+                                            span.body_start,
+                                        )
+                                    })
+                                    .clone();
+                                let (l, c) = file_loc_cache
+                                    .get_or_load(file_path)
+                                    .map(|(_, idx)| idx.line_col(m.byte_off))
+                                    .unwrap_or((0, 0));
+                                (l, c, enc)
+                            } else {
+                                (0, 0, String::new())
+                            };
+                            out.evidence.record_unverified(
+                                file_path,
+                                line,
+                                col,
+                                enc,
+                                "receiver_type_unresolved",
+                            );
                             continue;
                         }
                     }
                 } else {
                     out.incomplete_set.insert("receiver_type_unresolved");
+                    let (line, col, enc) = if out.evidence.collect_sites {
+                        let enc = enclosing_fn_cache
+                            .get_or_insert_with(|| {
+                                self.lookup_enclosing_fn_name(
+                                    fentry.crate_id,
+                                    file_path,
+                                    span.body_start,
+                                )
+                            })
+                            .clone();
+                        let (l, c) = file_loc_cache
+                            .get_or_load(file_path)
+                            .map(|(_, idx)| idx.line_col(m.byte_off))
+                            .unwrap_or((0, 0));
+                        (l, c, enc)
+                    } else {
+                        (0, 0, String::new())
+                    };
+                    out.evidence.record_unverified(
+                        file_path,
+                        line,
+                        col,
+                        enc,
+                        "receiver_type_unresolved",
+                    );
                     continue;
                 }
             }
@@ -3421,10 +3841,13 @@ impl NavEngine {
                     let enclosing_fn = enclosing_fn_cache.get_or_insert_with(|| {
                         self.lookup_enclosing_fn_name(fentry.crate_id, file_path, span.body_start)
                     });
-                    let (line, col) = file_loc_cache
-                        .get_or_load(file_path)
-                        .map(|(_, idx)| idx.line_col(m.byte_off))
-                        .unwrap_or((1, 1));
+                    let (line, col) = match file_loc_cache.get_or_load(file_path) {
+                        Some((_, idx)) => idx.line_col(m.byte_off),
+                        None => {
+                            out.incomplete_set.insert("unreadable_source");
+                            (0, 0)
+                        }
+                    };
                     let snippet = if *include_snippets {
                         file_loc_cache.line_snippet(file_path, line)
                     } else {
@@ -3524,7 +3947,24 @@ impl NavEngine {
                         cursor.truncated = true;
                         return true;
                     }
+                    if cursor
+                        .deadline
+                        .is_some_and(|dl| std::time::Instant::now() >= dl)
+                    {
+                        cursor.truncated = true;
+                        cursor.incomplete_set.insert("compute_budget_time_exceeded");
+                        return true;
+                    }
                     if fentry.byte_len > 512 * 1024 {
+                        cursor.incomplete_set.insert("oversized_body");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            self.world.str_at(fentry.path_off),
+                            0,
+                            0,
+                            String::new(),
+                            "oversized_body",
+                        );
                         continue;
                     }
                     let visible = match meta.def_crate {
@@ -3549,12 +3989,30 @@ impl NavEngine {
                         .and_then(|mut f| f.read_to_end(&mut read_buf))
                         .is_err()
                     {
+                        cursor.incomplete_set.insert("stale_source");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "unreadable_source",
+                        );
                         continue;
                     }
                     if !read_buf.contains(&b'!') || !bytes_contain(&read_buf, ident_bytes) {
                         continue;
                     }
                     let Ok(file_src) = std::str::from_utf8(&read_buf) else {
+                        cursor.incomplete_set.insert("stale_source");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "invalid_utf8",
+                        );
                         continue;
                     };
                     let Some(lfid) = self.local_file_id_for_path(fentry.crate_id, file_path) else {
@@ -3639,14 +4097,19 @@ impl NavEngine {
                         cursor.truncated = true;
                         return true;
                     }
+                    if cursor
+                        .deadline
+                        .is_some_and(|dl| std::time::Instant::now() >= dl)
+                    {
+                        cursor.truncated = true;
+                        cursor.incomplete_set.insert("compute_budget_time_exceeded");
+                        return true;
+                    }
                     if cursor.sink.at_limit() {
                         cursor.truncated = true;
                         return true;
                     }
                     if cursor.scanned_item_files.contains(&ws_fid) {
-                        continue;
-                    }
-                    if fentry.byte_len > 512 * 1024 {
                         continue;
                     }
                     // Respect visibility & crate reachability strictly.
@@ -3685,6 +4148,18 @@ impl NavEngine {
                     if !visible {
                         continue;
                     }
+                    if fentry.byte_len > 512 * 1024 {
+                        cursor.incomplete_set.insert("oversized_body");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            self.world.str_at(fentry.path_off),
+                            0,
+                            0,
+                            String::new(),
+                            "oversized_body",
+                        );
+                        continue;
+                    }
                     let file_path = self.world.str_at(fentry.path_off);
                     if cursor.dirty_paths.contains(file_path) {
                         continue;
@@ -3694,6 +4169,15 @@ impl NavEngine {
                         .and_then(|mut f| f.read_to_end(&mut read_buf))
                         .is_err()
                     {
+                        cursor.incomplete_set.insert("stale_source");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "unreadable_source",
+                        );
                         continue;
                     }
                     if !bytes_contain(&read_buf, ident_bytes) {
@@ -3719,6 +4203,13 @@ impl NavEngine {
                                     || self.is_ws_file_cfg_active(fentry.crate_id, lfid)
                                 {
                                     cursor.incomplete_set.insert("macro_unexpanded");
+                                    cursor.evidence.record_unverified(
+                                        file_path,
+                                        0,
+                                        0,
+                                        String::new(),
+                                        "macro_unexpanded",
+                                    );
                                 }
                             }
                             continue;
@@ -3735,6 +4226,13 @@ impl NavEngine {
                                     || self.is_ws_file_cfg_active(fentry.crate_id, lfid)
                                 {
                                     cursor.incomplete_set.insert("macro_unexpanded");
+                                    cursor.evidence.record_unverified(
+                                        file_path,
+                                        0,
+                                        0,
+                                        String::new(),
+                                        "macro_unexpanded",
+                                    );
                                 }
                             }
                             continue;
@@ -3753,6 +4251,15 @@ impl NavEngine {
                         }
                     }
                     let Ok(file_src) = std::str::from_utf8(&read_buf) else {
+                        cursor.incomplete_set.insert("stale_source");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "invalid_utf8",
+                        );
                         continue;
                     };
                     if meta.target_parent_is_variant
@@ -3856,6 +4363,13 @@ impl NavEngine {
                         scan_item_level_refs_with_macro_flag(file_src, meta, &file_aliases, true);
                     if saw_unverified_macro {
                         cursor.incomplete_set.insert("macro_unexpanded");
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "macro_unexpanded",
+                        );
                     }
                     if matches.is_empty() {
                         continue;
@@ -3874,6 +4388,7 @@ impl NavEngine {
                             sink: &mut cursor.sink,
                             incomplete_set: &mut cursor.incomplete_set,
                             truncated: &mut cursor.truncated,
+                            evidence: &mut cursor.evidence,
                         },
                     ) {
                         return true;
@@ -3905,6 +4420,14 @@ impl NavEngine {
                 for of in ov.all_files() {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         cursor.truncated = true;
+                        return true;
+                    }
+                    if cursor
+                        .deadline
+                        .is_some_and(|dl| std::time::Instant::now() >= dl)
+                    {
+                        cursor.truncated = true;
+                        cursor.incomplete_set.insert("compute_budget_time_exceeded");
                         return true;
                     }
                     if cursor.sink.at_limit() {
@@ -4289,7 +4812,8 @@ impl NavEngine {
             if meta.kind == DefKind::Field
                 && m.ctx == "field"
                 && let Some((rp_start, rp_end)) = m.record_path
-                && !self.verify_stage2_record_field_in_src(
+            {
+                match self.verify_stage2_record_field_in_src(
                     VerifySite {
                         crate_id,
                         file_id,
@@ -4299,9 +4823,16 @@ impl NavEngine {
                     },
                     (rp_start, rp_end),
                     meta,
-                )
-            {
-                continue;
+                ) {
+                    ReceiverVerify::Matched => {}
+                    ReceiverVerify::Mismatched => continue,
+                    ReceiverVerify::Unresolved => {
+                        if let Some(ref mut inc) = incomplete_set {
+                            inc.insert("path_type_unresolved");
+                        }
+                        continue;
+                    }
+                }
             }
             if seen.insert(m.byte_off) {
                 out.push((m.byte_off, m.ctx));
@@ -4473,7 +5004,8 @@ impl NavEngine {
                                     if meta.kind == DefKind::Field
                                         && m.ctx == "field"
                                         && let Some((rp_start, rp_end)) = m.record_path
-                                        && !self.verify_stage2_record_field_in_src(
+                                    {
+                                        match self.verify_stage2_record_field_in_src(
                                             VerifySite {
                                                 crate_id,
                                                 file_id,
@@ -4483,9 +5015,16 @@ impl NavEngine {
                                             },
                                             (rp_start, rp_end),
                                             meta,
-                                        )
-                                    {
-                                        continue;
+                                        ) {
+                                            ReceiverVerify::Matched => {}
+                                            ReceiverVerify::Mismatched => continue,
+                                            ReceiverVerify::Unresolved => {
+                                                if let Some(ref mut inc) = incomplete_set {
+                                                    inc.insert("path_type_unresolved");
+                                                }
+                                                continue;
+                                            }
+                                        }
                                     }
                                     if m.in_macro_tt && matches!(m.ctx, "method_call" | "field") {
                                         let t2_verdict = t2_fn.as_ref().map_or(
@@ -4658,7 +5197,7 @@ impl NavEngine {
         m: &super::scan::ScannedRef,
         item_verify_tree: &mut Option<SyntaxTree>,
         incomplete_set: &mut FxHashSet<&'static str>,
-    ) -> bool {
+    ) -> ReceiverVerify {
         let ItemMatchCtx {
             crate_id,
             local_fid,
@@ -4694,7 +5233,7 @@ impl NavEngine {
                 }
             };
             if !keep {
-                return false;
+                return ReceiverVerify::Mismatched;
             }
         }
         if (meta.is_inherent_assoc || meta.is_trait_method)
@@ -4719,7 +5258,7 @@ impl NavEngine {
                 self.verify_stage2_assoc_path_in_src(vsite, vtarget)
             };
             if !ok {
-                return false;
+                return ReceiverVerify::Mismatched;
             }
         }
         if (m.in_macro_tt
@@ -4748,14 +5287,14 @@ impl NavEngine {
                 None,
             ) {
                 ReceiverVerify::Matched => {}
-                ReceiverVerify::Mismatched => return false,
+                ReceiverVerify::Mismatched => return ReceiverVerify::Mismatched,
                 ReceiverVerify::Unresolved => {
                     incomplete_set.insert(if m.in_macro_tt {
                         "macro_unexpanded"
                     } else {
                         "receiver_type_unresolved"
                     });
-                    return false;
+                    return ReceiverVerify::Unresolved;
                 }
             }
         }
@@ -4763,7 +5302,8 @@ impl NavEngine {
             && m.ctx == "field"
             && let Some((rp_start, rp_end)) = m.record_path
             && let Some(lfid) = local_fid
-            && !self.verify_stage2_record_field_in_src(
+        {
+            match self.verify_stage2_record_field_in_src(
                 VerifySite {
                     crate_id,
                     file_id: lfid,
@@ -4773,11 +5313,223 @@ impl NavEngine {
                 },
                 (rp_start, rp_end),
                 meta,
-            )
-        {
-            return false;
+            ) {
+                ReceiverVerify::Matched => {}
+                ReceiverVerify::Mismatched => return ReceiverVerify::Mismatched,
+                ReceiverVerify::Unresolved => {
+                    incomplete_set.insert("path_type_unresolved");
+                    return ReceiverVerify::Unresolved;
+                }
+            }
         }
-        true
+        ReceiverVerify::Matched
+    }
+
+    /// Fail-closed explain-mode audit for string-literal references that never appear as normal
+    /// Rust identifier tokens in `world.ridx`:
+    /// - attribute callbacks like `#[serde(skip_serializing_if = "is_zero_u32")]` or
+    ///   `#[serde(default = "Type::method")]`
+    /// - implicit format-string captures like `eprintln!("{MISSING_RUST_SRC_WARNING}")`
+    fn audit_string_and_attr_references(
+        &self,
+        meta: &RefMeta,
+        overlay: Option<&DirtyOverlay>,
+        cursor: &mut Stage2Cursor,
+    ) {
+        if meta.ident.is_empty() {
+            return;
+        }
+        let mut search_idents: Vec<&str> = Vec::with_capacity(1 + meta.aliases.len());
+        search_idents.push(meta.ident.as_str());
+        for a in &meta.aliases {
+            let name = strip_raw_ident(&a.name);
+            if !name.is_empty() && !search_idents.contains(&name) {
+                search_idents.push(name);
+            }
+        }
+        // For Serde `#[serde(with = "mod_name")]` module callbacks (`mod_name::serialize` /
+        // `mod_name::deserialize`), the attribute string names the enclosing module rather than
+        // `serialize`/`deserialize` itself — include the enclosing module leaf for attribute-only
+        // string scanning so those helpers are never certified as unused!
+        let serde_mod_leaf: Option<String> = if meta.kind == DefKind::Fn
+            && matches!(meta.ident.as_str(), "serialize" | "deserialize")
+            && let Some(tid) = meta.target_def
+            && let Some(info) = self.resolver.def_info(tid, overlay)
+            && info.owner_mod != MOD_ROOT
+            && let Some(sh) = self.cache.get_shard(tid.crate_id)
+        {
+            let mpath = crate::Resolver::module_path_fast(&sh.view(), info.owner_mod);
+            let leaf = mpath.rsplit("::").next().unwrap_or("");
+            (!leaf.is_empty() && leaf != "crate").then(|| strip_raw_ident(leaf).to_owned())
+        } else {
+            None
+        };
+        let ws_files = self.world.ws_files();
+        let mut read_buf: Vec<u8> = Vec::new();
+        for (ws_fid_u, fentry) in ws_files.iter().enumerate() {
+            if cursor
+                .deadline
+                .is_some_and(|dl| std::time::Instant::now() >= dl)
+            {
+                cursor.truncated = true;
+                cursor.incomplete_set.insert("compute_budget_time_exceeded");
+                return;
+            }
+            let ws_fid = ws_fid_u as u32;
+            let visible = match meta.def_crate {
+                Some(dc) => match meta.vis {
+                    Visibility::Private | Visibility::PubSelf => {
+                        if serde_mod_leaf.is_some() {
+                            fentry.crate_id == dc
+                        } else {
+                            meta.def_ws_file.map_or(fentry.crate_id == dc, |df| {
+                                self.private_ws_file_visible_to_target(dc, df, ws_fid)
+                            })
+                        }
+                    }
+                    Visibility::PubSuper | Visibility::PubCrate | Visibility::PubIn => {
+                        fentry.crate_id == dc
+                    }
+                    Visibility::Pub => self.world.crate_reaches(dc, fentry.crate_id),
+                },
+                None => true,
+            };
+            if !visible {
+                continue;
+            }
+            let file_path = self.world.str_at(fentry.path_off);
+            let lfid = self.local_file_id_for_path(fentry.crate_id, file_path);
+            if !meta.target_is_inactive_def && !self.is_ws_file_cfg_active(fentry.crate_id, lfid) {
+                continue;
+            }
+
+            let any_needle_in = |hay: &[u8]| -> bool {
+                search_idents
+                    .iter()
+                    .any(|id| bytes_contain(hay, id.as_bytes()))
+                    || serde_mod_leaf
+                        .as_deref()
+                        .is_some_and(|m| bytes_contain(hay, m.as_bytes()))
+            };
+
+            let ov_src = overlay
+                .and_then(|ov| lfid.and_then(|id| ov.get(fentry.crate_id, id)))
+                .map(|of| of.src.as_ref());
+            let file_str: &str = if let Some(s) = ov_src {
+                if !any_needle_in(s.as_bytes()) {
+                    continue;
+                }
+                s
+            } else {
+                if fentry.byte_len > 2 * 1024 * 1024 {
+                    cursor.incomplete_set.insert("oversized_body");
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "oversized_body",
+                    );
+                    continue;
+                }
+                let Ok(mut f) = File::open(file_path) else {
+                    cursor.incomplete_set.insert("unreadable_source");
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "unreadable_source",
+                    );
+                    continue;
+                };
+                if f.metadata().is_ok_and(|md| md.len() > 2 * 1024 * 1024) {
+                    cursor.incomplete_set.insert("oversized_body");
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "oversized_body",
+                    );
+                    continue;
+                }
+                read_buf.clear();
+                if f.read_to_end(&mut read_buf).is_err() {
+                    cursor.incomplete_set.insert("unreadable_source");
+                    cursor.evidence.skipped_candidates += 1;
+                    cursor.evidence.record_unverified(
+                        file_path,
+                        0,
+                        0,
+                        String::new(),
+                        "unreadable_source",
+                    );
+                    continue;
+                }
+                if !any_needle_in(&read_buf) {
+                    continue;
+                }
+                match std::str::from_utf8(&read_buf) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        cursor.incomplete_set.insert("stale_source");
+                        cursor.evidence.skipped_candidates += 1;
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            0,
+                            0,
+                            String::new(),
+                            "invalid_utf8",
+                        );
+                        continue;
+                    }
+                }
+            };
+
+            let allow_format_scan = matches!(meta.kind, DefKind::Const | DefKind::Static);
+            let require_qualified_attr = meta.is_inherent_assoc && !meta.qual.is_empty();
+            let mut line_idx: Option<LineIndex> = None;
+            for &id in &search_idents {
+                let hits = scan_string_and_attr_ref_candidates(
+                    file_str,
+                    id,
+                    !allow_format_scan,
+                    require_qualified_attr,
+                );
+                if hits.is_empty() {
+                    continue;
+                }
+                let lidx = line_idx.get_or_insert_with(|| LineIndex::new(file_str));
+                for (byte_off, reason) in hits {
+                    let (line, col) = lidx.line_col(byte_off);
+                    cursor.incomplete_set.insert(reason);
+                    cursor
+                        .evidence
+                        .record_unverified(file_path, line, col, String::new(), reason);
+                }
+            }
+            if let Some(ref mod_leaf) = serde_mod_leaf {
+                let hits = scan_string_and_attr_ref_candidates(file_str, mod_leaf, true, false);
+                if !hits.is_empty() {
+                    let lidx = line_idx.get_or_insert_with(|| LineIndex::new(file_str));
+                    for (byte_off, reason) in hits {
+                        let (line, col) = lidx.line_col(byte_off);
+                        cursor.incomplete_set.insert(reason);
+                        cursor.evidence.record_unverified(
+                            file_path,
+                            line,
+                            col,
+                            String::new(),
+                            reason,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Determine whether a workspace file should be scanned during `find_refs` for an active target.
@@ -5195,6 +5947,359 @@ fn src_declares_concrete_adt_not_alias(src: &str, ident: &str) -> bool {
 
 /// Returns `true` iff `body_str` contains `::` followed by whitespace and whole-identifier `ident`
 /// (e.g. `Foo::\n    new()`), without tripping on unrelated comments/strings containing `:: `.
+/// Scan `src` for string literals that could reference `ident` invisibly to the Rust token index:
+/// 1. Attribute string callbacks (e.g. `#[serde(skip_serializing_if = "is_zero_u32")]`,
+///    `#[serde(skip_serializing_if = "ExpnGlobals::skip_serializing_if")]`, `#[serde(default = "f")]`);
+/// 2. Format-string interpolation placeholders (e.g. `"{MISSING_RUST_SRC_WARNING}"`, `"{:width$}"`).
+fn attr_header_is_builtin_non_callback(src: &str, attr_body_start: usize) -> bool {
+    let rest = src.get(attr_body_start..).unwrap_or("").trim_start();
+    let head_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    let head = &rest[..head_len];
+    matches!(
+        head,
+        "cfg"
+            | "doc"
+            | "deprecated"
+            | "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "expect"
+            | "must_use"
+            | "repr"
+            | "inline"
+            | "cold"
+            | "track_caller"
+            | "link"
+            | "link_name"
+            | "link_section"
+            | "export_name"
+            | "target_feature"
+            | "diagnostic"
+    )
+}
+
+fn is_rust_path_string_value(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for seg in trimmed.split("::") {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let seg = seg.strip_prefix("r#").unwrap_or(seg);
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !(first == '_' || first.is_alphabetic()) {
+            return false;
+        }
+        if !chars.all(|c| c == '_' || c.is_alphanumeric()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_string_and_attr_ref_candidates(
+    src: &str,
+    ident: &str,
+    attr_only: bool,
+    require_qualified_attr: bool,
+) -> Vec<(u32, &'static str)> {
+    let bytes = src.as_bytes();
+    let mut out: Vec<(u32, &'static str)> = Vec::new();
+    let mut i = 0usize;
+    let mut attr_depth: i32 = 0;
+    let mut attr_ignored = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Skip line comments.
+        if bytes.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip nested block comments.
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Track attribute bracket depth (`#[...]` / `#![...]`).
+        if b == b'#' {
+            if bytes.get(i + 1) == Some(&b'[') {
+                if attr_depth == 0 {
+                    attr_ignored = attr_header_is_builtin_non_callback(src, i + 2);
+                }
+                attr_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1..i + 3) == Some(b"![") {
+                if attr_depth == 0 {
+                    attr_ignored = attr_header_is_builtin_non_callback(src, i + 3);
+                }
+                attr_depth += 1;
+                i += 3;
+                continue;
+            }
+        }
+        if attr_depth > 0 {
+            if b == b'[' {
+                attr_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b']' {
+                attr_depth = attr_depth.saturating_sub(1);
+                if attr_depth == 0 {
+                    attr_ignored = false;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        // Skip char/byte literals (`'"'`, `b'"'`, `'\''`, `'['`, `']'`, `'\u{22}'`) cleanly
+        // without misclassifying Rust lifetimes (`'a`, `'static`), so `'"'`/`'['`/`']'` never
+        // corrupt string or attribute bracket state.
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                let mut cur = i + 2;
+                while cur < bytes.len() && bytes[cur] != b'\n' {
+                    if bytes[cur] == b'\\' {
+                        cur = (cur + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[cur] == b'\'' {
+                        i = cur + 1;
+                        break;
+                    }
+                    cur += 1;
+                }
+                if cur < bytes.len() && bytes.get(cur) == Some(&b'\'') {
+                    continue;
+                }
+            } else if let Some(ch) = src.get(i + 1..).and_then(|s| s.chars().next())
+                && ch != '\''
+                && ch != '\n'
+                && bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+            {
+                i = i + 1 + ch.len_utf8() + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Detect raw string literals `r#*"..."#*` as well as `br#*"..."#*` / `cr#*"..."#*`.
+        let is_id_byte = |x: u8| x.is_ascii_alphanumeric() || x == b'_' || x >= 0x80;
+        let is_raw_str_start = b == b'r'
+            && (i == 0
+                || !is_id_byte(bytes[i - 1])
+                || (matches!(bytes[i - 1], b'b' | b'c') && (i < 2 || !is_id_byte(bytes[i - 2]))));
+        if is_raw_str_start {
+            let is_byte_or_c_raw = i > 0
+                && matches!(bytes[i - 1], b'b' | b'c')
+                && (i < 2 || !is_id_byte(bytes[i - 2]));
+            let mut k = i + 1;
+            let mut hashes = 0usize;
+            while bytes.get(k) == Some(&b'#') {
+                hashes += 1;
+                k += 1;
+            }
+            if bytes.get(k) == Some(&b'"') {
+                let inner_start = k + 1;
+                let mut cur = inner_start;
+                let mut found_end = None;
+                while cur < bytes.len() {
+                    if bytes[cur] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes && bytes.get(cur + 1 + matched) == Some(&b'#') {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            found_end = Some((cur, cur + 1 + hashes));
+                            break;
+                        }
+                    }
+                    cur += 1;
+                }
+                if let Some((inner_end, next_i)) = found_end {
+                    if !is_byte_or_c_raw
+                        && (!attr_only || (attr_depth > 0 && !attr_ignored))
+                        && !(attr_depth > 0 && attr_ignored)
+                    {
+                        let inner = &src[inner_start..inner_end];
+                        check_string_literal_for_ident_ref(
+                            inner,
+                            inner_start,
+                            ident,
+                            attr_depth > 0,
+                            require_qualified_attr,
+                            &mut out,
+                        );
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+        // Detect ordinary string literals `"..."` (skipping `b"..."`/`c"..."` payload checks).
+        if b == b'"' {
+            let is_byte_or_c_str = i > 0
+                && matches!(bytes[i - 1], b'b' | b'c')
+                && (i < 2 || !is_id_byte(bytes[i - 2]));
+            let inner_start = i + 1;
+            let mut cur = inner_start;
+            while cur < bytes.len() {
+                if bytes[cur] == b'\\' {
+                    cur = (cur + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[cur] == b'"' {
+                    break;
+                }
+                cur += 1;
+            }
+            let inner_end = cur.min(bytes.len());
+            if !is_byte_or_c_str
+                && inner_end > inner_start
+                && (!attr_only || (attr_depth > 0 && !attr_ignored))
+                && !(attr_depth > 0 && attr_ignored)
+            {
+                let inner = &src[inner_start..inner_end];
+                check_string_literal_for_ident_ref(
+                    inner,
+                    inner_start,
+                    ident,
+                    attr_depth > 0,
+                    require_qualified_attr,
+                    &mut out,
+                );
+            }
+            i = (inner_end + 1).min(bytes.len());
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn check_string_literal_for_ident_ref(
+    inner: &str,
+    inner_start: usize,
+    ident: &str,
+    in_attr: bool,
+    require_qualified_attr: bool,
+    out: &mut Vec<(u32, &'static str)>,
+) {
+    if !inner.contains(ident) {
+        return;
+    }
+    let bytes = inner.as_bytes();
+    let needle = ident.as_bytes();
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+
+    // 1. Inside non-builtin `#[...]`, a Rust-path-shaped string literal naming `ident` (e.g.
+    //    `skip_serializing_if = "is_zero_u32"`, `default = "Foo::bar"`, `with = "hex32"`)
+    //    is a proc-macro attribute callback candidate!
+    if in_attr {
+        if !is_rust_path_string_value(inner) {
+            return;
+        }
+        if require_qualified_attr && !inner.contains("::") {
+            return;
+        }
+        let mut pos = 0usize;
+        while pos + needle.len() <= bytes.len() {
+            let Some(rel) = inner[pos..].find(ident) else {
+                break;
+            };
+            let idx = pos + rel;
+            let end = idx + needle.len();
+            let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+            let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+            if prev_ok && next_ok {
+                out.push((
+                    (inner_start + idx) as u32,
+                    "attr_string_reference_candidate",
+                ));
+            }
+            pos = end;
+        }
+        return;
+    }
+
+    // 2. Outside attributes, scan Rust format-string placeholders `{ident}`, `{ident:...}`,
+    //    `{:ident$}`, `{:0ident$}`, `{:.ident$}` (skipping `{{` escapes).
+    let mut k = 0usize;
+    while k < bytes.len() {
+        if bytes[k] == b'{' {
+            if bytes.get(k + 1) == Some(&b'{') {
+                k += 2;
+                continue;
+            }
+            let open = k + 1;
+            let mut close = open;
+            while close < bytes.len() && bytes[close] != b'}' {
+                close += 1;
+            }
+            if close >= bytes.len() {
+                break;
+            }
+            let placeholder = &inner[open..close];
+            if placeholder.contains(ident) {
+                let mut pos = 0usize;
+                while pos + needle.len() <= placeholder.len() {
+                    let Some(rel) = placeholder[pos..].find(ident) else {
+                        break;
+                    };
+                    let idx = pos + rel;
+                    let end = idx + needle.len();
+                    let pb = placeholder.as_bytes();
+                    let prev_ok = idx == 0 || !is_ident_byte(pb[idx - 1]);
+                    let next_ok = end == pb.len() || !is_ident_byte(pb[end]);
+                    // Also allow `{:0ident$}` where `0` zero-pad flag precedes the ident.
+                    let prev_zero_pad =
+                        idx > 0 && pb[idx - 1] == b'0' && pb.get(end) == Some(&b'$');
+                    if (prev_ok || prev_zero_pad) && next_ok {
+                        out.push((
+                            (inner_start + open + idx) as u32,
+                            "format_string_reference_candidate",
+                        ));
+                    }
+                    pos = end;
+                }
+            }
+            k = close + 1;
+            continue;
+        }
+        k += 1;
+    }
+}
+
+/// Detect `::` followed by optional whitespace (ASCII or Unicode, e.g. U+0085)/comments and
+/// optional `r#` before `ident` (e.g. `S::/* comment */make()`, `S::r#make()`, `S::\n    make()`).
 fn body_has_spaced_colon2_ident(body_str: &str, ident: &str) -> bool {
     if ident.is_empty() {
         return false;
@@ -5208,18 +6313,47 @@ fn body_has_spaced_colon2_ident(body_str: &str, ident: &str) -> bool {
         };
         let mut cur = pos + rel + 2;
         pos = cur;
-        let ws_start = cur;
-        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
-            cur += 1;
+        let trivia_start = cur;
+        loop {
+            while let Some(ch) = body_str.get(cur..).and_then(|s| s.chars().next()) {
+                // Match Rust's Pattern_White_Space (including U+200E / U+200F recognized by
+                // `rsym-parser/src/frontmatter.rs`, which `char::is_whitespace` excludes).
+                if ch.is_whitespace() || matches!(ch, '\u{200E}' | '\u{200F}') {
+                    cur += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if bytes.get(cur..cur + 2) == Some(b"//") {
+                cur += 2;
+                while cur < bytes.len() && bytes[cur] != b'\n' {
+                    cur += 1;
+                }
+                continue;
+            }
+            if bytes.get(cur..cur + 2) == Some(b"/*") {
+                cur += 2;
+                let mut depth = 1usize;
+                while cur + 1 < bytes.len() && depth > 0 {
+                    if bytes[cur] == b'/' && bytes[cur + 1] == b'*' {
+                        depth += 1;
+                        cur += 2;
+                    } else if bytes[cur] == b'*' && bytes[cur + 1] == b'/' {
+                        depth -= 1;
+                        cur += 2;
+                    } else {
+                        cur += 1;
+                    }
+                }
+                continue;
+            }
+            break;
         }
-        if cur == ws_start {
+        let has_raw = bytes.get(cur..cur + 2) == Some(b"r#");
+        if cur == trivia_start && !has_raw {
             continue;
         }
-        let after_raw = if bytes.get(cur..cur + 2) == Some(b"r#") {
-            cur + 2
-        } else {
-            cur
-        };
+        let after_raw = if has_raw { cur + 2 } else { cur };
         if bytes
             .get(after_raw..after_raw + ident_b.len())
             .is_some_and(|sl| sl == ident_b)

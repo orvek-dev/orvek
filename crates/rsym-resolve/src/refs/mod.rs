@@ -29,12 +29,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cursor::{CursorAnalysis, CursorTarget, analyze_cursor_in_tree};
 use crate::engine::{EphemeralLineCache, NavEngine};
-use crate::locals::{HighlightKind, resolve_generic_type_param_in_tree, resolve_local_in_tree};
+use crate::locals::{
+    HighlightKind, local_audit_blocker_for_explain, resolve_generic_type_param_in_tree,
+    resolve_local_in_tree_with_cfg,
+};
 use crate::overlay::DirtyOverlay;
+use crate::sig::{parse_impl_header, strip_raw_ident};
 use crate::syntax_tree::SyntaxTree;
 use crate::types::{
     GlobalDefId, IncomingCall, IncomingCallsReport, Location, PositionTargetResolution, RefHit,
-    RefsReport, ResolutionConfidence, ResolvedDef,
+    RefsReport, ResolutionConfidence, ResolvedDef, SearchEvidence, UnverifiedSite,
 };
 
 use self::call_hierarchy::{
@@ -114,6 +118,53 @@ impl Stage2Sink {
     }
 }
 
+const MAX_EXPLAIN_UNVERIFIED_SITES: usize = 64;
+
+#[derive(Default)]
+pub(super) struct Stage2EvidenceTrack {
+    pub(super) collect_sites: bool,
+    pub(super) rejected_mismatches: usize,
+    pub(super) unresolved_sites: usize,
+    pub(super) skipped_candidates: usize,
+    pub(super) item_scopes_checked: usize,
+    pub(super) unverified_sites: Vec<UnverifiedSite>,
+    pub(super) unverified_sites_truncated: bool,
+}
+
+impl Stage2EvidenceTrack {
+    pub(super) fn record_unverified(
+        &mut self,
+        file: &str,
+        line: u32,
+        col: u32,
+        enclosing_fn: String,
+        reason: &str,
+    ) {
+        self.unresolved_sites += 1;
+        if !self.collect_sites {
+            return;
+        }
+        if self.unverified_sites.len() >= MAX_EXPLAIN_UNVERIFIED_SITES {
+            self.unverified_sites_truncated = true;
+            return;
+        }
+        if self
+            .unverified_sites
+            .iter()
+            .any(|s| s.file == file && s.line == line && s.col == col && s.reason == reason)
+        {
+            return;
+        }
+        self.unverified_sites.push(UnverifiedSite {
+            file: file.to_owned(),
+            line,
+            col,
+            enclosing_fn,
+            reason: reason.to_owned(),
+        });
+    }
+}
+
 /// Resumable, zero-resident-arena Stage 2 cursor for cooperative chunked preemption.
 ///
 /// Heavy transient state (`Tier2Session` arena, open `File` handles, read buffers) lives strictly
@@ -134,6 +185,9 @@ struct Stage2Cursor {
     macro_scan_done: bool,
     overlay_done: bool,
     sink: Stage2Sink,
+    evidence: Stage2EvidenceTrack,
+    deadline: Option<std::time::Instant>,
+    max_candidates: Option<usize>,
 }
 
 impl Stage2Cursor {
@@ -194,6 +248,9 @@ impl Stage2Cursor {
             macro_scan_done: false,
             overlay_done: false,
             sink,
+            evidence: Stage2EvidenceTrack::default(),
+            deadline: None,
+            max_candidates: None,
         }
     }
 
@@ -264,6 +321,7 @@ impl ResumableRefsJob {
                     hits,
                     truncated: cursor.truncated,
                     incomplete,
+                    evidence: None,
                 }
             }
         }
@@ -554,6 +612,7 @@ impl NavEngine {
             let report = self.find_refs_for_multi_targets(
                 (target_id, target_def, confidence, &extra_target_ids),
                 (limit, eff_overlay, None, include_snippets),
+                false,
                 loc_cache,
             );
             return Ok(ResumableRefsJob {
@@ -705,8 +764,13 @@ impl NavEngine {
     ) -> Option<RefsReport> {
         let (crate_id, _file_id, resolved_path, src, byte_offset) = pos;
         let (_overlay, limit, include_snippets) = opts;
-        let local_opt = resolve_local_in_tree(tree, src, byte_offset)
-            .or_else(|| resolve_format_arg_local_at_cursor(tree, src, byte_offset));
+        let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+        let cfg_eval =
+            |expr: &str| self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg);
+        let local_opt =
+            resolve_local_in_tree_with_cfg(tree, src, byte_offset, None, Some(&cfg_eval)).or_else(
+                || resolve_format_arg_local_at_cursor(tree, src, byte_offset, Some(&cfg_eval)),
+            );
         if let Some(local) = local_opt {
             let line_idx = LineIndex::new(src);
             let file_str = resolved_path.to_string_lossy().into_owned();
@@ -733,9 +797,13 @@ impl NavEngine {
                     all_occs.push((occ.byte_start, occ.byte_len, ctx));
                 }
             }
-            for (cs, ce) in collect_format_arg_captures_for_local(tree, src, &local) {
-                if seen_starts.insert(cs) {
-                    all_occs.push((cs, ce.saturating_sub(cs), "local_read"));
+            if !local.cursor_decl_inactive_cfg {
+                for (cs, ce) in
+                    collect_format_arg_captures_for_local(tree, src, &local, Some(&cfg_eval))
+                {
+                    if seen_starts.insert(cs) {
+                        all_occs.push((cs, ce.saturating_sub(cs), "local_read"));
+                    }
                 }
             }
             rsym_store::sort_unstable_by_cmp(&mut all_occs, |a, b| a.0.cmp(&b.0));
@@ -763,6 +831,11 @@ impl NavEngine {
                     break;
                 }
             }
+            let incomplete = if local.cursor_decl_inactive_cfg {
+                vec!["inactive_cfg".to_owned()]
+            } else {
+                Vec::new()
+            };
             return Some(RefsReport {
                 target: Some(target_def),
                 confidence: Some(ResolutionConfidence::Exact),
@@ -771,7 +844,8 @@ impl NavEngine {
                 fns_parsed: 1,
                 hits,
                 truncated,
-                incomplete: Vec::new(),
+                incomplete,
+                evidence: None,
             });
         }
 
@@ -815,6 +889,7 @@ impl NavEngine {
                 hits,
                 truncated,
                 incomplete: Vec::new(),
+                evidence: None,
             });
         }
 
@@ -835,6 +910,7 @@ impl NavEngine {
                 hits: Vec::new(),
                 truncated: false,
                 incomplete: Vec::new(),
+                evidence: None,
             });
         }
 
@@ -894,6 +970,7 @@ impl NavEngine {
                 hits,
                 truncated,
                 incomplete: Vec::new(),
+                evidence: None,
             });
         }
 
@@ -937,6 +1014,7 @@ impl NavEngine {
                 hits,
                 truncated,
                 incomplete: Vec::new(),
+                evidence: None,
             });
         }
 
@@ -1221,6 +1299,7 @@ impl NavEngine {
             hits,
             truncated,
             incomplete: Vec::new(),
+            evidence: None,
         })
     }
 
@@ -1233,6 +1312,20 @@ impl NavEngine {
         limit: usize,
         include_snippets: bool,
     ) -> io::Result<RefsReport> {
+        self.find_refs_opts_explain(file, line, col, limit, include_snippets, false)
+    }
+
+    /// Find references at 1-based `(line, col)` with optional snippet elision and structured
+    /// [`SearchEvidence`] collection (`explain = true`).
+    pub fn find_refs_opts_explain(
+        &self,
+        file: &Path,
+        line: u32,
+        col: u32,
+        limit: usize,
+        include_snippets: bool,
+        explain: bool,
+    ) -> io::Result<RefsReport> {
         let (crate_id, file_id, resolved_path) = self.locate_file(file)?;
         let src = fs::read_to_string(&resolved_path)?;
         let line_idx = LineIndex::new(&src);
@@ -1243,9 +1336,10 @@ impl NavEngine {
             )
         })?;
         let mut loc_cache = EphemeralLineCache::default();
-        self.find_refs_in_source(
+        self.find_refs_in_source_explain(
             (crate_id, file_id, &resolved_path, &src, byte_offset),
             (limit, None, None, include_snippets),
+            explain,
             &mut loc_cache,
         )
     }
@@ -1254,6 +1348,16 @@ impl NavEngine {
         &self,
         pos: (u16, u16, &Path, &str, u32),
         opts: (usize, Option<&DirtyOverlay>, Option<&AtomicBool>, bool),
+        loc_cache: &mut EphemeralLineCache,
+    ) -> io::Result<RefsReport> {
+        self.find_refs_in_source_explain(pos, opts, false, loc_cache)
+    }
+
+    fn find_refs_in_source_explain(
+        &self,
+        pos: (u16, u16, &Path, &str, u32),
+        opts: (usize, Option<&DirtyOverlay>, Option<&AtomicBool>, bool),
+        explain: bool,
         loc_cache: &mut EphemeralLineCache,
     ) -> io::Result<RefsReport> {
         let (crate_id, file_id, resolved_path, src, byte_offset) = pos;
@@ -1268,21 +1372,67 @@ impl NavEngine {
         );
         if let Some((decl_name_off, ctor_filter)) = detect_adt_ctor_brace_cursor(&tree, byte_offset)
         {
-            let mut report = self.find_refs_in_source(
+            let mut report = self.find_refs_in_source_explain(
                 (crate_id, file_id, resolved_path, src, decl_name_off),
                 opts,
+                explain,
                 loc_cache,
             )?;
+            // Preserve pre-filter `ev.verified_hits` so constructor-filtered searches NEVER
+            // misrepresent a used type as unused, and explicitly record `constructor_filtered`.
             self.filter_refs_report_for_adt_ctor(&mut report, ctor_filter, loc_cache);
+            if let Some(ref mut ev) = report.evidence {
+                push_unique_blocker(&mut ev.audit_blockers, "constructor_filtered");
+            }
             return Ok(report);
         }
         let eff_offset = effective_refs_cursor_offset(&tree, byte_offset);
-        if let Some(fast_report) = self.try_fast_lexical_refs(
+        if let Some(mut fast_report) = self.try_fast_lexical_refs(
             &tree,
             (crate_id, file_id, resolved_path, src, eff_offset),
             (overlay, limit, include_snippets),
             loc_cache,
         ) {
+            if explain {
+                let verified_hits = fast_report.hits.len();
+                let mut blockers = Vec::new();
+                let is_local_target = fast_report
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.kind == "local");
+                if is_local_target {
+                    let lname = fast_report
+                        .target
+                        .as_ref()
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("");
+                    let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+                    let cfg_eval = |expr: &str| {
+                        self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg)
+                    };
+                    if let Some(code) = local_audit_blocker_for_explain(
+                        &tree,
+                        src,
+                        eff_offset,
+                        lname,
+                        verified_hits,
+                        Some(&cfg_eval),
+                    ) {
+                        blockers.push(code.to_owned());
+                    }
+                } else {
+                    blockers.push("lexical_fast_path_unverified".to_owned());
+                }
+                fast_report.evidence = Some(SearchEvidence {
+                    postings_seen: 1,
+                    context_candidates: 1,
+                    reachable_candidates: 1,
+                    bodies_checked: 1,
+                    verified_hits,
+                    audit_blockers: blockers,
+                    ..SearchEvidence::default()
+                });
+            }
             return Ok(fast_report);
         }
 
@@ -1307,6 +1457,7 @@ impl NavEngine {
             return Ok(self.find_refs_for_multi_targets(
                 (target_id, target_def, confidence, &extra_target_ids),
                 opts,
+                explain,
                 loc_cache,
             ));
         }
@@ -1325,29 +1476,45 @@ impl NavEngine {
         let meta = self.extract_ref_meta(Some(eff_target_id), &ident, overlay);
 
         // Stage 1: Function-level identifier + context + reachability pruning on `world.ridx`.
-        let candidates = self.run_stage1_prune(&meta);
+        let (candidates, s1_stats) = self.run_stage1_prune_with_stats(&meta);
         let candidates_pruned = candidates.len();
 
         // Stage 2: On-demand `pread` single-fn body re-parse + Tier 2 receiver verification + live overlay scan!
-        let (fns_parsed, mut hits, truncated, incomplete) = self.run_stage2_verify(
-            stage2::Stage2VerifyReq {
-                meta: &meta,
-                target_id: Some(eff_target_id),
-                target_def: Some(&eff_target_def),
-                candidates: &candidates,
-                limit,
-                overlay,
-                cancel,
-                include_snippets,
-            },
-            loc_cache,
-        );
+        let (fns_parsed, mut hits, truncated, incomplete, mut evidence) = self
+            .run_stage2_verify_with_evidence(
+                stage2::Stage2VerifyReq {
+                    meta: &meta,
+                    target_id: Some(eff_target_id),
+                    target_def: Some(&eff_target_def),
+                    candidates: &candidates,
+                    limit,
+                    overlay,
+                    cancel,
+                    include_snippets,
+                    deadline: None,
+                    max_candidates: None,
+                },
+                s1_stats,
+                explain,
+                loc_cache,
+            );
         if let Some(th) = extra_trait_decl_hit
             && !hits
                 .iter()
                 .any(|h| h.file == th.file && h.byte_start == th.byte_start)
         {
             hits.insert(0, th);
+        }
+        if let Some(ref mut ev) = evidence {
+            ev.verified_hits = ev.verified_hits.max(hits.len());
+            for b in self.collect_target_audit_blockers(target_id, overlay, loc_cache) {
+                push_unique_blocker(&mut ev.audit_blockers, &b);
+            }
+            if eff_target_id != target_id {
+                for b in self.collect_target_audit_blockers(eff_target_id, overlay, loc_cache) {
+                    push_unique_blocker(&mut ev.audit_blockers, &b);
+                }
+            }
         }
 
         Ok(RefsReport {
@@ -1359,6 +1526,7 @@ impl NavEngine {
             hits,
             truncated,
             incomplete,
+            evidence,
         })
     }
 
@@ -1460,6 +1628,7 @@ impl NavEngine {
                     hits: Vec::new(),
                     truncated: false,
                     incomplete: Vec::new(),
+                    evidence: None,
                 })
             }
             ResolutionConfidence::Ambiguous => {
@@ -1531,6 +1700,7 @@ impl NavEngine {
                     hits: Vec::new(),
                     truncated: false,
                     incomplete: Vec::new(),
+                    evidence: None,
                 })
             }
             ResolutionConfidence::Fallback => {
@@ -1578,6 +1748,7 @@ impl NavEngine {
                     hits: Vec::new(),
                     truncated: false,
                     incomplete,
+                    evidence: None,
                 })
             }
         }
@@ -1665,6 +1836,7 @@ impl NavEngine {
             &[GlobalDefId],
         ),
         opts: (usize, Option<&DirtyOverlay>, Option<&AtomicBool>, bool),
+        explain: bool,
         loc_cache: &mut EphemeralLineCache,
     ) -> RefsReport {
         let (primary_id, primary_def, confidence, extra_ids) = targets;
@@ -1682,11 +1854,21 @@ impl NavEngine {
         let mut seen_hits: FxHashSet<(String, u32)> = FxHashSet::default();
         let mut any_truncated = false;
         let mut inc_set: FxHashSet<String> = FxHashSet::default();
+        let mut merged_ev = explain.then(SearchEvidence::default);
 
         for tid in all_ids {
             let Some(tdef) = self.format_resolved_def(tid, overlay, loc_cache) else {
+                inc_set.insert("multi_target_skipped".to_owned());
+                if let Some(ref mut acc) = merged_ev {
+                    push_unique_blocker(&mut acc.audit_blockers, "multi_target_skipped");
+                }
                 continue;
             };
+            if let Some(ref mut acc) = merged_ev {
+                for b in self.collect_target_audit_blockers(tid, overlay, loc_cache) {
+                    push_unique_blocker(&mut acc.audit_blockers, &b);
+                }
+            }
             let (eff_tid, eff_tdef, extra_trait_hit) = self.maybe_lift_trait_impl_assoc_type(
                 tid,
                 tdef,
@@ -1696,25 +1878,54 @@ impl NavEngine {
             );
             let ident = eff_tdef.name.clone();
             let meta = self.extract_ref_meta(Some(eff_tid), &ident, overlay);
-            let candidates = self.run_stage1_prune(&meta);
+            let (candidates, s1_stats) = self.run_stage1_prune_with_stats(&meta);
             total_candidates_pruned += candidates.len();
-            let (fns_parsed, hits, truncated, incomplete) = self.run_stage2_verify(
-                stage2::Stage2VerifyReq {
-                    meta: &meta,
-                    target_id: Some(eff_tid),
-                    target_def: Some(&eff_tdef),
-                    candidates: &candidates,
-                    limit,
-                    overlay,
-                    cancel,
-                    include_snippets,
-                },
-                loc_cache,
-            );
+            let (fns_parsed, hits, truncated, incomplete, ev_opt) = self
+                .run_stage2_verify_with_evidence(
+                    stage2::Stage2VerifyReq {
+                        meta: &meta,
+                        target_id: Some(eff_tid),
+                        target_def: Some(&eff_tdef),
+                        candidates: &candidates,
+                        limit,
+                        overlay,
+                        cancel,
+                        include_snippets,
+                        deadline: None,
+                        max_candidates: None,
+                    },
+                    s1_stats,
+                    explain,
+                    loc_cache,
+                );
             total_fns_parsed += fns_parsed;
             any_truncated |= truncated;
             for r in incomplete {
                 inc_set.insert(r);
+            }
+            if let (Some(acc), Some(ev)) = (merged_ev.as_mut(), ev_opt) {
+                acc.postings_seen += ev.postings_seen;
+                acc.context_candidates += ev.context_candidates;
+                acc.reachable_candidates += ev.reachable_candidates;
+                acc.bodies_checked += ev.bodies_checked;
+                acc.rejected_mismatches += ev.rejected_mismatches;
+                acc.unresolved_sites += ev.unresolved_sites;
+                acc.skipped_candidates += ev.skipped_candidates;
+                acc.unverified_sites_truncated |= ev.unverified_sites_truncated;
+                for site in ev.unverified_sites {
+                    if acc.unverified_sites.len() >= MAX_EXPLAIN_UNVERIFIED_SITES {
+                        acc.unverified_sites_truncated = true;
+                        break;
+                    }
+                    if !acc.unverified_sites.iter().any(|s| {
+                        s.file == site.file
+                            && s.line == site.line
+                            && s.col == site.col
+                            && s.reason == site.reason
+                    }) {
+                        acc.unverified_sites.push(site);
+                    }
+                }
             }
             if let Some(th) = extra_trait_hit
                 && seen_hits.insert((th.file.clone(), th.byte_start))
@@ -1732,9 +1943,13 @@ impl NavEngine {
                 .cmp(&b.file)
                 .then_with(|| a.byte_start.cmp(&b.byte_start))
         });
+        let pre_trunc_verified = combined_hits.len();
         if limit > 0 && combined_hits.len() > limit {
             combined_hits.truncate(limit);
             any_truncated = true;
+        }
+        if let Some(ref mut acc) = merged_ev {
+            acc.verified_hits = acc.verified_hits.max(pre_trunc_verified);
         }
         let mut incomplete: Vec<String> = inc_set.into_iter().collect();
         incomplete.sort();
@@ -1747,6 +1962,7 @@ impl NavEngine {
             hits: combined_hits,
             truncated: any_truncated,
             incomplete,
+            evidence: merged_ev,
         }
     }
 
@@ -2127,8 +2343,12 @@ impl NavEngine {
                 analysis.target,
                 Some(CursorTarget::Path { ref segments, is_global: false }) if segments.len() == 1
             );
+        let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+        let cfg_eval =
+            |expr: &str| self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg);
         if eligible_for_local
-            && (resolve_local_in_tree(&tree, &src, byte_offset).is_some()
+            && (resolve_local_in_tree_with_cfg(&tree, &src, byte_offset, None, Some(&cfg_eval))
+                .is_some()
                 || resolve_generic_type_param_in_tree(&tree, &src, byte_offset).is_some())
         {
             return Ok(PositionTargetResolution {
@@ -2202,13 +2422,26 @@ impl NavEngine {
         limit: usize,
         include_snippets: bool,
     ) -> io::Result<RefsReport> {
+        self.find_refs_for_def_opts_explain(target_id, limit, include_snippets, false)
+    }
+
+    /// Find all semantic workspace references for a `GlobalDefId` with optional snippet elision
+    /// and structured [`SearchEvidence`] collection (`explain = true`).
+    pub fn find_refs_for_def_opts_explain(
+        &self,
+        target_id: GlobalDefId,
+        limit: usize,
+        include_snippets: bool,
+        explain: bool,
+    ) -> io::Result<RefsReport> {
         let mut loc_cache = EphemeralLineCache::default();
-        self.find_refs_for_def_with_overlay_cancel(
+        self.find_refs_for_def_with_overlay_cancel_explain(
             target_id,
             None,
             limit,
             None,
             include_snippets,
+            explain,
             &mut loc_cache,
         )
     }
@@ -2224,6 +2457,80 @@ impl NavEngine {
         include_snippets: bool,
         loc_cache: &mut EphemeralLineCache,
     ) -> io::Result<RefsReport> {
+        self.find_refs_for_def_with_overlay_cancel_explain(
+            target_id,
+            overlay,
+            limit,
+            cancel,
+            include_snippets,
+            false,
+            loc_cache,
+        )
+    }
+
+    /// Find semantic workspace references for a `GlobalDefId` under an explicit wall-time
+    /// deadline and optional candidate-body cap (used by budgeted `compute_semantic_diff`).
+    /// Runs with `explain: true` so empty-hit defs still trigger attribute/format-string and
+    /// target-intrinsic blocker auditing instead of reporting unknown coverage as numeric zero.
+    pub(crate) fn find_refs_for_def_with_budget(
+        &self,
+        target_id: GlobalDefId,
+        limit: usize,
+        include_snippets: bool,
+        deadline: Option<std::time::Instant>,
+        max_candidates: Option<usize>,
+        loc_cache: &mut EphemeralLineCache,
+    ) -> io::Result<RefsReport> {
+        self.find_refs_for_def_with_overlay_cancel_explain_budget(
+            target_id,
+            None,
+            limit,
+            None,
+            include_snippets,
+            true,
+            deadline,
+            max_candidates,
+            loc_cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_refs_for_def_with_overlay_cancel_explain(
+        &self,
+        target_id: GlobalDefId,
+        overlay: Option<&DirtyOverlay>,
+        limit: usize,
+        cancel: Option<&AtomicBool>,
+        include_snippets: bool,
+        explain: bool,
+        loc_cache: &mut EphemeralLineCache,
+    ) -> io::Result<RefsReport> {
+        self.find_refs_for_def_with_overlay_cancel_explain_budget(
+            target_id,
+            overlay,
+            limit,
+            cancel,
+            include_snippets,
+            explain,
+            None,
+            None,
+            loc_cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_refs_for_def_with_overlay_cancel_explain_budget(
+        &self,
+        target_id: GlobalDefId,
+        overlay: Option<&DirtyOverlay>,
+        limit: usize,
+        cancel: Option<&AtomicBool>,
+        include_snippets: bool,
+        explain: bool,
+        deadline: Option<std::time::Instant>,
+        max_candidates: Option<usize>,
+        loc_cache: &mut EphemeralLineCache,
+    ) -> io::Result<RefsReport> {
         let Some(target_def) = self.format_resolved_def(target_id, overlay, loc_cache) else {
             return Ok(RefsReport {
                 target: None,
@@ -2234,24 +2541,35 @@ impl NavEngine {
                 hits: Vec::new(),
                 truncated: false,
                 incomplete: Vec::new(),
+                evidence: None,
             });
         };
         let meta = self.extract_ref_meta(Some(target_id), &target_def.name, overlay);
-        let candidates = self.run_stage1_prune(&meta);
+        let (candidates, s1_stats) = self.run_stage1_prune_with_stats(&meta);
         let candidates_pruned = candidates.len();
-        let (fns_parsed, hits, truncated, incomplete) = self.run_stage2_verify(
-            stage2::Stage2VerifyReq {
-                meta: &meta,
-                target_id: Some(target_id),
-                target_def: Some(&target_def),
-                candidates: &candidates,
-                limit,
-                overlay,
-                cancel,
-                include_snippets,
-            },
-            loc_cache,
-        );
+        let (fns_parsed, hits, truncated, incomplete, mut evidence) = self
+            .run_stage2_verify_with_evidence(
+                stage2::Stage2VerifyReq {
+                    meta: &meta,
+                    target_id: Some(target_id),
+                    target_def: Some(&target_def),
+                    candidates: &candidates,
+                    limit,
+                    overlay,
+                    cancel,
+                    include_snippets,
+                    deadline,
+                    max_candidates,
+                },
+                s1_stats,
+                explain,
+                loc_cache,
+            );
+        if let Some(ref mut ev) = evidence {
+            for b in self.collect_target_audit_blockers(target_id, overlay, loc_cache) {
+                push_unique_blocker(&mut ev.audit_blockers, &b);
+            }
+        }
         Ok(RefsReport {
             target: Some(target_def),
             confidence: Some(ResolutionConfidence::Exact),
@@ -2261,7 +2579,576 @@ impl NavEngine {
             hits,
             truncated,
             incomplete,
+            evidence,
         })
+    }
+}
+
+fn push_unique_blocker(blockers: &mut Vec<String>, code: &str) {
+    if !blockers.iter().any(|existing| existing == code) {
+        blockers.push(code.to_owned());
+    }
+}
+
+fn is_implicit_dispatch_trait_name(name: &str) -> bool {
+    matches!(
+        strip_raw_ident(name),
+        "Drop"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "Deref"
+            | "DerefMut"
+            | "Index"
+            | "IndexMut"
+            | "Iterator"
+            | "IntoIterator"
+            | "Future"
+            | "IntoFuture"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "Display"
+            | "Debug"
+            | "LowerHex"
+            | "UpperHex"
+            | "Octal"
+            | "Binary"
+            | "Pointer"
+            | "LowerExp"
+            | "UpperExp"
+            | "Default"
+            | "Clone"
+            | "Copy"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "Add"
+            | "Sub"
+            | "Mul"
+            | "Div"
+            | "Rem"
+            | "Neg"
+            | "Not"
+            | "BitAnd"
+            | "BitOr"
+            | "BitXor"
+            | "Shl"
+            | "Shr"
+            | "AddAssign"
+            | "SubAssign"
+            | "MulAssign"
+            | "DivAssign"
+            | "RemAssign"
+            | "BitAndAssign"
+            | "BitOrAssign"
+            | "BitXorAssign"
+            | "ShlAssign"
+            | "ShrAssign"
+            | "Try"
+            | "FromResidual"
+            | "Termination"
+            | "Error"
+            | "AsRef"
+            | "AsMut"
+            | "Borrow"
+            | "BorrowMut"
+            | "ToOwned"
+            | "ToString"
+            | "FromStr"
+            | "Send"
+            | "Sync"
+            | "Unpin"
+            | "Sized"
+            | "CoerceUnsized"
+            | "DispatchFromDyn"
+            | "Receiver"
+            | "Serialize"
+            | "Deserialize"
+    )
+}
+
+/// Scan preceding outer attributes directly above `span_start` using the full Rust lexer
+/// (`rsym_parser::LexedStr`), accurately handling arbitrary nested `/* ... /* ... */ ... */`
+/// block comments (including URLs like `https://example.org` inside block comments), raw/byte
+/// strings, char literals, whitespace/comments between `#` and `[`, and arbitrarily long
+/// comment/doc blocks with zero line-cap heuristics.
+///
+/// Returns `(compact_attrs, unverified)` where `unverified = true` whenever preceding trivia or
+/// tokens contain a lexer error (e.g., an unclosed block comment), unmatched brackets, or a
+/// non-boundary token (e.g., an unclosed multi-line attribute `#[test\nfn foo() {}`) — enforcing
+/// fail-closed auditing.
+fn extract_preceding_attrs_compact(
+    src: &str,
+    span_start: u32,
+    allow_comma_boundary: bool,
+) -> (String, bool) {
+    use rsym_parser::{Edition, LexedStr, SyntaxKind};
+
+    let mut end = (span_start as usize).min(src.len());
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &src[..end];
+    if prefix.is_empty() {
+        return (String::new(), false);
+    }
+
+    let lexed = LexedStr::new(Edition::Edition2024, prefix);
+    let mut i = lexed.len();
+    let mut attr_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut unverified = false;
+
+    let is_trivia_or_eof = |k: SyntaxKind| {
+        k.is_trivia() || matches!(k, SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::EOF)
+    };
+
+    loop {
+        while i > 0 && is_trivia_or_eof(lexed.kind(i - 1)) {
+            i -= 1;
+            if lexed.error(i).is_some() {
+                unverified = true;
+                break;
+            }
+        }
+        if unverified || i == 0 {
+            break;
+        }
+
+        let end_idx = i - 1;
+        let kind = lexed.kind(end_idx);
+        if lexed.error(end_idx).is_some() {
+            unverified = true;
+            break;
+        }
+
+        if kind == SyntaxKind::R_BRACK {
+            let mut depth = 1usize;
+            let mut j = end_idx;
+            while j > 0 && depth > 0 {
+                j -= 1;
+                if lexed.error(j).is_some() {
+                    unverified = true;
+                    break;
+                }
+                match lexed.kind(j) {
+                    SyntaxKind::R_BRACK => depth += 1,
+                    SyntaxKind::L_BRACK => depth -= 1,
+                    _ => {}
+                }
+            }
+            if unverified || depth != 0 {
+                unverified = true;
+                break;
+            }
+            let mut k = j;
+            while k > 0 && is_trivia_or_eof(lexed.kind(k - 1)) {
+                k -= 1;
+                if lexed.error(k).is_some() {
+                    unverified = true;
+                    break;
+                }
+            }
+            if unverified || k == 0 {
+                unverified = true;
+                break;
+            }
+            let prev_tok = k - 1;
+            match lexed.kind(prev_tok) {
+                SyntaxKind::POUND => {
+                    attr_ranges.push((prev_tok, end_idx));
+                    i = prev_tok;
+                    continue;
+                }
+                SyntaxKind::BANG => {
+                    let mut m = prev_tok;
+                    while m > 0 && is_trivia_or_eof(lexed.kind(m - 1)) {
+                        m -= 1;
+                        if lexed.error(m).is_some() {
+                            unverified = true;
+                            break;
+                        }
+                    }
+                    if !unverified && m > 0 && lexed.kind(m - 1) == SyntaxKind::POUND {
+                        // Inner attribute `#![...]` belonging to enclosing item/file: clean boundary.
+                        break;
+                    }
+                    unverified = true;
+                    break;
+                }
+                _ => {
+                    unverified = true;
+                    break;
+                }
+            }
+        }
+
+        let is_clean_boundary = matches!(
+            kind,
+            SyntaxKind::R_CURLY
+                | SyntaxKind::L_CURLY
+                | SyntaxKind::SEMICOLON
+                | SyntaxKind::INNER_DOC_COMMENT
+        ) || (allow_comma_boundary && kind == SyntaxKind::COMMA);
+        if is_clean_boundary {
+            break;
+        }
+        unverified = true;
+        break;
+    }
+
+    if attr_ranges.is_empty() {
+        return (String::new(), unverified);
+    }
+    attr_ranges.reverse();
+    let mut compact = String::new();
+    for (start_idx, end_idx) in attr_ranges {
+        for idx in start_idx..=end_idx {
+            let k = lexed.kind(idx);
+            if is_trivia_or_eof(k) || k == SyntaxKind::INNER_DOC_COMMENT {
+                continue;
+            }
+            let txt = lexed.text(idx);
+            if matches!(
+                k,
+                SyntaxKind::STRING | SyntaxKind::BYTE_STRING | SyntaxKind::C_STRING
+            ) {
+                compact.push_str(txt);
+            } else {
+                for ch in txt.chars() {
+                    for lc in ch.to_lowercase() {
+                        compact.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    (compact, unverified)
+}
+
+/// Returns `true` if `compact` contains a `cfg_attr(<cond>, ...)` mentioning any attribute
+/// token in `names` (handling `#[cfg_attr(all(), test)]`, `#[cfg_attr(feat, no_mangle)]`, etc.).
+fn cfg_attr_contains_any_ident(compact: &str, names: &[&str]) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = compact[pos..].find("cfg_attr(") {
+        let start = pos + rel + "cfg_attr(".len();
+        let bytes = compact.as_bytes();
+        let mut depth = 1usize;
+        let mut i = start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        let body = &compact[start..i.saturating_sub(1)];
+        for &name in names {
+            let mut p = 0usize;
+            while let Some(r) = body[p..].find(name) {
+                let idx = p + r;
+                let end = idx + name.len();
+                let prev = idx
+                    .checked_sub(1)
+                    .and_then(|k| body.as_bytes().get(k))
+                    .copied();
+                let next = body.as_bytes().get(end).copied();
+                let prev_ok = matches!(prev, Some(b',' | b':' | b'('));
+                let next_ok = next.is_none() || matches!(next, Some(b')' | b',' | b'(' | b'='));
+                if prev_ok && next_ok {
+                    return true;
+                }
+                p = end;
+            }
+        }
+        pos = i;
+    }
+    false
+}
+
+fn preceding_attrs_indicate_entry_point(src: &str, span_start: u32) -> (bool, bool) {
+    let (compact, unverified) = extract_preceding_attrs_compact(src, span_start, false);
+    if compact.is_empty() {
+        return (false, unverified);
+    }
+    for needle in [
+        "#[test]",
+        "::test]",
+        "::test(",
+        "#[bench]",
+        "::bench]",
+        "#[rstest",
+        "#[test_case",
+        "#[no_mangle]",
+        "unsafe(no_mangle)",
+        "export_name",
+        "#[used",
+        "global_allocator",
+        "panic_handler",
+        "#[lang",
+        "#[proc_macro",
+        "#[ctor",
+        "#[dtor",
+        "wasm_bindgen",
+        "pyfunction",
+        "pymethods",
+        "#[napi",
+        "::main]",
+        "::main(",
+        "link_section",
+    ] {
+        if compact.contains(needle) {
+            return (true, unverified);
+        }
+    }
+    let matched = cfg_attr_contains_any_ident(
+        &compact,
+        &[
+            "test",
+            "bench",
+            "rstest",
+            "test_case",
+            "no_mangle",
+            "export_name",
+            "used",
+            "global_allocator",
+            "panic_handler",
+            "lang",
+            "proc_macro",
+            "ctor",
+            "dtor",
+            "wasm_bindgen",
+            "pyfunction",
+            "pymethods",
+            "napi",
+            "main",
+            "link_section",
+        ],
+    );
+    (matched, unverified)
+}
+
+fn preceding_attrs_indicate_implicit_variant(src: &str, span_start: u32) -> (bool, bool) {
+    let (compact, unverified) = extract_preceding_attrs_compact(src, span_start, true);
+    if compact.is_empty() {
+        return (false, unverified);
+    }
+    for needle in ["#[default]", "::default]", "#[serde("] {
+        if compact.contains(needle) {
+            return (true, unverified);
+        }
+    }
+    (
+        cfg_attr_contains_any_ident(&compact, &["default", "serde"]),
+        unverified,
+    )
+}
+
+fn preceding_attrs_indicate_serde_derive(src: &str, span_start: u32) -> (bool, bool) {
+    let (compact, unverified) = extract_preceding_attrs_compact(src, span_start, false);
+    if compact.is_empty() {
+        return (false, unverified);
+    }
+    if compact.contains("#[serde(") || cfg_attr_contains_any_ident(&compact, &["serde"]) {
+        return (true, unverified);
+    }
+    // Check `#[derive(... Serialize / Deserialize ...)]` or `#[cfg_attr(..., derive(...))]`.
+    let mut pos = 0usize;
+    while let Some(rel) = compact[pos..].find("derive(") {
+        let start = pos + rel + "derive(".len();
+        let bytes = compact.as_bytes();
+        let mut depth = 1usize;
+        let mut i = start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        let body = &compact[start..i.saturating_sub(1)];
+        for trait_name in ["serialize", "deserialize"] {
+            let mut p = 0usize;
+            while let Some(r) = body[p..].find(trait_name) {
+                let idx = p + r;
+                let end = idx + trait_name.len();
+                let prev = idx
+                    .checked_sub(1)
+                    .and_then(|k| body.as_bytes().get(k))
+                    .copied();
+                let next = body.as_bytes().get(end).copied();
+                let prev_ok = prev.is_none() || matches!(prev, Some(b',' | b':'));
+                let next_ok = next.is_none() || matches!(next, Some(b',' | b')'));
+                if prev_ok && next_ok {
+                    return (true, unverified);
+                }
+                p = end;
+            }
+        }
+        pos = i;
+    }
+    (false, unverified)
+}
+
+fn sig_has_extern_abi(sig: &str) -> bool {
+    let bytes = sig.as_bytes();
+    let needle = b"extern";
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let end = i + needle.len();
+            let next_ok = end == bytes.len() || !is_ident(bytes[end]);
+            if prev_ok && next_ok {
+                return true;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+impl NavEngine {
+    /// Collect conservative engine-level audit blockers for a target definition so
+    /// `rsym refs --explain` NEVER certifies implicit Rust dispatch targets, trait impl members,
+    /// compiler/FFI entry points (`fn main`, `#[test]`, `#[no_mangle]`, `extern "C"`), or
+    /// unsupported audit kinds (`impl`, `mod`, macros) as `safe_to_assume_unused: true`.
+    fn collect_target_audit_blockers(
+        &self,
+        gid: GlobalDefId,
+        overlay: Option<&DirtyOverlay>,
+        loc_cache: &mut EphemeralLineCache,
+    ) -> Vec<String> {
+        let mut blockers = Vec::new();
+        let Some(info) = self.resolver.def_info(gid, overlay) else {
+            push_unique_blocker(&mut blockers, "target_metadata_unavailable");
+            return blockers;
+        };
+        match info.kind {
+            DefKind::Impl | DefKind::Module => {
+                push_unique_blocker(&mut blockers, "unsupported_audit_kind");
+            }
+            DefKind::MacroRules | DefKind::MacroDef => {
+                push_unique_blocker(&mut blockers, "macro_audit_incomplete");
+            }
+            DefKind::Trait if is_implicit_dispatch_trait_name(&info.name) => {
+                push_unique_blocker(&mut blockers, "implicit_dispatch_trait");
+            }
+            _ => {}
+        }
+
+        let mut parent_is_impl_or_trait = false;
+        if let Some(pid) = info.parent_def
+            && let Some(pinfo) = self.resolver.def_info(pid, overlay)
+        {
+            match pinfo.kind {
+                DefKind::Impl => {
+                    parent_is_impl_or_trait = true;
+                    let hdr = parse_impl_header(&pinfo.signature);
+                    if hdr.trait_display.is_some() {
+                        push_unique_blocker(&mut blockers, "trait_impl_member");
+                    }
+                }
+                DefKind::Trait => {
+                    parent_is_impl_or_trait = true;
+                    if is_implicit_dispatch_trait_name(&pinfo.name) {
+                        push_unique_blocker(&mut blockers, "implicit_dispatch_trait");
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if info.kind == DefKind::Fn {
+            if !parent_is_impl_or_trait && strip_raw_ident(&info.name) == "main" {
+                push_unique_blocker(&mut blockers, "entry_point_target");
+            }
+            if sig_has_extern_abi(&info.signature) {
+                push_unique_blocker(&mut blockers, "ffi_or_abi_entry_point");
+            }
+        }
+
+        if matches!(
+            info.kind,
+            DefKind::Fn | DefKind::Static | DefKind::Const | DefKind::Variant
+        ) && let Some((file_id, span_start, _, _)) = self.def_file_and_span(gid, overlay)
+        {
+            let check_src = |src: &str, blockers: &mut Vec<String>| {
+                if info.kind == DefKind::Variant {
+                    let (matched, unverified) =
+                        preceding_attrs_indicate_implicit_variant(src, span_start);
+                    if matched {
+                        push_unique_blocker(blockers, "implicit_derive_variant");
+                    } else if unverified {
+                        push_unique_blocker(blockers, "preceding_attrs_unverified");
+                    }
+                } else {
+                    let (matched, unverified) =
+                        preceding_attrs_indicate_entry_point(src, span_start);
+                    if matched {
+                        push_unique_blocker(blockers, "compiler_or_ffi_entry_point");
+                    } else if unverified {
+                        push_unique_blocker(blockers, "preceding_attrs_unverified");
+                    }
+                }
+            };
+            if let Some(ov) = overlay
+                && let Some(of) = ov.get(gid.crate_id, file_id)
+            {
+                check_src(&of.src, &mut blockers);
+            } else if let Some(shard) = self.cache.get_shard(gid.crate_id) {
+                let fpath = shard.view().file_path(file_id).to_owned();
+                if let Some((src, _)) = loc_cache.get_or_load(&fpath) {
+                    check_src(src, &mut blockers);
+                }
+            }
+        }
+
+        // Fields and enum variants belonging to a `#[derive(Serialize / Deserialize)]` container
+        // participate in generated Serde wire codecs even when never referenced directly by Rust
+        // code (`Response::SetConfig`, `ExpandMacroExtended::span_data_table`, etc.).
+        if matches!(info.kind, DefKind::Field | DefKind::Variant) {
+            let mut container_opt = info.parent_def;
+            if let Some(pid) = container_opt
+                && let Some(pinfo) = self.resolver.def_info(pid, overlay)
+                && pinfo.kind == DefKind::Variant
+            {
+                container_opt = pinfo.parent_def;
+            }
+            if let Some(cid_def) = container_opt
+                && let Some((c_fid, c_span_start, _, _)) = self.def_file_and_span(cid_def, overlay)
+            {
+                let (has_serde, unverified) = if let Some(ov) = overlay
+                    && let Some(of) = ov.get(cid_def.crate_id, c_fid)
+                {
+                    preceding_attrs_indicate_serde_derive(&of.src, c_span_start)
+                } else if let Some(shard) = self.cache.get_shard(cid_def.crate_id) {
+                    let fpath = shard.view().file_path(c_fid).to_owned();
+                    loc_cache
+                        .get_or_load(&fpath)
+                        .map_or((false, false), |(src, _)| {
+                            preceding_attrs_indicate_serde_derive(src, c_span_start)
+                        })
+                } else {
+                    (false, false)
+                };
+                if has_serde {
+                    push_unique_blocker(&mut blockers, "serde_derived_member");
+                } else if unverified {
+                    push_unique_blocker(&mut blockers, "preceding_attrs_unverified");
+                }
+            }
+        }
+
+        blockers
     }
 
     /// Return verified `use ... as Alias` local alias names bound to `target_id` across reachable
@@ -4107,6 +4994,103 @@ pub fn use_in_dead_leaf(h: DeadHelper) -> (ActiveSvc, DeadHelper) {
             mac_rep.incomplete.is_empty(),
             "simple_macro inside concat! should not be incomplete: {:?}",
             mac_rep.incomplete
+        );
+    }
+
+    #[test]
+    fn lexer_backed_preceding_attrs_and_inactive_cfg_highlights() {
+        // 1. URL inside multiline block comment (`https://example.org */ // detail`) must NOT
+        //    conceal preceding `#[test]` or `#[derive(Serialize)]`.
+        let url_src = "#[test]\n/* note\n   See https://example.org */ // detail\nfn f() {}\n";
+        let f_pos = url_src.find("fn f").unwrap() as u32;
+        assert_eq!(
+            preceding_attrs_indicate_entry_point(url_src, f_pos),
+            (true, false)
+        );
+
+        let serde_url =
+            "#[derive(serde::Serialize)]\n/* see https://serde.rs */ // detail\npub struct S {}\n";
+        let s_pos = serde_url.find("pub struct").unwrap() as u32;
+        assert_eq!(
+            preceding_attrs_indicate_serde_derive(serde_url, s_pos),
+            (true, false)
+        );
+
+        // 2. Unclosed multiline attributes & unclosed block comments fail closed (`unverified=true`).
+        for malformed in [
+            "#[test\nfn broken() {}\n",
+            "#[test(\nfn broken() {}\n",
+            "#[cfg_attr(all(),\nfn broken() {}\n",
+            "#[test]\n/* unclosed block\nfn broken() {}\n",
+        ] {
+            let pos = malformed.find("fn broken").unwrap() as u32;
+            let (matched, unverified) = preceding_attrs_indicate_entry_point(malformed, pos);
+            assert!(
+                matched || unverified,
+                "malformed preceding attrs must fail closed: {malformed:?} -> ({matched}, {unverified})"
+            );
+        }
+        let unclosed_above = "#[derive(Serialize,\n#[allow(dead_code)]\npub struct S {}\n";
+        let spos2 = unclosed_above.find("pub struct").unwrap() as u32;
+        assert_eq!(
+            preceding_attrs_indicate_serde_derive(unclosed_above, spos2),
+            (false, true)
+        );
+
+        // 3. Variant comma boundary + clean inner-attr `#![...]` boundary stay verified (`unverified=false`).
+        let var_src = "enum E { A, #[default] B }\n";
+        let b_pos = var_src.find(" B").unwrap() as u32 + 1;
+        assert_eq!(
+            preceding_attrs_indicate_implicit_variant(var_src, b_pos),
+            (true, false)
+        );
+
+        let inner_src = "#![allow(dead_code)]\n//! module doc\npub fn clean() {}\n";
+        let c_pos = inner_src.find("pub fn").unwrap() as u32;
+        assert_eq!(
+            preceding_attrs_indicate_entry_point(inner_src, c_pos),
+            (false, false)
+        );
+        let doc_test_src =
+            "#[test]\n/// doc line\n/** block doc https://example.org */\nfn dt() {}\n";
+        let dt_pos = doc_test_src.find("fn dt").unwrap() as u32;
+        assert_eq!(
+            preceding_attrs_indicate_entry_point(doc_test_src, dt_pos),
+            (true, false)
+        );
+
+        // 4. `document_highlights_with_overlay` must honor `#[cfg]` so an inactive `let` binding
+        //    NEVER highlights subsequent active uses.
+        let lib_rs = r#"pub fn cfg_hl() -> u32 {
+    #[cfg(all())]
+    let chosen = 1u32;
+    # [cfg(any())]
+    let chosen = 2u32;
+    chosen + 1
+}
+"#;
+        let ws = build_ws("r6_cfg_highlights", &[("src/lib.rs", lib_rs)]);
+        let lib_p = ws.root.join("src/lib.rs");
+        let inactive_off = offset_of(lib_rs, "let chosen = 2u32;") + 4;
+        let active_off = offset_of(lib_rs, "let chosen = 1u32;") + 4;
+        let hl_inactive = ws
+            .engine
+            .document_highlights_with_overlay(&lib_p, inactive_off, None, None)
+            .expect("hl inactive");
+        assert_eq!(
+            hl_inactive.len(),
+            1,
+            "inactive #[cfg] local highlight must contain only its own decl: {hl_inactive:?}"
+        );
+        assert_eq!(hl_inactive[0].byte_start, inactive_off);
+        let hl_active = ws
+            .engine
+            .document_highlights_with_overlay(&lib_p, active_off, None, None)
+            .expect("hl active");
+        assert_eq!(
+            hl_active.len(),
+            2,
+            "active #[cfg] local highlight must contain decl + active use: {hl_active:?}"
         );
     }
 }

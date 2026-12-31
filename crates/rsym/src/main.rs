@@ -25,8 +25,8 @@ use rsym_index::{
     CacheInfo, CargoConfig, ConfigIntentSource, DEFAULT_GC_MIN_AGE_SECS, EffectiveIndexConfig,
     GcOptions, GcReport, IncompatibleReason, IndexCompatibility, IndexCompatibilityReport,
     IndexOptions, IndexReport, IndexStatusInfo, PLAN_BIN_VERSION, PLAN_VERSION, PM_CACHE_VERSION,
-    STAMP_VERSION, StaleReason, UnverifiableReason, check_index_compatibility, compat_dir_name,
-    default_world_path, index_workspace_with_config_source, inspect_cache_info,
+    STAMP_VERSION, StaleReason, UnverifiableReason, check_index_compatibility_with_shards_dir,
+    compat_dir_name, default_world_path, index_workspace_with_config_source, inspect_cache_info,
     inspect_index_status, read_verified_world_plan_for_sig, refresh_workspace_incremental_offline,
     refresh_workspace_incremental_with_config_source, resolve_effective_index_config,
     rsym_root_dir_for, run_cache_gc,
@@ -34,7 +34,8 @@ use rsym_index::{
 use rsym_lsp::LspConfig;
 use rsym_resolve::{
     AnalysisStatsOptions, AnalysisStatsReport, DEFAULT_MAX_BODY_BYTES, ImplFilter, NavEngine,
-    OutlineNode, ResolutionConfidence, is_synthetic_local_def,
+    OutlineNode, ResolutionConfidence, SemanticDiffOptions, compute_semantic_diff,
+    is_synthetic_local_def,
 };
 use rsym_store::{
     FORMAT_VERSION, SEMANTIC_VERSION, default_global_shards_dir, mem, resolve_world_data_path,
@@ -48,10 +49,10 @@ use crate::agent::{
     EXIT_STALE_SNAPSHOT, EXIT_USAGE, FreshMode, MIN_AGENT_MAX_BYTES, OutputFormat, ResolvedTarget,
     TargetSpec, build_ambiguous_json, build_calls_in_agent_json, build_calls_out_agent_json,
     build_def_agent_json, build_error_agent_json, build_impls_agent_json, build_outline_agent_json,
-    build_refs_agent_json, build_stale_json, build_stale_json_with_reason,
+    build_refs_agent_json_opts, build_stale_json, build_stale_json_with_reason,
     build_symbols_agent_json, build_unresolved_detail_json, build_unresolved_json,
-    confidence_label, def_full_path, enforce_max_bytes, make_handle, merge_incomplete,
-    parse_target_spec, rel_path,
+    compute_refs_audit_blockers, confidence_label, def_full_path, enforce_max_bytes, make_handle,
+    merge_incomplete, parse_target_spec, rel_path,
 };
 use crate::batch::run_batch;
 use crate::doctor::{run_bugreport_cmd, run_doctor_cmd};
@@ -269,6 +270,10 @@ enum Commands {
         /// Maximum number of reference hits to return (default: 20 in `--format agent`, 100 otherwise).
         #[arg(long)]
         limit: Option<usize>,
+
+        /// Include structured candidate coverage, unverified sites, and `safe_to_assume_unused` audit verdict.
+        #[arg(long)]
+        explain: bool,
     },
 
     /// List trait implementations and/or inherent impls for a trait or type target.
@@ -313,20 +318,35 @@ enum Commands {
     },
 
     /// Semantic change-impact radius: direct & transitive incoming callers, workspace referencing
-    /// files, and impacted `#[test]` functions for a symbol target, `git diff <rev>`, or `--changed-files`.
+    /// files, and impacted `#[test]` functions for a symbol target, `git diff <rev>`,
+    /// `--changed-files`, or dual-snapshot semantic diff (`--between <BASE> <HEAD>`).
     Impact {
         /// Target address (`@<snap8>.<c>.<d>`, `<file>:<line>:<col>`, qualified path, or exact bare name).
-        /// Omit when using `--diff` or `--changed-files`.
-        #[arg(conflicts_with_all = ["diff", "changed_files"])]
+        /// Omit when using `--diff`, `--changed-files`, or `--between`.
+        #[arg(conflicts_with_all = ["diff", "changed_files", "between"])]
         target: Option<String>,
 
         /// Compute multi-symbol change-impact blast radius from `git diff <REV>`.
-        #[arg(long, value_name = "REV", conflicts_with = "changed_files")]
+        #[arg(long, value_name = "REV", conflicts_with_all = ["changed_files", "between"])]
         diff: Option<String>,
 
         /// Compute multi-symbol change-impact blast radius for specific `.rs` files (comma-separated or repeated).
-        #[arg(long, value_name = "PATH", value_delimiter = ',', num_args = 1..)]
+        #[arg(long, value_name = "PATH", value_delimiter = ',', num_args = 1.., conflicts_with = "between")]
         changed_files: Vec<PathBuf>,
+
+        /// Dual-snapshot semantic diff between two indexed worlds or indexed workspace roots (`<BASE> <HEAD>`):
+        /// detects removed items (+ original callers from base), added items, signature/visibility changes,
+        /// impl surface changes, and unchanged-text call-site dispatch rebindings.
+        #[arg(long, value_names = ["BASE", "HEAD"], num_args = 2)]
+        between: Vec<PathBuf>,
+
+        /// Restrict `--between` semantic diff to a single workspace crate (`crate_name` or `crate-name`).
+        #[arg(long = "crate", value_name = "NAME", requires = "between")]
+        crate_name: Option<String>,
+
+        /// Restrict `--between` semantic diff definitions to `pub` items only.
+        #[arg(long, requires = "between")]
+        pub_only: bool,
 
         /// Maximum incoming call-graph traversal depth (default: 2; 0 = refs only, capped at 6).
         #[arg(long, default_value_t = 2)]
@@ -883,8 +903,8 @@ fn resolve_cache_dir_opt(explicit: Option<PathBuf>) -> Option<PathBuf> {
     })
 }
 
-fn open_nav_engine(world_path: &Path) -> io::Result<NavEngine> {
-    NavEngine::open(world_path).map_err(|e| {
+fn open_nav_engine(world_path: &Path, explicit_cache: Option<&Path>) -> io::Result<NavEngine> {
+    NavEngine::open_with_shards_dir(world_path, explicit_cache).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -910,6 +930,7 @@ pub(crate) struct OpenedWorld {
     pub(crate) compat_incomplete: Vec<String>,
     repair_manifest: Option<PathBuf>,
     repair_shards_dir: PathBuf,
+    explicit_cache: Option<PathBuf>,
 }
 
 impl OpenedWorld {
@@ -918,6 +939,49 @@ impl OpenedWorld {
         if !self.compat_incomplete.iter().any(|s| s == "missing_shard") {
             self.compat_incomplete.push("missing_shard".to_owned());
         }
+    }
+
+    /// Revalidate the currently opened world generation against disk freshness stamps.
+    /// Returns `Some((reason_code, detail))` whenever the world is no longer provably fresh.
+    pub(crate) fn revalidate_freshness(&mut self) -> Option<(String, String)> {
+        let cur_sig = world_file_sig(&self.world_path);
+        if self.world_sig.is_none() || cur_sig != self.world_sig {
+            self.is_fresh = false;
+            if !self
+                .compat_incomplete
+                .iter()
+                .any(|s| s == "snapshot_replaced")
+            {
+                self.compat_incomplete.push("snapshot_replaced".to_owned());
+            }
+            return Some((
+                "snapshot_replaced".to_owned(),
+                "index snapshot changed on disk since batch session opened".to_owned(),
+            ));
+        }
+        let manifest_opt = self.repair_manifest.as_deref();
+        let ws_root_opt =
+            manifest_opt.and_then(|m| m.parent().filter(|p| !p.as_os_str().is_empty()));
+        let report = check_index_compatibility_with_shards_dir(
+            &self.world_path,
+            manifest_opt,
+            ws_root_opt,
+            manifest_opt.map(|_| self.include_std),
+            false,
+            manifest_opt.map(|_| &self.active_cargo_cfg),
+            false,
+            self.explicit_cache.as_deref(),
+        );
+        if report.status.is_fresh() {
+            return None;
+        }
+        self.is_fresh = false;
+        for r in compat_incomplete_reasons(&report.status) {
+            if !self.compat_incomplete.iter().any(|e| e == &r) {
+                self.compat_incomplete.push(r);
+            }
+        }
+        Some((report.status.reason_code().to_owned(), report.reason_detail))
     }
 
     /// Attempt a single offline repair when a lazy `mmap` shard load fails mid-query under
@@ -951,6 +1015,7 @@ impl OpenedWorld {
             ws_root_opt,
             &eff,
             &self.repair_shards_dir,
+            self.explicit_cache.as_deref(),
         ) {
             Ok(BoundOpen::Opened(new_opened, _)) => {
                 *self = *new_opened;
@@ -1084,6 +1149,7 @@ fn open_world_bound_once(
     ws_root_opt: Option<&Path>,
     eff_cfg: &EffectiveIndexConfig,
     shards_dir: &Path,
+    explicit_cache: Option<&Path>,
 ) -> io::Result<BoundOpen> {
     const MAX_BIND_RETRIES: usize = 3;
     let expected_include_std = manifest_opt.map(|_| eff_cfg.include_std);
@@ -1091,7 +1157,7 @@ fn open_world_bound_once(
 
     for attempt in 0..MAX_BIND_RETRIES {
         let sig_before = world_file_sig(world_path);
-        let report = check_index_compatibility(
+        let report = check_index_compatibility_with_shards_dir(
             world_path,
             manifest_opt,
             ws_root_opt,
@@ -1099,6 +1165,7 @@ fn open_world_bound_once(
             false,
             expected_cargo_cfg,
             false,
+            explicit_cache,
         );
         match &report.status {
             IndexCompatibility::Missing
@@ -1115,12 +1182,12 @@ fn open_world_bound_once(
         }
 
         let engine = if attempt + 1 < MAX_BIND_RETRIES {
-            match open_nav_engine(world_path) {
+            match open_nav_engine(world_path, explicit_cache) {
                 Ok(eng) => eng,
                 Err(_) => continue,
             }
         } else {
-            open_nav_engine(world_path)?
+            open_nav_engine(world_path, explicit_cache)?
         };
         let sig_after = world_file_sig(world_path);
         let include_std = if eff_cfg.source == ConfigIntentSource::Default {
@@ -1148,6 +1215,7 @@ fn open_world_bound_once(
                     compat_incomplete,
                     repair_manifest: manifest_opt.map(Path::to_path_buf),
                     repair_shards_dir: shards_dir.to_path_buf(),
+                    explicit_cache: explicit_cache.map(Path::to_path_buf),
                 }),
                 report,
             ));
@@ -1173,6 +1241,7 @@ fn open_world_bound_once(
                     compat_incomplete,
                     repair_manifest: manifest_opt.map(Path::to_path_buf),
                     repair_shards_dir: shards_dir.to_path_buf(),
+                    explicit_cache: explicit_cache.map(Path::to_path_buf),
                 }),
                 report,
             ));
@@ -1262,6 +1331,7 @@ fn open_engine_with_freshness_full(
             ws_root_opt,
             &eff_cfg,
             &shards_dir,
+            explicit_cache,
         )? {
             BoundOpen::Opened(opened, _) => Ok(*opened),
             BoundOpen::Unreadable(report) => Err(format_compat_error(
@@ -1278,6 +1348,7 @@ fn open_engine_with_freshness_full(
             ws_root_opt,
             &eff_cfg,
             &shards_dir,
+            explicit_cache,
         )? {
             BoundOpen::Opened(opened, _) if opened.is_fresh => Ok(*opened),
             BoundOpen::Opened(_, report) | BoundOpen::Unreadable(report) => Err(
@@ -1296,6 +1367,7 @@ fn open_engine_with_freshness_full(
                     ws_root_opt,
                     &eff_cfg,
                     &shards_dir,
+                    explicit_cache,
                 ) {
                     Ok(BoundOpen::Opened(opened, _)) if opened.is_fresh => return Ok(*opened),
                     Ok(BoundOpen::Opened(opened, report)) => {
@@ -1335,6 +1407,7 @@ fn open_engine_with_freshness_full(
                             ws_root_opt,
                             &refreshed_eff,
                             &shards_dir,
+                            explicit_cache,
                         )? {
                             BoundOpen::Opened(opened, _) => return Ok(*opened),
                             BoundOpen::Unreadable(report) => {
@@ -1358,6 +1431,7 @@ fn open_engine_with_freshness_full(
                                 ws_root_opt,
                                 &eff_cfg,
                                 &shards_dir,
+                                explicit_cache,
                             )
                         {
                             opened.is_fresh = false;
@@ -1387,7 +1461,14 @@ fn open_engine_with_freshness_full(
             // No verified workspace manifest available (e.g. missing `Cargo.toml` or foreign custom
             // `--world`): NEVER rebuild against an unrelated CWD; allow reading an existing
             // compatible snapshot honestly marked `fresh = false`!
-            match open_world_bound_once(&world_path, None, None, &eff_cfg, &shards_dir)? {
+            match open_world_bound_once(
+                &world_path,
+                None,
+                None,
+                &eff_cfg,
+                &shards_dir,
+                explicit_cache,
+            )? {
                 BoundOpen::Opened(mut opened, _) => {
                     opened.is_fresh = false;
                     if !opened
@@ -1807,6 +1888,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             target,
             kind,
             limit,
+            explain,
         } => {
             validate_refs_kind(kind.as_deref()).map_err(CliErr::usage)?;
             let (spec, mut opened) = rt.open_target(&target)?;
@@ -1821,6 +1903,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                         kind.as_deref(),
                         eff_limit,
                         include_snippets,
+                        explain,
                     )?)
                 })?;
 
@@ -1857,7 +1940,14 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                     };
                     println!(
                         "{}",
-                        build_refs_agent_json(&ctx, res_str, &report, &report.hits)
+                        build_refs_agent_json_opts(
+                            &ctx,
+                            res_str,
+                            &report,
+                            &report.hits,
+                            kind.is_some(),
+                            explain,
+                        )
                     );
                     Ok(if report.target.is_none() {
                         EXIT_AMBIGUOUS_OR_UNRESOLVED
@@ -1866,7 +1956,48 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                     })
                 }
                 OutputFormat::Json => {
-                    print_json(elapsed_ms, &report);
+                    if explain {
+                        let merged_inc =
+                            merge_incomplete(&report.incomplete, &opened.compat_incomplete);
+                        let res_str = if report.target.is_some() {
+                            "unique"
+                        } else if report.confidence == Some(ResolutionConfidence::Ambiguous) {
+                            "ambiguous"
+                        } else {
+                            "unresolved"
+                        };
+                        let blockers = compute_refs_audit_blockers(
+                            res_str,
+                            opened.is_fresh,
+                            report.truncated,
+                            kind.is_some(),
+                            report.hits.len(),
+                            &merged_inc,
+                            report.evidence.as_ref(),
+                        );
+                        let mut data_val =
+                            serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+                        if let serde_json::Value::Object(ref mut m) = data_val {
+                            m.insert("fresh".to_owned(), json!(opened.is_fresh));
+                            m.insert(
+                                "safe_to_assume_unused".to_owned(),
+                                json!(blockers.is_empty()),
+                            );
+                            if !blockers.is_empty() {
+                                m.insert("audit_blockers".to_owned(), json!(blockers));
+                            }
+                            if report
+                                .target
+                                .as_ref()
+                                .is_some_and(|t| t.visibility == "pub")
+                            {
+                                m.insert("public_visibility".to_owned(), json!(true));
+                            }
+                        }
+                        print_json(elapsed_ms, &data_val);
+                    } else {
+                        print_json(elapsed_ms, &report);
+                    }
                     Ok(EXIT_OK)
                 }
                 OutputFormat::Text => {
@@ -1885,6 +2016,67 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                         println!(
                             "  {}:{}:{} [{}]{}  {}",
                             h.file, h.line, h.col, h.context, fn_ctx, h.snippet
+                        );
+                    }
+                    if explain {
+                        let merged_inc =
+                            merge_incomplete(&report.incomplete, &opened.compat_incomplete);
+                        let res_str = if report.target.is_some() {
+                            "unique"
+                        } else {
+                            "unresolved"
+                        };
+                        let blockers = compute_refs_audit_blockers(
+                            res_str,
+                            opened.is_fresh,
+                            report.truncated,
+                            kind.is_some(),
+                            report.hits.len(),
+                            &merged_inc,
+                            report.evidence.as_ref(),
+                        );
+                        if let Some(ref ev) = report.evidence {
+                            println!(
+                                "Audit coverage: postings={} -> context={} -> reachable={} -> checked={} | verified={} rejected={} unverified={} skipped={}",
+                                ev.postings_seen,
+                                ev.context_candidates,
+                                ev.reachable_candidates,
+                                ev.bodies_checked,
+                                ev.verified_hits,
+                                ev.rejected_mismatches,
+                                ev.unresolved_sites,
+                                ev.skipped_candidates,
+                            );
+                            for s in &ev.unverified_sites {
+                                let fn_ctx = if s.enclosing_fn.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" (in fn {})", s.enclosing_fn)
+                                };
+                                println!(
+                                    "  unverified: {}:{}:{} [{}]{}",
+                                    s.file, s.line, s.col, s.reason, fn_ctx
+                                );
+                            }
+                        }
+                        let pub_note = if report
+                            .target
+                            .as_ref()
+                            .is_some_and(|t| t.visibility == "pub")
+                        {
+                            " [public_visibility=true; workspace scope only]"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "Audit verdict: safe_to_assume_unused={}{}{}",
+                            blockers.is_empty(),
+                            if blockers.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (blockers: {})", blockers.join(", "))
+                            },
+                            pub_note
                         );
                     }
                     let msnap = mem::snapshot();
@@ -2149,6 +2341,9 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
             target,
             diff,
             changed_files,
+            between,
+            crate_name,
+            pub_only,
             depth,
             limit,
             max_ms,
@@ -2159,6 +2354,205 @@ fn run(cli: Cli, format: OutputFormat) -> Result<u8, CliErr> {
                 max_ms,
                 max_candidates,
             };
+
+            if between.len() == 2 {
+                let resolve_world_arg = |p: &Path| -> PathBuf {
+                    if p.is_dir() {
+                        let compat = p.join(".rsym").join(compat_dir_name()).join("world.ridx");
+                        if compat.is_file() {
+                            return compat;
+                        }
+                        let legacy = p.join(".rsym").join("world.ridx");
+                        if legacy.is_file() {
+                            return legacy;
+                        }
+                        compat
+                    } else {
+                        p.to_path_buf()
+                    }
+                };
+                let open_between_side =
+                    |side: &str, arg: &Path| -> Result<(NavEngine, bool, Vec<String>), CliErr> {
+                        let world_path = resolve_world_arg(arg);
+                        const MAX_BIND_RETRIES: usize = 3;
+                        for attempt in 0..MAX_BIND_RETRIES {
+                            let sig_before = world_file_sig(&world_path);
+                            let eng = match NavEngine::open_with_shards_dir(
+                                &world_path,
+                                cache_dir.as_deref(),
+                            ) {
+                                Ok(e) => e,
+                                Err(e)
+                                    if attempt + 1 < MAX_BIND_RETRIES
+                                        && e.kind() != io::ErrorKind::NotFound =>
+                                {
+                                    continue;
+                                }
+                                Err(e) => {
+                                    return Err(if e.kind() == io::ErrorKind::NotFound {
+                                        CliErr::io(io::Error::new(
+                                            io::ErrorKind::NotFound,
+                                            format!(
+                                                "{side} index not found at {}; run 'rsym index' first",
+                                                world_path.display()
+                                            ),
+                                        ))
+                                    } else {
+                                        CliErr::io(e)
+                                    });
+                                }
+                            };
+                            let ws_root_path = PathBuf::from(eng.workspace_root());
+                            let manifest_opt = if ws_root_path.join("Cargo.toml").is_file() {
+                                Some(ws_root_path.join("Cargo.toml"))
+                            } else if ws_root_path.join("rust-project.json").is_file() {
+                                Some(ws_root_path.join("rust-project.json"))
+                            } else {
+                                None
+                            };
+                            let ws_root_opt = if ws_root_path.as_os_str().is_empty() {
+                                None
+                            } else {
+                                Some(ws_root_path.as_path())
+                            };
+                            let report = check_index_compatibility_with_shards_dir(
+                                &world_path,
+                                manifest_opt.as_deref(),
+                                ws_root_opt,
+                                None,
+                                false,
+                                None,
+                                false,
+                                cache_dir.as_deref(),
+                            );
+                            let sig_after = world_file_sig(&world_path);
+                            let bound_ok = sig_before.is_some()
+                                && sig_before == sig_after
+                                && sig_before.is_some_and(|s| eng.world().byte_len() as u64 == s.0);
+                            if (!bound_ok
+                                || matches!(
+                                    report.status,
+                                    IndexCompatibility::Unverifiable(
+                                        UnverifiableReason::ConcurrentWriteChurn
+                                    )
+                                ))
+                                && attempt + 1 < MAX_BIND_RETRIES
+                            {
+                                continue;
+                            }
+                            let is_fresh = bound_ok && report.status.is_fresh();
+                            let reason_code = if !bound_ok {
+                                "concurrent_write_churn"
+                            } else {
+                                report.status.reason_code()
+                            };
+                            let reason_detail = if !bound_ok {
+                                "world.ridx changed concurrently during open".to_owned()
+                            } else {
+                                report.reason_detail.clone()
+                            };
+                            if !is_fresh && fresh_mode == FreshMode::Check {
+                                let snap = eng.snapshot_id();
+                                let detail = format!(
+                                    "{side} index stale at {} ({reason_code}: {reason_detail}) (--fresh=check)",
+                                    world_path.display()
+                                );
+                                let agent_json = if format == OutputFormat::Agent {
+                                    Some(build_stale_json_with_reason(
+                                        &snap,
+                                        &snap,
+                                        &detail,
+                                        reason_code,
+                                        max_bytes,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                return Err(CliErr::stale(detail, agent_json));
+                            }
+                            let mut extra = Vec::new();
+                            if !is_fresh {
+                                extra.push(format!("{side}_stale:{reason_code}"));
+                                if !bound_ok {
+                                    extra.push(format!("{side}:concurrent_write_churn"));
+                                }
+                                for r in compat_incomplete_reasons(&report.status) {
+                                    extra.push(format!("{side}:{r}"));
+                                }
+                            }
+                            return Ok((eng, is_fresh, extra));
+                        }
+                        unreachable!("MAX_BIND_RETRIES >= 1")
+                    };
+
+                let (base_eng, base_fresh, base_inc) = open_between_side("base", &between[0])?;
+                let (head_eng, head_fresh, head_inc) = open_between_side("head", &between[1])?;
+                let mut extra_incomplete = Vec::new();
+                extra_incomplete.extend(base_inc);
+                extra_incomplete.extend(head_inc);
+
+                // If `base` and `head` point at the same workspace directory on disk with
+                // different snapshots AND either side's live sources no longer match its stamp,
+                // suppress source-dependent caller & rebind lookups on both sides. Even for
+                // distinct workspace roots, suppress live-source enrichment per stale side so
+                // stale byte offsets never read modified `.rs` files on disk.
+                let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let same_ws_root = canon(Path::new(base_eng.workspace_root()))
+                    == canon(Path::new(head_eng.workspace_root()));
+                let live_source_conflict = same_ws_root
+                    && base_eng.snapshot_id() != head_eng.snapshot_id()
+                    && (!base_fresh || !head_fresh);
+                if live_source_conflict {
+                    extra_incomplete.push("shared_workspace_root_live_source_conflict".to_owned());
+                }
+
+                let sdiff_opts = SemanticDiffOptions {
+                    crate_filter: crate_name,
+                    pub_only,
+                    limit: eff_limit,
+                    max_ms,
+                    max_candidates,
+                    skip_base_live_source: !base_fresh || live_source_conflict,
+                    skip_head_live_source: !head_fresh || live_source_conflict,
+                };
+                let report = compute_semantic_diff(&base_eng, &head_eng, &sdiff_opts);
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                match format {
+                    OutputFormat::Agent => {
+                        let st = opt_stats(t0, show_stats, Some(&head_eng));
+                        println!(
+                            "{}",
+                            impact::build_semantic_diff_agent_json(
+                                max_bytes,
+                                st.as_ref(),
+                                base_fresh,
+                                head_fresh,
+                                &extra_incomplete,
+                                &report,
+                            )
+                        );
+                    }
+                    OutputFormat::Json => {
+                        let mut data_val =
+                            serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+                        if let serde_json::Value::Object(ref mut m) = data_val {
+                            m.insert("base_fresh".to_owned(), json!(base_fresh));
+                            m.insert("head_fresh".to_owned(), json!(head_fresh));
+                            let merged = merge_incomplete(&report.incomplete, &extra_incomplete);
+                            m.insert("incomplete".to_owned(), json!(merged));
+                        }
+                        print_json(elapsed_ms, &data_val);
+                    }
+                    OutputFormat::Text => impact::print_semantic_diff_text(
+                        &report,
+                        base_fresh,
+                        head_fresh,
+                        &extra_incomplete,
+                        elapsed_ms,
+                    ),
+                }
+                return Ok(EXIT_OK);
+            }
 
             if diff.is_some() || !changed_files.is_empty() {
                 let hint_file = changed_files.first().map(PathBuf::as_path);
@@ -3637,7 +4031,8 @@ mod tests {
         let eff = resolve_query_effective_config(&world_path, Some(&manifest));
         assert!(!eff.include_std);
         let BoundOpen::Opened(opened, _) =
-            open_world_bound_once(&world_path, Some(&manifest), Some(&ws), &eff, &shards).unwrap()
+            open_world_bound_once(&world_path, Some(&manifest), Some(&ws), &eff, &shards, None)
+                .unwrap()
         else {
             panic!("expected Opened");
         };
@@ -3649,7 +4044,7 @@ mod tests {
 
         // Missing manifest (`None`) must NEVER report `is_fresh = true`!
         let BoundOpen::Opened(unverifiable, _) =
-            open_world_bound_once(&world_path, None, None, &eff, &shards).unwrap()
+            open_world_bound_once(&world_path, None, None, &eff, &shards, None).unwrap()
         else {
             panic!("expected readable Opened when manifest is None");
         };
@@ -3670,7 +4065,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&lib_rs, "pub fn alpha() -> u32 { 2 }\npub fn beta() {}\n").unwrap();
         let BoundOpen::Opened(stale, _) =
-            open_world_bound_once(&world_path, Some(&manifest), Some(&ws), &eff, &shards).unwrap()
+            open_world_bound_once(&world_path, Some(&manifest), Some(&ws), &eff, &shards, None)
+                .unwrap()
         else {
             panic!("expected Opened");
         };

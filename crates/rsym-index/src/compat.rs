@@ -231,6 +231,31 @@ pub fn check_index_compatibility(
     expected_cargo_cfg: Option<&CargoConfig>,
     verify_shards_deep: bool,
 ) -> IndexCompatibilityReport {
+    check_index_compatibility_with_shards_dir(
+        world_path,
+        expected_manifest,
+        expected_ws_root,
+        expected_include_std,
+        require_proc_macros,
+        expected_cargo_cfg,
+        verify_shards_deep,
+        None,
+    )
+}
+
+/// Same as [`check_index_compatibility`], honoring an explicit `--cache-dir` / `RSYM_CACHE_DIR`
+/// override (`shards_dir_override`) instead of the path embedded in `world.ridx`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_index_compatibility_with_shards_dir(
+    world_path: &Path,
+    expected_manifest: Option<&Path>,
+    expected_ws_root: Option<&Path>,
+    expected_include_std: Option<bool>,
+    require_proc_macros: bool,
+    expected_cargo_cfg: Option<&CargoConfig>,
+    verify_shards_deep: bool,
+    shards_dir_override: Option<&Path>,
+) -> IndexCompatibilityReport {
     // 1. Missing `world_path` (or broken pointer snapshot).
     let data_path = resolve_world_data_path(world_path);
     if !world_path.exists() || !data_path.exists() {
@@ -729,7 +754,20 @@ pub fn check_index_compatibility(
     // 5. Required shards check (fast stat-only or deep header validation).
     let min_shard_len = (std::mem::size_of::<ShardHeader>() + 32) as u64;
     let ws_shards_dir = world_dir_for(world_path).join("shards");
-    let global_shards_dir = PathBuf::from(world.shards_dir());
+    let global_shards_dir = shards_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(world.shards_dir()));
+    if let Some(ov) = shards_dir_override
+        && !ov.is_dir()
+    {
+        return report.with_status(
+            IndexCompatibility::Incomplete(IncompleteReason::MissingShard {
+                crate_name: "<cache-dir>".to_owned(),
+                path: ov.to_path_buf(),
+            }),
+            format!("override cache directory does not exist: {}", ov.display()),
+        );
+    }
 
     for c in world.crates() {
         let hex = blake3::Hash::from(c.crate_blake3).to_hex();

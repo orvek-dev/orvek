@@ -406,8 +406,18 @@ impl NavEngine {
                 analysis.target,
                 Some(CursorTarget::Path { ref segments, is_global: false }) if segments.len() == 1
             );
+        let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+        let cfg_eval =
+            |expr: &str| self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg);
         let resolved_local = if eligible_for_local {
-            resolve_local_in_tree(&tree, src, byte_offset).and_then(|local| {
+            crate::locals::resolve_local_in_tree_with_cfg(
+                &tree,
+                src,
+                byte_offset,
+                None,
+                Some(&cfg_eval),
+            )
+            .and_then(|local| {
                 // Fast zero-overhead re-verification: if the local's declaration came from a bare
                 // pattern binding (not `self`, not a `PARAM`) whose name resolves to an in-scope
                 // `const`, unit `struct`, or unit `enum` variant (e.g. glob-imported `IDENT` in
@@ -458,11 +468,12 @@ impl NavEngine {
                             overlay,
                         )
                     };
-                    crate::locals::resolve_local_in_tree_with(
+                    crate::locals::resolve_local_in_tree_with_cfg(
                         &tree,
                         src,
                         byte_offset,
                         Some(&extra_check),
+                        Some(&cfg_eval),
                     )
                 } else {
                     Some(local)
@@ -812,12 +823,20 @@ impl NavEngine {
                 return Ok(vec![rd]);
             }
             // Implicit format argument (`format_args!("hello {a}")` / `format!("hello {Bar}")`):
-            // resolve local binding first, else module-scoped path.
+            // resolve active local binding first, else module-scoped path.
             if let Some((fmt_ident, _)) =
                 crate::cursor::extract_format_arg_ident_at(&tree, src, byte_offset)
             {
-                if let Some(local) = resolve_local_name_in_tree(&tree, src, byte_offset, &fmt_ident)
-                {
+                let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+                let cfg_eval =
+                    |expr: &str| self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg);
+                if let Some(local) = resolve_local_name_in_tree_with_cfg(
+                    &tree,
+                    src,
+                    byte_offset,
+                    &fmt_ident,
+                    Some(&cfg_eval),
+                ) {
                     return Ok(vec![self.format_local_def(
                         crate_id,
                         resolved_path,
@@ -1574,8 +1593,17 @@ impl NavEngine {
                         analysis.target,
                         Some(CursorTarget::Path { ref segments, is_global: false }) if segments.len() == 1
                     );
+                let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+                let cfg_eval =
+                    |expr: &str| self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg);
                 if eligible_for_local
-                    && let Some(local) = resolve_local_in_tree(&tree, src, byte_offset)
+                    && let Some(local) = crate::locals::resolve_local_in_tree_with_cfg(
+                        &tree,
+                        src,
+                        byte_offset,
+                        None,
+                        Some(&cfg_eval),
+                    )
                 {
                     return Ok(vec![self.format_local_def(
                         crate_id,
@@ -1782,18 +1810,25 @@ impl NavEngine {
             && let Some((mod_id, inline_path, enclosing_impl)) =
                 self.scope_context_at(crate_id, file_id, byte_offset, eff_overlay)
         {
-            if let Some(local) = resolve_local_name_in_tree(&tree, src, byte_offset, &fmt_ident)
-                && let Some(t2) = self.analyze_fn_at_scope(
-                    &tree,
-                    crate_id,
-                    mod_id,
-                    &inline_path,
-                    enclosing_impl,
-                    src,
-                    local.decl_start,
-                    eff_overlay,
-                )
-                && let Some((_, ref ty, _, _)) = t2.cursor_local
+            let fallback_cfg = rsym_cfg::CfgOptions::host_fallback();
+            let cfg_eval =
+                |expr: &str| self.is_cfg_expr_active_for_crate(crate_id, expr, &fallback_cfg);
+            if let Some(local) = resolve_local_name_in_tree_with_cfg(
+                &tree,
+                src,
+                byte_offset,
+                &fmt_ident,
+                Some(&cfg_eval),
+            ) && let Some(t2) = self.analyze_fn_at_scope(
+                &tree,
+                crate_id,
+                mod_id,
+                &inline_path,
+                enclosing_impl,
+                src,
+                local.decl_start,
+                eff_overlay,
+            ) && let Some((_, ref ty, _, _)) = t2.cursor_local
             {
                 let peeled = ty.peel_smart_ptr();
                 self.collect_type_defs_from_expr(

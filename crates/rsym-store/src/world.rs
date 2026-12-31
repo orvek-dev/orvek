@@ -73,10 +73,18 @@ pub struct MmapWorld {
     mmap: Mmap,
     header: WorldHeader,
     ws_shards_dir: PathBuf,
+    shards_dir_override: Option<PathBuf>,
 }
 
 impl MmapWorld {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_shards_dir(path, None)
+    }
+
+    pub fn open_with_shards_dir(
+        path: &Path,
+        shards_dir_override: Option<&Path>,
+    ) -> io::Result<Self> {
         let data_path = crate::io_util::resolve_world_data_path(path);
         let file = File::open(&data_path)?;
         // SAFETY: `.ridx` snapshots are strictly immutable (atomic `rename` on Unix,
@@ -289,6 +297,7 @@ impl MmapWorld {
             mmap,
             header,
             ws_shards_dir,
+            shards_dir_override: shards_dir_override.map(Path::to_path_buf),
         })
     }
 
@@ -534,7 +543,11 @@ impl MmapWorld {
                 return Some(ws_path);
             }
         }
-        Some(Path::new(self.shards_dir()).join(format!("{hex}.ridx")))
+        let base_dir = self
+            .shards_dir_override
+            .as_deref()
+            .unwrap_or_else(|| Path::new(self.shards_dir()));
+        Some(base_dir.join(format!("{hex}.ridx")))
     }
 
     #[inline]
